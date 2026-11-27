@@ -1,0 +1,423 @@
+#include "vm_profile.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QSet>
+#include <QStandardPaths>
+#include <QUuid>
+
+#include <utility>
+
+namespace launcher {
+namespace {
+
+constexpr int schemaVersion = 1;
+constexpr qint64 maxLibrarySize = 8 * 1024 * 1024;
+
+QString qemuOptionPath(QString path)
+{
+    path = QDir::fromNativeSeparators(path);
+    return path.replace(QLatin1Char(','), QStringLiteral(",,"));
+}
+
+QString comparablePath(const QString &path)
+{
+    const QFileInfo info(path);
+    const QString canonical = info.canonicalFilePath();
+    const QString absolute = canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+    return QDir::cleanPath(absolute).toCaseFolded();
+}
+
+bool validIdentity(const VmProfile &profile, const QSet<QString> &usedIds)
+{
+    return !QUuid(profile.id).isNull() && !profile.name.trimmed().isEmpty()
+           && !usedIds.contains(QUuid(profile.id).toString(QUuid::WithoutBraces));
+}
+
+VmProfile withAbsolutePaths(VmProfile profile, const QDir &directory)
+{
+    const auto resolve = [&directory](QString &path) {
+        if (!path.isEmpty() && QDir::isRelativePath(path)) {
+            path = QDir::cleanPath(directory.absoluteFilePath(path));
+        }
+    };
+    resolve(profile.qemuDirectory);
+    resolve(profile.firmwareDirectory);
+    resolve(profile.baseImage);
+    resolve(profile.diskImage);
+    resolve(profile.isoImage);
+    resolve(profile.seedImage);
+    return profile;
+}
+
+QJsonObject toJson(const VmProfile &profile)
+{
+    return {
+        {QStringLiteral("id"), profile.id},
+        {QStringLiteral("name"), profile.name},
+        {QStringLiteral("qemuDirectory"), profile.qemuDirectory},
+        {QStringLiteral("firmwareDirectory"), profile.firmwareDirectory},
+        {QStringLiteral("baseImage"), profile.baseImage},
+        {QStringLiteral("diskImage"), profile.diskImage},
+        {QStringLiteral("isoImage"), profile.isoImage},
+        {QStringLiteral("seedImage"), profile.seedImage},
+        {QStringLiteral("cpuCount"), profile.cpuCount},
+        {QStringLiteral("memoryMiB"), profile.memoryMiB},
+        {QStringLiteral("diskGiB"), profile.diskGiB},
+        {QStringLiteral("hostSshPort"), profile.hostSshPort},
+        {QStringLiteral("vulkanEnabled"), profile.vulkanEnabled},
+        {QStringLiteral("networkEnabled"), profile.networkEnabled},
+        {QStringLiteral("accelerator"), profile.accelerator},
+        {QStringLiteral("diskBus"), profile.diskBus},
+        {QStringLiteral("extraArguments"), QJsonArray::fromStringList(profile.extraArguments)},
+    };
+}
+
+VmProfile fromJson(const QJsonObject &value)
+{
+    VmProfile profile;
+    profile.id = value.value(QStringLiteral("id")).toString();
+    profile.name = value.value(QStringLiteral("name")).toString();
+    profile.qemuDirectory = value.value(QStringLiteral("qemuDirectory")).toString();
+    profile.firmwareDirectory = value.value(QStringLiteral("firmwareDirectory")).toString();
+    profile.baseImage = value.value(QStringLiteral("baseImage")).toString();
+    profile.diskImage = value.value(QStringLiteral("diskImage")).toString();
+    profile.isoImage = value.value(QStringLiteral("isoImage")).toString();
+    profile.seedImage = value.value(QStringLiteral("seedImage")).toString();
+    profile.cpuCount = value.value(QStringLiteral("cpuCount")).toInt(profile.cpuCount);
+    profile.memoryMiB = value.value(QStringLiteral("memoryMiB")).toInt(profile.memoryMiB);
+    profile.diskGiB = value.value(QStringLiteral("diskGiB")).toInt(profile.diskGiB);
+    profile.hostSshPort = value.value(QStringLiteral("hostSshPort")).toInt(profile.hostSshPort);
+    profile.vulkanEnabled = value.value(QStringLiteral("vulkanEnabled")).toBool(profile.vulkanEnabled);
+    profile.networkEnabled = value.value(QStringLiteral("networkEnabled")).toBool(profile.networkEnabled);
+    profile.accelerator = value.value(QStringLiteral("accelerator")).toString(profile.accelerator);
+    profile.diskBus = value.value(QStringLiteral("diskBus")).toString(profile.diskBus);
+    for (const auto item : value.value(QStringLiteral("extraArguments")).toArray()) {
+        if (item.isString()) {
+            profile.extraArguments.append(item.toString());
+        }
+    }
+    return profile;
+}
+
+} // namespace
+
+VmProfile makeVmProfile(const QString &name)
+{
+    VmProfile profile;
+    profile.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    profile.name = name;
+    profile.qemuDirectory = qEnvironmentVariable("EASY_VULKAN_QEMU_RUNTIME_DIR");
+    if (profile.qemuDirectory.isEmpty()) {
+        const QString localRuntime = QStringLiteral("D:/code/qemu/build-windows-rutabaga");
+        if (QFileInfo(QDir(localRuntime).filePath(QStringLiteral("qemu-system-x86_64.exe"))).isFile()) {
+            profile.qemuDirectory = localRuntime;
+        } else {
+            const QString executable = QStandardPaths::findExecutable(QStringLiteral("qemu-system-x86_64.exe"));
+            if (!executable.isEmpty()) {
+                profile.qemuDirectory = QFileInfo(executable).absolutePath();
+            }
+        }
+    }
+    if (!profile.qemuDirectory.isEmpty()) {
+        const QString firmware = QDir::cleanPath(QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("../pc-bios")));
+        if (QFileInfo(firmware).isDir()) {
+            profile.firmwareDirectory = firmware;
+        }
+    }
+    return profile;
+}
+
+QString vmQemuBinary(const VmProfile &profile)
+{
+    return QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("qemu-system-x86_64.exe"));
+}
+
+QString vmImageTool(const VmProfile &profile)
+{
+    return QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("qemu-img.exe"));
+}
+
+QStringList validateVmProfile(const VmProfile &profile)
+{
+    QStringList errors;
+    if (profile.name.trimmed().isEmpty()) {
+        errors.append(QStringLiteral("请输入虚拟机名称。"));
+    }
+    if (profile.qemuDirectory.isEmpty() || !QFileInfo(vmQemuBinary(profile)).isFile()
+        || !QFileInfo(vmImageTool(profile)).isFile()) {
+        errors.append(QStringLiteral("请选择同时包含 qemu-system-x86_64.exe 和 qemu-img.exe 的 QEMU 目录。"));
+    }
+    if (!profile.firmwareDirectory.isEmpty() && !QFileInfo(profile.firmwareDirectory).isDir()) {
+        errors.append(QStringLiteral("固件目录不存在。"));
+    }
+    if (profile.cpuCount < 1 || profile.cpuCount > 128) {
+        errors.append(QStringLiteral("处理器数量应在 1 到 128 之间。"));
+    }
+    if (profile.memoryMiB < 128 || profile.memoryMiB > 1024 * 1024) {
+        errors.append(QStringLiteral("内存应在 128 MiB 到 1 TiB 之间。"));
+    }
+    if (profile.diskGiB < 1 || profile.diskGiB > 16384) {
+        errors.append(QStringLiteral("磁盘容量应在 1 GiB 到 16 TiB 之间。"));
+    }
+    if (profile.hostSshPort < 0 || profile.hostSshPort > 65535
+        || (profile.hostSshPort != 0 && !profile.networkEnabled)) {
+        errors.append(QStringLiteral("SSH 转发需要启用网络并指定有效的本机端口。"));
+    }
+    if (profile.accelerator != QStringLiteral("whpx") && profile.accelerator != QStringLiteral("tcg")) {
+        errors.append(QStringLiteral("请选择 WHPX 或 TCG。"));
+    }
+    if (profile.diskBus != QStringLiteral("virtio") && profile.diskBus != QStringLiteral("ide")) {
+        errors.append(QStringLiteral("请选择 VirtIO 或 IDE 磁盘接口。"));
+    }
+    const QFileInfo disk(profile.diskImage);
+    if (profile.diskImage.trimmed().isEmpty()) {
+        errors.append(QStringLiteral("请输入可写 qcow2 磁盘路径。"));
+    } else if (disk.exists() && !disk.isFile()) {
+        errors.append(QStringLiteral("可写磁盘路径应指向文件。"));
+    } else if (!disk.exists() && profile.baseImage.isEmpty() && profile.isoImage.isEmpty()) {
+        errors.append(QStringLiteral("新磁盘需要一个安装 ISO 或 qcow2 基础镜像。"));
+    }
+    const auto checkInput = [&errors, &profile](const QString &path, const QString &label) {
+        if (path.isEmpty()) {
+            return;
+        }
+        if (!QFileInfo(path).isFile()) {
+            errors.append(QStringLiteral("%1文件不存在。").arg(label));
+        }
+        if (!profile.diskImage.isEmpty() && comparablePath(path) == comparablePath(profile.diskImage)) {
+            errors.append(QStringLiteral("可写磁盘和%1必须使用不同的文件。").arg(label));
+        }
+    };
+    checkInput(profile.baseImage, QStringLiteral("基础镜像"));
+    checkInput(profile.isoImage, QStringLiteral("安装 ISO"));
+    checkInput(profile.seedImage, QStringLiteral("初始化镜像"));
+
+    static const QSet<QString> managedOptions{
+        QStringLiteral("-name"), QStringLiteral("-L"), QStringLiteral("-machine"),
+        QStringLiteral("-M"), QStringLiteral("-accel"), QStringLiteral("-m"),
+        QStringLiteral("-smp"), QStringLiteral("-display"), QStringLiteral("-vga"), QStringLiteral("-nographic"),
+        QStringLiteral("-qmp"), QStringLiteral("-qmp-pretty"), QStringLiteral("-monitor"),
+        QStringLiteral("-mon"), QStringLiteral("-vnc"), QStringLiteral("-spice"),
+        QStringLiteral("-drive"), QStringLiteral("-hda"), QStringLiteral("-hdb"),
+        QStringLiteral("-hdc"), QStringLiteral("-hdd"), QStringLiteral("-cdrom"),
+        QStringLiteral("-blockdev"), QStringLiteral("-device"), QStringLiteral("-boot"),
+        QStringLiteral("-net"), QStringLiteral("-netdev"), QStringLiteral("-nic"),
+        QStringLiteral("-readconfig"), QStringLiteral("-preconfig"), QStringLiteral("-daemonize"),
+    };
+    for (const auto &argument : profile.extraArguments) {
+        QString option = argument.trimmed().section(QLatin1Char('='), 0, 0);
+        if (option.startsWith(QStringLiteral("--"))) {
+            option.remove(0, 1);
+        }
+        if (managedOptions.contains(option)) {
+            errors.append(QStringLiteral("参数 %1 由管理器设置。").arg(option));
+        }
+    }
+    return errors;
+}
+
+QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
+{
+    QStringList args{
+        QStringLiteral("-name"), qemuOptionPath(profile.name),
+        QStringLiteral("-machine"), QStringLiteral("q35"),
+        QStringLiteral("-accel"), profile.accelerator,
+        QStringLiteral("-m"), QString::number(profile.memoryMiB),
+        QStringLiteral("-smp"), QString::number(profile.cpuCount),
+        QStringLiteral("-display"), QStringLiteral("none"),
+        QStringLiteral("-vga"), QStringLiteral("std"),
+        QStringLiteral("-vnc"), QStringLiteral("127.0.0.1:30,to=99"),
+        QStringLiteral("-qmp"), QStringLiteral("tcp:127.0.0.1:%1,server=on,wait=off").arg(qmpPort),
+        QStringLiteral("-device"), QStringLiteral("qemu-xhci"),
+        QStringLiteral("-device"), QStringLiteral("usb-tablet"),
+        QStringLiteral("-drive"), QStringLiteral("file=%1,if=%2,format=qcow2")
+                                      .arg(qemuOptionPath(profile.diskImage), profile.diskBus),
+    };
+    if (!profile.firmwareDirectory.isEmpty()) {
+        args << QStringLiteral("-L") << QDir::fromNativeSeparators(profile.firmwareDirectory);
+    }
+    if (!profile.isoImage.isEmpty()) {
+        args << QStringLiteral("-drive")
+             << QStringLiteral("file=%1,media=cdrom,readonly=on").arg(qemuOptionPath(profile.isoImage))
+             << QStringLiteral("-boot") << QStringLiteral("order=c,once=d");
+    }
+    if (!profile.seedImage.isEmpty()) {
+        args << QStringLiteral("-drive")
+             << QStringLiteral("file=%1,media=cdrom,readonly=on").arg(qemuOptionPath(profile.seedImage));
+    }
+    const bool windowsStyleDisk = profile.diskBus == QStringLiteral("ide");
+    QString network = windowsStyleDisk ? QStringLiteral("user,model=e1000")
+                                       : QStringLiteral("user,model=virtio-net-pci");
+    if (profile.hostSshPort > 0) {
+        network += QStringLiteral(",hostfwd=tcp:127.0.0.1:%1-:22").arg(profile.hostSshPort);
+    }
+    args << QStringLiteral("-nic") << (profile.networkEnabled ? network : QStringLiteral("none"));
+    if (profile.vulkanEnabled) {
+        args << QStringLiteral("-device")
+             << QStringLiteral("virtio-gpu-rutabaga-pci,gfxstream-vulkan=on,wsi=surfaceless,hostmem=512M");
+    }
+    args.append(profile.extraArguments);
+    return args;
+}
+
+VmProfileStore::VmProfileStore(const QString &filePath)
+    : m_filePath(filePath)
+{
+    if (m_filePath.isEmpty()) {
+        m_filePath = qEnvironmentVariable("EASY_VULKAN_QEMU_PROFILE_STORE");
+    }
+    if (m_filePath.isEmpty()) {
+        m_filePath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation))
+                         .filePath(QStringLiteral("vm-library.json"));
+    }
+    m_filePath = QFileInfo(m_filePath).absoluteFilePath();
+}
+
+QString VmProfileStore::filePath() const
+{
+    return m_filePath;
+}
+
+QVector<VmProfile> VmProfileStore::load(QString *error) const
+{
+    if (error) {
+        error->clear();
+    }
+    QFile file(m_filePath);
+    if (!file.exists()) {
+        return {};
+    }
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) {
+            *error = file.errorString();
+        }
+        return {};
+    }
+    const QByteArray content = file.read(maxLibrarySize + 1);
+    QJsonParseError parseError;
+    const QJsonObject root = QJsonDocument::fromJson(content, &parseError).object();
+    if (content.size() > maxLibrarySize || parseError.error != QJsonParseError::NoError
+        || root.value(QStringLiteral("schemaVersion")).toInt() != schemaVersion
+        || !root.value(QStringLiteral("profiles")).isArray()) {
+        if (error) {
+            *error = QStringLiteral("配置库格式无法读取：%1").arg(m_filePath);
+        }
+        return {};
+    }
+    QSet<QString> usedIds;
+    QVector<VmProfile> profiles;
+    const auto libraryDirectory = QFileInfo(m_filePath).absoluteDir();
+    for (const auto value : root.value(QStringLiteral("profiles")).toArray()) {
+        VmProfile profile = withAbsolutePaths(fromJson(value.toObject()), libraryDirectory);
+        if (!validIdentity(profile, usedIds)) {
+            if (error) {
+                *error = QStringLiteral("配置库包含缺失或重复的虚拟机标识。");
+            }
+            return {};
+        }
+        profile.id = QUuid(profile.id).toString(QUuid::WithoutBraces);
+        usedIds.insert(profile.id);
+        profiles.append(std::move(profile));
+    }
+    return profiles;
+}
+
+bool VmProfileStore::save(const QVector<VmProfile> &profiles, QString *error) const
+{
+    if (error) {
+        error->clear();
+    }
+    QSet<QString> usedIds;
+    QJsonArray array;
+    for (const auto &profile : profiles) {
+        if (!validIdentity(profile, usedIds)) {
+            if (error) {
+                *error = QStringLiteral("虚拟机名称或标识无效。");
+            }
+            return false;
+        }
+        usedIds.insert(QUuid(profile.id).toString(QUuid::WithoutBraces));
+        array.append(toJson(withAbsolutePaths(profile, QDir::current())));
+    }
+    if (!QDir().mkpath(QFileInfo(m_filePath).absolutePath())) {
+        if (error) {
+            *error = QStringLiteral("无法创建配置库目录：%1").arg(m_filePath);
+        }
+        return false;
+    }
+    QSaveFile file(m_filePath);
+    const QByteArray json = QJsonDocument(QJsonObject{
+        {QStringLiteral("schemaVersion"), schemaVersion},
+        {QStringLiteral("profiles"), array},
+    }).toJson();
+    if (json.size() > maxLibrarySize) {
+        if (error) {
+            *error = QStringLiteral("配置库过大。");
+        }
+        return false;
+    }
+    if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit()) {
+        if (error) {
+            *error = file.errorString();
+        }
+        return false;
+    }
+    return true;
+}
+
+bool VmProfileStore::importFile(const QString &path, QString *error) const
+{
+    if (error) {
+        error->clear();
+    }
+    if (!QFileInfo(path).isFile()) {
+        if (error) {
+            *error = QStringLiteral("找不到配置文件：%1").arg(path);
+        }
+        return false;
+    }
+    QString loadError;
+    const auto incoming = VmProfileStore(path).load(&loadError);
+    if (!loadError.isEmpty()) {
+        if (error) {
+            *error = loadError;
+        }
+        return false;
+    }
+    auto profiles = load(&loadError);
+    if (!loadError.isEmpty()) {
+        if (error) {
+            *error = loadError;
+        }
+        return false;
+    }
+    QSet<QString> ids;
+    QSet<QString> disks;
+    for (const auto &profile : std::as_const(profiles)) {
+        ids.insert(profile.id);
+        if (!profile.diskImage.isEmpty()) {
+            disks.insert(comparablePath(profile.diskImage));
+        }
+    }
+    const auto originalSize = profiles.size();
+    for (const auto &profile : incoming) {
+        const QString disk = profile.diskImage.isEmpty() ? QString{} : comparablePath(profile.diskImage);
+        if (ids.contains(profile.id) || (!disk.isEmpty() && disks.contains(disk))) {
+            continue;
+        }
+        profiles.append(profile);
+        ids.insert(profile.id);
+        if (!disk.isEmpty()) {
+            disks.insert(disk);
+        }
+    }
+    return profiles.size() == originalSize || save(profiles, error);
+}
+
+} // namespace launcher

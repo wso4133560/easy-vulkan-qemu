@@ -1,21 +1,25 @@
 #pragma once
 
-#include "launcher_config.h"
-#include "overlay_manager.h"
-#include "qemu_process_controller.h"
+#include "vm_profile.h"
 
+#include <QHash>
 #include <QMainWindow>
 
+class QAction;
 class QCloseEvent;
-class QCheckBox;
-class QGroupBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
 class QPlainTextEdit;
 class QPushButton;
-class QSpinBox;
+class QStackedWidget;
+class QTabWidget;
 
 namespace launcher {
+
+class VmConsole;
+class VmSession;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -26,43 +30,97 @@ public:
 protected:
     void closeEvent(QCloseEvent *event) override;
 
-private slots:
-    void browseQemuBinary();
-    void browseQemuImgBinary();
-    void browseBaseImage();
-    void browseOverlayImage();
-    void startQemu();
-    void stopQemu();
-    void clearLog();
-    void appendLog(const QString &text);
-    void handleProcessStarted();
-    void handleProcessFinished(int exitCode, QProcess::ExitStatus status);
-    void handleProcessError(const QString &message);
-    void handleBackendEvidence(bool ready);
-
 private:
-    LauncherConfig currentConfig() const;
-    void setRunningUi(bool running);
-    void setStatus(const QString &text);
-    ExistingOverlayPolicy chooseOverlayPolicy(bool *cancelled);
+    void buildWindow();
+    void buildActions();
+    QWidget *buildLibrary(QWidget *parent);
+    QWidget *buildWorkspace(QWidget *parent);
+    QWidget *buildOverview(QWidget *parent);
+    QWidget *buildConsole(QWidget *parent);
+    QWidget *buildLogs(QWidget *parent);
+    QWidget *buildEmptyState(QWidget *parent);
 
-    QGroupBox *m_configGroup = nullptr;
-    QLineEdit *m_qemuBinary = nullptr;
-    QLineEdit *m_qemuImgBinary = nullptr;
-    QLineEdit *m_baseImage = nullptr;
-    QLineEdit *m_overlayImage = nullptr;
-    QSpinBox *m_cpuCount = nullptr;
-    QSpinBox *m_memoryMiB = nullptr;
-    QCheckBox *m_vulkanPreset = nullptr;
-    QPlainTextEdit *m_extraArguments = nullptr;
-    QPlainTextEdit *m_commandSummary = nullptr;
+    const VmProfile *selectedProfile() const;
+    VmSession *selectedSession() const;
+    VmSession *sessionFor(const QString &id);
+    void refreshLibrary(const QString &selection = {});
+    void updateLibraryItem(const QString &id);
+    void changeSelection();
+    void refreshSelected();
+    void updateConsoleStatus();
+    void connectConsole(quint16 port);
+    void appendLog(const QString &text);
+    void showCommand();
+    void findLog();
+    void exportLog();
+
+    QString uniqueName(const QString &suggestion) const;
+    QString newDiskPath(const QString &id) const;
+    bool saveProfiles(const QVector<VmProfile> &profiles, const QString &selection);
+    void createProfile();
+    void importDisk();
+    void importProfiles();
+    void editProfile();
+    void duplicateProfile();
+    void removeProfile();
+    void editAndSave(VmProfile profile, const QString &title, const QString &submitText);
+    void startSelected();
+    void forceStopSelected();
+    bool hasActiveSessions() const;
+
+    VmProfileStore m_store;
+    QVector<VmProfile> m_profiles;
+    QHash<QString, VmSession *> m_sessions;
+    QHash<QString, QListWidgetItem *> m_libraryItems;
+    QString m_selectedId;
+    QString m_storeError;
+    QString m_consoleError;
+    quint16 m_consolePort = 0;
+    bool m_consoleConnecting = false;
+    bool m_exitWhenStopped = false;
+
+    QAction *m_createAction = nullptr;
+    QAction *m_importDiskAction = nullptr;
+    QAction *m_importProfilesAction = nullptr;
+    QAction *m_editAction = nullptr;
+    QAction *m_duplicateAction = nullptr;
+    QAction *m_removeAction = nullptr;
+    QAction *m_startAction = nullptr;
+    QAction *m_shutdownAction = nullptr;
+    QAction *m_pauseAction = nullptr;
+    QAction *m_resumeAction = nullptr;
+    QAction *m_resetAction = nullptr;
+    QAction *m_forceAction = nullptr;
+    QAction *m_consoleAction = nullptr;
+
+    QListWidget *m_library = nullptr;
+    QLabel *m_libraryCount = nullptr;
+    QLabel *m_footer = nullptr;
+    QPushButton *m_cancelExitButton = nullptr;
+    QPushButton *m_emptyCreate = nullptr;
+    QStackedWidget *m_workspace = nullptr;
+    QWidget *m_emptyPage = nullptr;
+    QWidget *m_vmPage = nullptr;
+    QTabWidget *m_tabs = nullptr;
+    QLabel *m_title = nullptr;
+    QLabel *m_subtitle = nullptr;
+    QLabel *m_state = nullptr;
+    QLabel *m_statusDetail = nullptr;
+    QLabel *m_resourceSummary = nullptr;
+    QLabel *m_diskSummary = nullptr;
+    QLabel *m_displaySummary = nullptr;
+    QLabel *m_hardwareValue = nullptr;
+    QLabel *m_storageValue = nullptr;
+    QLabel *m_backendValue = nullptr;
+    QLabel *m_guestEvidence = nullptr;
+    QLabel *m_controlValue = nullptr;
+    QLabel *m_sessionError = nullptr;
+    QLabel *m_consoleStatus = nullptr;
+    QLabel *m_consoleAddress = nullptr;
+    QPushButton *m_reconnectButton = nullptr;
+    VmConsole *m_console = nullptr;
+    QLineEdit *m_logSearch = nullptr;
     QPlainTextEdit *m_log = nullptr;
-    QLabel *m_status = nullptr;
-    QLabel *m_backendStatus = nullptr;
-    QPushButton *m_startButton = nullptr;
-    QPushButton *m_stopButton = nullptr;
-    QString m_lastAutoOverlay;
-    QemuProcessController m_controller;
 };
 
 } // namespace launcher

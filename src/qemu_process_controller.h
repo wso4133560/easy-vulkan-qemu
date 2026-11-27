@@ -16,10 +16,12 @@ public:
     bool vulkanDeviceCreated() const;
     QString lastError() const;
     int lastExitCode() const;
+    qint64 processId() const;
 
 public slots:
     void start(const QString &program, const QStringList &arguments);
     void stop();
+    void forceStop();
 
 signals:
     void logReceived(const QString &text);
@@ -43,6 +45,7 @@ private:
     bool m_vulkanDeviceCreated = false;
     QString m_lastError;
     int m_lastExitCode = -1;
+    QString m_recentOutput;
 };
 
 } // namespace launcher

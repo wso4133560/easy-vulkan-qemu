@@ -8,7 +8,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Test)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Network Test)
 
 set(LAUNCHER_CORE_SOURCES
     src/launcher_config.cpp
@@ -16,27 +16,59 @@ set(LAUNCHER_CORE_SOURCES
     src/qemu_process_controller.cpp
 )
 
-add_executable(qemu-vulkan-launcher WIN32
-    src/main.cpp
-    src/main_window.cpp
-    src/main_window.h
+add_library(qemu-manager-core STATIC
+    ${LAUNCHER_CORE_SOURCES}
     src/launcher_config.h
     src/overlay_manager.h
     src/qemu_process_controller.h
-    ${LAUNCHER_CORE_SOURCES}
+    src/vm_profile.cpp
+    src/vm_profile.h
+    src/vm_session.cpp
+    src/vm_session.h
+    src/qmp_client.cpp
+    src/qmp_client.h
 )
-target_include_directories(qemu-vulkan-launcher PRIVATE src)
-target_link_libraries(qemu-vulkan-launcher PRIVATE Qt6::Widgets)
+target_include_directories(qemu-manager-core PUBLIC src)
+target_link_libraries(qemu-manager-core PUBLIC Qt6::Network)
+
+add_library(qemu-workbench-ui STATIC
+    src/main_window.cpp
+    src/main_window.h
+    src/vm_settings_dialog.cpp
+    src/vm_settings_dialog.h
+    src/vm_console.cpp
+    src/vm_console.h
+)
+target_link_libraries(qemu-workbench-ui PUBLIC qemu-manager-core Qt6::Widgets)
+
+add_executable(qemu-vulkan-launcher WIN32 src/main.cpp)
+target_link_libraries(qemu-vulkan-launcher PRIVATE qemu-workbench-ui)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(qemu-launcher-core-tests
-        tests/core_tests.cpp
-        src/launcher_config.h
-        src/overlay_manager.h
-        ${LAUNCHER_CORE_SOURCES}
-    )
-    target_include_directories(qemu-launcher-core-tests PRIVATE src)
-    target_link_libraries(qemu-launcher-core-tests PRIVATE Qt6::Test)
+    add_executable(qemu-vm-profile-tests tests/vm_profile_tests.cpp)
+    target_link_libraries(qemu-vm-profile-tests PRIVATE qemu-manager-core Qt6::Test)
+    add_test(NAME qemu-vm-profile-tests COMMAND qemu-vm-profile-tests)
+
+    add_executable(qemu-launcher-core-tests tests/core_tests.cpp)
+    target_link_libraries(qemu-launcher-core-tests PRIVATE qemu-manager-core Qt6::Test)
     add_test(NAME qemu-launcher-core-tests COMMAND qemu-launcher-core-tests)
+
+    add_executable(qemu-qmp-tests tests/qmp_tests.cpp)
+    target_link_libraries(qemu-qmp-tests PRIVATE qemu-manager-core Qt6::Test)
+    add_test(NAME qemu-qmp-tests COMMAND qemu-qmp-tests)
+
+    add_executable(qemu-vm-console-tests tests/vm_console_tests.cpp src/vm_console.cpp)
+    target_link_libraries(qemu-vm-console-tests PRIVATE qemu-manager-core Qt6::Widgets Qt6::Test)
+    add_test(NAME qemu-vm-console-tests COMMAND qemu-vm-console-tests)
+    set_tests_properties(qemu-vm-console-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(qemu-vm-session-tests tests/vm_session_tests.cpp)
+    target_link_libraries(qemu-vm-session-tests PRIVATE qemu-manager-core Qt6::Test)
+    add_test(NAME qemu-vm-session-tests COMMAND qemu-vm-session-tests)
+
+    add_executable(qemu-workbench-tests tests/vm_workbench_tests.cpp)
+    target_link_libraries(qemu-workbench-tests PRIVATE qemu-workbench-ui Qt6::Test)
+    add_test(NAME qemu-workbench-tests COMMAND qemu-workbench-tests)
+    set_tests_properties(qemu-workbench-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

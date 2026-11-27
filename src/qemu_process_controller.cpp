@@ -45,6 +45,11 @@ int QemuProcessController::lastExitCode() const
     return m_lastExitCode;
 }
 
+qint64 QemuProcessController::processId() const
+{
+    return m_process.processId();
+}
+
 void QemuProcessController::start(const QString &program, const QStringList &arguments)
 {
     if (isRunning()) {
@@ -56,6 +61,7 @@ void QemuProcessController::start(const QString &program, const QStringList &arg
     m_lastExitCode = -1;
     m_gfxstreamInitialized = false;
     m_vulkanDeviceCreated = false;
+    m_recentOutput.clear();
     m_process.setProgram(program);
     m_process.setArguments(arguments);
     emit logReceived(QStringLiteral("启动：") + program + QStringLiteral("\n"));
@@ -74,6 +80,11 @@ void QemuProcessController::stop()
         m_process.kill();
         m_process.waitForFinished(3000);
     }
+}
+
+void QemuProcessController::forceStop()
+{
+    m_process.kill();
 }
 
 void QemuProcessController::readStandardOutput()
@@ -113,7 +124,8 @@ void QemuProcessController::consumeOutput(const QByteArray &data)
     const QString text = QString::fromLocal8Bit(data);
     emit logReceived(text);
 
-    const QString lower = text.toLower();
+    const QString lower = (m_recentOutput + text).toLower();
+    m_recentOutput = lower.right(512);
     const bool gfxstreamSeen = lower.contains(QStringLiteral("gfxstream initialized successfully"));
     const bool vulkanDeviceSeen = lower.contains(QStringLiteral("vulkan"))
                                   && (lower.contains(QStringLiteral("device"))

@@ -1,0 +1,47 @@
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+namespace launcher {
+
+struct VmProfile {
+    QString id;
+    QString name;
+    QString qemuDirectory;
+    QString firmwareDirectory;
+    QString baseImage;
+    QString diskImage;
+    QString isoImage;
+    QString seedImage;
+    int cpuCount = 2;
+    int memoryMiB = 4096;
+    int diskGiB = 32;
+    int hostSshPort = 0;
+    bool vulkanEnabled = false;
+    bool networkEnabled = true;
+    QString accelerator = QStringLiteral("whpx");
+    QString diskBus = QStringLiteral("virtio");
+    QStringList extraArguments;
+};
+
+VmProfile makeVmProfile(const QString &name);
+QStringList validateVmProfile(const VmProfile &profile);
+QString vmQemuBinary(const VmProfile &profile);
+QString vmImageTool(const VmProfile &profile);
+QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort);
+
+class VmProfileStore {
+public:
+    explicit VmProfileStore(const QString &filePath = {});
+    QString filePath() const;
+    QVector<VmProfile> load(QString *error = nullptr) const;
+    bool save(const QVector<VmProfile> &profiles, QString *error = nullptr) const;
+    bool importFile(const QString &path, QString *error = nullptr) const;
+
+private:
+    QString m_filePath;
+};
+
+} // namespace launcher

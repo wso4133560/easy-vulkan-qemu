@@ -1,0 +1,48 @@
+#pragma once
+
+#include "vm_profile.h"
+
+#include <QDialog>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QSpinBox;
+
+namespace launcher {
+
+class VmSettingsDialog final : public QDialog {
+public:
+    VmSettingsDialog(const VmProfile &profile, const QString &title,
+                     const QString &submitText, const QVector<VmProfile> &otherProfiles,
+                     QWidget *parent = nullptr);
+
+    VmProfile profile() const;
+    void accept() override;
+    void reject() override;
+
+private:
+    VmProfile m_original;
+    QVector<VmProfile> m_otherProfiles;
+    QLabel *m_error = nullptr;
+    QLineEdit *m_name = nullptr;
+    QLineEdit *m_qemu = nullptr;
+    QLineEdit *m_firmware = nullptr;
+    QLineEdit *m_disk = nullptr;
+    QLineEdit *m_backing = nullptr;
+    QLineEdit *m_iso = nullptr;
+    QLineEdit *m_seed = nullptr;
+    QComboBox *m_graphics = nullptr;
+    QComboBox *m_accelerator = nullptr;
+    QComboBox *m_diskBus = nullptr;
+    QSpinBox *m_cpu = nullptr;
+    QSpinBox *m_memory = nullptr;
+    QSpinBox *m_diskSize = nullptr;
+    QSpinBox *m_hostSshPort = nullptr;
+    QCheckBox *m_network = nullptr;
+    QPlainTextEdit *m_extra = nullptr;
+};
+
+} // namespace launcher

@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Downloads = "$env:USERPROFILE\Downloads",
     [string]$VmDir = "D:\code\easy-vulkan-qemu\vm\windows-vulkan",
     [string]$Qemu = "D:\code\qemu\build-windows-rutabaga\qemu-system-x86_64.exe",
@@ -7,6 +7,15 @@
 )
 
 $ErrorActionPreference = "Stop"
+if (-not (Test-Path -LiteralPath $Qemu -PathType Leaf)) {
+    throw "QEMU executable not found: $Qemu"
+}
+$Qemu = (Resolve-Path -LiteralPath $Qemu).Path
+$qemuImg = Join-Path (Split-Path -Parent $Qemu) 'qemu-img.exe'
+if (-not (Test-Path -LiteralPath $qemuImg -PathType Leaf)) {
+    throw "qemu-img.exe must be in the same directory as $Qemu"
+}
+
 $logPath = Join-Path $VmDir "install-watcher.log"
 $destinationIso = Join-Path $VmDir "windows11-zh-cn.iso"
 $disk = Join-Path $VmDir "windows.qcow2"
@@ -38,7 +47,10 @@ while (-not (Test-Path $destinationIso)) {
 }
 
 if (-not (Test-Path $disk)) {
-    & "C:\msys64\ucrt64\bin\qemu-img.exe" create -f qcow2 $disk 64G | Out-Null
+    & $qemuImg create -f qcow2 $disk 64G | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "qemu-img.exe failed to create $disk (exit code $LASTEXITCODE)"
+    }
 }
 
 $uefiCode = Join-Path $VmDir "edk2-x86_64-code.fd"
@@ -46,11 +58,6 @@ $uefiSource = Join-Path $BiosDir "edk2-x86_64-code.fd.bz2"
 if (-not (Test-Path $uefiCode) -and (Test-Path $uefiSource)) {
     & "C:\msys64\ucrt64\bin\bunzip2.exe" -k -f $uefiSource
     Copy-Item -LiteralPath (Join-Path $BiosDir "edk2-x86_64-code.fd") -Destination $uefiCode -Force
-}
-
-if (-not (Test-Path $Qemu)) {
-    Log "找不到 QEMU：$Qemu"
-    exit 2
 }
 
 $existing = Get-Process -Name "qemu-system-x86_64" -ErrorAction SilentlyContinue |
