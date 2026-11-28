@@ -41,6 +41,9 @@ private:
     QSpinBox *m_memory = nullptr;
     QSpinBox *m_diskSize = nullptr;
     QSpinBox *m_hostSshPort = nullptr;
+    QLineEdit *m_sshUser = nullptr;
+    QLineEdit *m_sshIdentityFile = nullptr;
+    QLineEdit *m_sshKnownHostsFile = nullptr;
     QCheckBox *m_network = nullptr;
     QPlainTextEdit *m_extra = nullptr;
 };

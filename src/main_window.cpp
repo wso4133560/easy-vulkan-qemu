@@ -1,5 +1,6 @@
 #include "main_window.h"
 
+#include "diagnostics_page.h"
 #include "launcher_config.h"
 #include "vm_console.h"
 #include "vm_session.h"
@@ -629,6 +630,8 @@ QWidget *MainWindow::buildWorkspace(QWidget *parent)
     m_tabs->addTab(buildOverview(m_tabs), icon(Symbol::Overview), QStringLiteral("概览"));
     m_tabs->addTab(buildConsole(m_tabs), icon(Symbol::Screen), QStringLiteral("控制台"));
     m_tabs->addTab(buildLogs(m_tabs), icon(Symbol::Logs), QStringLiteral("日志"));
+    m_diagnosticsPage = new DiagnosticsPage(m_tabs);
+    m_tabs->addTab(m_diagnosticsPage, icon(Symbol::Settings), QStringLiteral("诊断"));
     layout->addWidget(m_tabs, 1);
     m_workspace->addWidget(m_emptyPage);
     m_workspace->addWidget(m_vmPage);
@@ -697,6 +700,9 @@ QWidget *MainWindow::buildOverview(QWidget *parent)
     preview->setObjectName(QStringLiteral("commandPreviewButton"));
     connect(preview, &QPushButton::clicked, this, &MainWindow::showCommand);
     detailsHeader->addWidget(preview);
+    auto *diagnostics = new QPushButton(QStringLiteral("打开诊断"), details);
+    connect(diagnostics, &QPushButton::clicked, this, [this] { m_tabs->setCurrentWidget(m_diagnosticsPage); });
+    detailsHeader->addWidget(diagnostics);
     detailsLayout->addLayout(detailsHeader);
 
     auto *grid = new QGridLayout;
@@ -958,7 +964,7 @@ void MainWindow::changeSelection()
 void MainWindow::refreshSelected()
 {
     const auto *profile = selectedProfile();
-    const auto *session = selectedSession();
+    auto *session = selectedSession();
     const auto state = session ? session->state() : VmSession::State::Stopped;
     const bool active = session && session->isActive();
     const bool available = m_storeError.isEmpty();
@@ -1057,9 +1063,14 @@ void MainWindow::refreshSelected()
                                 ? QStringLiteral("未启用")
                                 : (session->backendReady() ? QStringLiteral("已检测到宿主初始化")
                                                            : (active ? QStringLiteral("等待初始化日志") : QStringLiteral("未初始化"))));
-    m_guestEvidence->setText(profile->vulkanEnabled
-                                 ? QStringLiteral("客户机 Vulkan 操作与按 PID 采样待验证")
-                                 : QStringLiteral("未启用"));
+    const auto &run = session->diagnostics().vulkan();
+    auto evidence = run.value("summary").toString(profile->vulkanEnabled ?
+                      QStringLiteral("可在诊断页验证客户机计算和宿主 GPU 活动") : QStringLiteral("未启用"));
+    if (!active && !run.isEmpty()) {
+        evidence = QStringLiteral("上次会话 · %1").arg(evidence);
+    }
+    m_guestEvidence->setText(evidence);
+    m_diagnosticsPage->display(*profile, session);
     const auto error = session->lastError();
     m_sessionError->setText(error);
     m_sessionError->setVisible(!error.isEmpty());
@@ -1355,7 +1366,11 @@ void MainWindow::editAndSave(VmProfile profile, const QString &title, const QStr
     } else {
         *existing = profile;
     }
-    saveProfiles(profiles, profile.id);
+    if (saveProfiles(profiles, profile.id)) {
+        if (auto *session = m_sessions.value(profile.id)) {
+            session->diagnostics().clear();
+        }
+    }
 }
 
 void MainWindow::startSelected()

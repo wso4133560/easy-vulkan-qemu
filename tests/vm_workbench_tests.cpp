@@ -3,20 +3,47 @@
 #include "vm_profile.h"
 
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QListWidget>
 #include <QPlainTextEdit>
-#include <QProcess>
+#include <QPushButton>
 #include <QScopeGuard>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolButton>
 #include <QtTest>
 
 using namespace launcher;
+
+namespace {
+
+QJsonObject exportDiagnostics(QPushButton *button, const QString &path)
+{
+    const bool wasNonNative = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    const auto restore = qScopeGuard([wasNonNative] {
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, wasNonNative);
+    });
+    QTimer::singleShot(0, button, [path] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            dialog->setOption(QFileDialog::DontConfirmOverwrite);
+            dialog->selectFile(path);
+            QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+        }
+    });
+    button->click();
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject{};
+}
+
+} // namespace
 
 class VmWorkbenchTests final : public QObject {
     Q_OBJECT
@@ -50,6 +77,47 @@ private slots:
         QVERIFY(window.findChild<VmConsole *>(QStringLiteral("vmConsole")));
     }
 
+    void diagnosticsBelongToTheSelectedVm()
+    {
+        const QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto previousStore = qgetenv("EASY_VULKAN_QEMU_PROFILE_STORE");
+        const auto restore = qScopeGuard([previousStore] { qputenv("EASY_VULKAN_QEMU_PROFILE_STORE", previousStore); });
+        const auto path = directory.filePath("library.json");
+        qputenv("EASY_VULKAN_QEMU_PROFILE_STORE", QFile::encodeName(path));
+        auto first = makeVmProfile("Incomplete runtime");
+        first.qemuDirectory = directory.filePath("missing-runtime");
+        auto second = makeVmProfile("Other VM");
+        QVERIFY(VmProfileStore(path).save({first, second}));
+        MainWindow window;
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.show();
+        auto *list = window.findChild<QListWidget *>("vmLibrary");
+        auto *tabs = window.findChild<QTabWidget *>("vmTabs");
+        auto *page = window.findChild<QWidget *>("vmDiagnosticsPage");
+        auto *check = window.findChild<QPushButton *>("runtimeCheckButton");
+        auto *verify = window.findChild<QPushButton *>("verifyVulkanButton");
+        auto *save = window.findChild<QPushButton *>("exportDiagnosticsButton");
+        QVERIFY2(list && tabs && page && check && verify && save, "VM diagnostics controls are missing");
+        tabs->setCurrentWidget(page);
+        list->setCurrentRow(0);
+        QVERIFY(check->isEnabled());
+        QVERIFY(!verify->isEnabled());
+        QVERIFY(!save->isEnabled());
+        check->click();
+        QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(), 15000);
+        const auto report = exportDiagnostics(save, directory.filePath("report.json"));
+        QCOMPARE(report.value("vmId").toString(), first.id);
+        const auto environment = report.value("environment").toObject();
+        QVERIFY(environment.contains("ok") && !environment.value("ok").toBool());
+        QVERIFY(!environment.value("checks").toArray().isEmpty());
+        QVERIFY(report.value("vulkan").toObject().isEmpty());
+        list->setCurrentRow(1);
+        QVERIFY(!save->isEnabled());
+        list->setCurrentRow(0);
+        QVERIFY(save->isEnabled());
+    }
+
     void ubuntuVulkanThroughWorkbench()
     {
         const QString source = qEnvironmentVariable("EASY_VULKAN_QEMU_TEST_UBUNTU_PROFILE");
@@ -66,7 +134,6 @@ private slots:
         QVERIFY(!profiles.isEmpty());
         auto ubuntu = profiles.first();
         QVERIFY(ubuntu.vulkanEnabled && ubuntu.hostSshPort > 0);
-        const QString guestDirectory = QFileInfo(ubuntu.diskImage).absolutePath();
         ubuntu.baseImage = ubuntu.diskImage;
         ubuntu.diskImage = directory.filePath(QStringLiteral("workbench-test.qcow2"));
         auto disposableProfiles = profiles;
@@ -89,8 +156,17 @@ private slots:
         auto *vulkan = window.findChild<QLabel *>(QStringLiteral("vmVulkanStatus"));
         auto *log = window.findChild<QPlainTextEdit *>(QStringLiteral("sessionLog"));
         QVERIFY(library && start && pause && resume && shutdown && tabs && console && vulkan && log);
+        auto *diagnostics = window.findChild<QWidget *>("vmDiagnosticsPage");
+        auto *check = window.findChild<QPushButton *>("runtimeCheckButton");
+        auto *verify = window.findChild<QPushButton *>("verifyVulkanButton");
+        auto *save = window.findChild<QPushButton *>("exportDiagnosticsButton");
+        auto *outcome = window.findChild<QLabel *>("vulkanCheckStatus");
+        QVERIFY(diagnostics && check && verify && save && outcome);
         library->setCurrentRow(0);
         QCOMPARE(library->currentItem()->text(), ubuntu.name);
+        tabs->setCurrentWidget(diagnostics);
+        check->click();
+        QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(), 30000);
         QVERIFY(start->isEnabled());
         start->click();
         tabs->setCurrentIndex(1);
@@ -98,49 +174,52 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(vulkan->text().contains(QStringLiteral("已检测到")), 15000);
 
         QDir result(evidence);
-        const QString login = QStringLiteral("ubuntu@127.0.0.1");
-        const QStringList ssh{
-            QStringLiteral("-o"), QStringLiteral("BatchMode=yes"),
-            QStringLiteral("-o"), QStringLiteral("ConnectTimeout=3"),
-            QStringLiteral("-o"), QStringLiteral("StrictHostKeyChecking=yes"),
-            QStringLiteral("-o"), QStringLiteral("UserKnownHostsFile=%1/.ssh/known_hosts").arg(guestDirectory),
-            QStringLiteral("-i"), guestDirectory + QStringLiteral("/.ssh/guest_ed25519"),
-            QStringLiteral("-p"), QString::number(ubuntu.hostSshPort), login,
-            QStringLiteral("cd ~ && VK_DRIVER_FILES=/usr/share/vulkan/icd.d/gfxstream_vk_icd.json "
-                           "./vk-readback vk-readback.spv 0"),
-        };
-        QElapsedTimer timer;
-        timer.start();
-        QByteArray guestOutput;
-        while (timer.elapsed() < 45000) {
-            QProcess probe;
-            probe.start(QStringLiteral("ssh.exe"), ssh);
-            if (!probe.waitForFinished(7000)) {
-                probe.kill();
-                probe.waitForFinished(2000);
-            }
-            guestOutput = probe.readAllStandardOutput() + probe.readAllStandardError();
-            if (probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0
-                && guestOutput.contains("PASS words=262144")) {
-                break;
-            }
-            QTest::qWait(800);
+        tabs->setCurrentWidget(diagnostics);
+        // Initialization can be exported before the first guest workload.
+        const auto initialization = exportDiagnostics(save, result.filePath("workbench-initialization.json"));
+        const auto backend = initialization.value("backend").toObject();
+        QVERIFY(backend.value("initialized").toBool());
+        QVERIFY(backend.value("qemuPid").toInteger() > 0);
+        QVERIFY(QDateTime::fromString(backend.value("observedAt").toString(), Qt::ISODateWithMs).isValid());
+        QVERIFY(initialization.value("vulkan").toObject().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(verify->isEnabled(), 10000);
+        verify->click();
+        QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(), 90000);
+        const auto report = exportDiagnostics(save, result.filePath("workbench-diagnostics.json"));
+        QCOMPARE(report.value("vmId").toString(), ubuntu.id);
+        const auto environment = report.value("environment").toObject();
+        QVERIFY2(environment.value("ok").toBool(), qPrintable(QString::fromUtf8(QJsonDocument(environment).toJson())));
+        const auto run = report.value("vulkan").toObject();
+        QVERIFY2(run.value("status") == "verified", qPrintable(QString::fromUtf8(QJsonDocument(run).toJson())));
+        const auto guest = run.value("guest").toObject();
+        QVERIFY(guest.value("verified").toBool());
+        QVERIFY(guest.value("device").toString().contains("GFXStream", Qt::CaseInsensitive));
+        QCOMPARE(guest.value("words").toInt(), 262144);
+        const auto host = run.value("host").toObject();
+        QVERIFY(host.value("computeActivity").toBool());
+        QVERIFY(host.value("samples").toArray().size() >= 2);
+        const auto pid = run.value("qemuPid").toInteger();
+        QVERIFY(pid > 0);
+        for (const auto &row : host.value("samples").toArray()) {
+            QCOMPARE(row.toObject().value("pid").toInteger(), pid);
         }
-        QVERIFY2(guestOutput.contains("PASS words=262144"), guestOutput.constData());
-        QVERIFY(guestOutput.contains("AMD Radeon 780M Graphics"));
-        QFile proof(result.filePath(QStringLiteral("workbench-ubuntu-vulkan.log")));
-        QVERIFY(proof.open(QIODevice::WriteOnly));
-        proof.write(guestOutput);
-        proof.close();
+        QVERIFY(window.grab().save(result.filePath("workbench-ubuntu-diagnostics.png")));
 
+        tabs->setCurrentIndex(1);
         QTest::qWait(800);
         QVERIFY(window.grab().save(result.filePath(QStringLiteral("workbench-ubuntu-console.png"))));
         tabs->setCurrentIndex(0);
         QTest::qWait(120);
         QVERIFY(window.grab().save(result.filePath(QStringLiteral("workbench-ubuntu-overview.png"))));
+        tabs->setCurrentWidget(diagnostics);
+        verify->click();
+        QVERIFY(!save->isEnabled());
         QVERIFY(pause->isEnabled());
         pause->click();
         QTRY_VERIFY(resume->isEnabled());
+        QTRY_VERIFY(save->isEnabled());
+        const auto interrupted = exportDiagnostics(save, result.filePath("workbench-interrupted.json"));
+        QCOMPARE(interrupted.value("vulkan").toObject().value("status").toString(), QStringLiteral("cancelled"));
         resume->click();
         QTRY_VERIFY(pause->isEnabled());
         pause->click();

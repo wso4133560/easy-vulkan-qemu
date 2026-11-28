@@ -18,6 +18,7 @@ class QTabWidget;
 
 namespace launcher {
 
+class DiagnosticsPage;
 class VmConsole;
 class VmSession;
 
@@ -102,6 +103,7 @@ private:
     QWidget *m_emptyPage = nullptr;
     QWidget *m_vmPage = nullptr;
     QTabWidget *m_tabs = nullptr;
+    DiagnosticsPage *m_diagnosticsPage = nullptr;
     QLabel *m_title = nullptr;
     QLabel *m_subtitle = nullptr;
     QLabel *m_state = nullptr;

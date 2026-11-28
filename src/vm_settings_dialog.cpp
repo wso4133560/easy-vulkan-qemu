@@ -30,7 +30,8 @@ enum class PathKind {
     Directory,
     WritableDisk,
     BackingDisk,
-    Iso
+    Iso,
+    SshFile
 };
 
 QWidget *pathField(QWidget *parent, QLineEdit *&field, const QString &name,
@@ -76,6 +77,9 @@ QWidget *pathField(QWidget *parent, QLineEdit *&field, const QString &name,
             selected = QFileDialog::getOpenFileName(row, QStringLiteral("选择 ISO 镜像"), start,
                                                      QStringLiteral("光盘镜像 (*.iso);;所有文件 (*)"));
             break;
+        case PathKind::SshFile:
+            selected = QFileDialog::getOpenFileName(row, QStringLiteral("选择 SSH 文件"), start);
+            break;
         }
         if (!selected.isEmpty()) {
             editor->setText(QDir::toNativeSeparators(selected));
@@ -109,8 +113,9 @@ auto fields(const VmProfile &profile)
 {
     return std::tie(profile.name, profile.qemuDirectory, profile.firmwareDirectory,
                     profile.diskImage, profile.baseImage, profile.isoImage, profile.seedImage,
-                    profile.cpuCount, profile.memoryMiB, profile.diskGiB, profile.hostSshPort, profile.vulkanEnabled,
-                    profile.networkEnabled, profile.accelerator, profile.diskBus,
+                    profile.cpuCount, profile.memoryMiB, profile.diskGiB, profile.hostSshPort,
+                    profile.sshUser, profile.sshIdentityFile, profile.sshKnownHostsFile,
+                    profile.vulkanEnabled, profile.networkEnabled, profile.accelerator, profile.diskBus,
                     profile.extraArguments);
 }
 
@@ -249,21 +254,35 @@ VmSettingsDialog::VmSettingsDialog(const VmProfile &profile, const QString &titl
                      pathField(advancedPage, m_firmware, QStringLiteral("firmwareDirectoryPath"),
                                profile.firmwareDirectory, PathKind::Directory,
                                QStringLiteral("留空使用 QEMU 默认搜索路径")));
-    m_hostSshPort = new QSpinBox(advancedPage);
-    m_hostSshPort->setObjectName(QStringLiteral("hostSshPort"));
-    m_hostSshPort->setRange(0, 65535);
-    m_hostSshPort->setSpecialValueText(QStringLiteral("关闭"));
-    m_hostSshPort->setValue(profile.hostSshPort);
-    m_hostSshPort->setToolTip(QStringLiteral("将 127.0.0.1 上的端口转发到客户机 TCP 22。"));
-    advanced->addRow(QStringLiteral("本机 SSH 转发"), m_hostSshPort);
-    m_hostSshPort->setEnabled(m_network->isChecked());
-    connect(m_network, &QCheckBox::toggled, m_hostSshPort, &QSpinBox::setEnabled);
     m_extra = new QPlainTextEdit(profile.extraArguments.join(QLatin1Char('\n')), advancedPage);
     m_extra->setObjectName(QStringLiteral("extraArguments"));
     m_extra->setPlaceholderText(QStringLiteral("每行一个参数，开关与值分别占一行"));
     m_extra->setMinimumHeight(92);
     advanced->addRow(QStringLiteral("额外参数"), m_extra);
     advanced->addRow(fieldHint(advancedPage, QStringLiteral("硬件、存储、显示和本地控制参数由管理器生成。")));
+
+    auto *ssh = formPage(tabs, QStringLiteral("SSH 与验证"));
+    auto *sshPage = ssh->parentWidget();
+    m_hostSshPort = new QSpinBox(sshPage);
+    m_hostSshPort->setObjectName(QStringLiteral("hostSshPort"));
+    m_hostSshPort->setRange(0, 65535);
+    m_hostSshPort->setSpecialValueText(QStringLiteral("关闭"));
+    m_hostSshPort->setValue(profile.hostSshPort);
+    m_hostSshPort->setToolTip(QStringLiteral("将 127.0.0.1 上的端口转发到客户机 TCP 22。"));
+    ssh->addRow(QStringLiteral("本机 SSH 转发"), m_hostSshPort);
+    m_hostSshPort->setEnabled(m_network->isChecked());
+    connect(m_network, &QCheckBox::toggled, m_hostSshPort, &QSpinBox::setEnabled);
+    m_sshUser = new QLineEdit(profile.sshUser, sshPage);
+    m_sshUser->setObjectName(QStringLiteral("sshUser"));
+    m_sshUser->setPlaceholderText(QStringLiteral("例如 ubuntu"));
+    ssh->addRow(QStringLiteral("来宾 SSH 用户名"), m_sshUser);
+    ssh->addRow(QStringLiteral("SSH 私钥文件"),
+                pathField(sshPage, m_sshIdentityFile, QStringLiteral("sshIdentityFile"),
+                          profile.sshIdentityFile, PathKind::SshFile, QStringLiteral("自动查找 guest_ed25519")));
+    ssh->addRow(QStringLiteral("已核对的 known_hosts"),
+                pathField(sshPage, m_sshKnownHostsFile, QStringLiteral("sshKnownHostsFile"),
+                          profile.sshKnownHostsFile, PathKind::SshFile, QStringLiteral("自动查找 known_hosts")));
+    ssh->addRow(fieldHint(sshPage, QStringLiteral("Vulkan 验证通过 SSH 登录来宾。路径留空时，先在可写磁盘旁，再在基础镜像旁查找同时包含 guest_ed25519 和 known_hosts 的 .ssh 目录。文件存放在其他位置时，请填写两项路径。")));
 
     m_error = new QLabel(this);
     m_error->setObjectName(QStringLiteral("settingsError"));
@@ -302,6 +321,9 @@ VmProfile VmSettingsDialog::profile() const
     result.vulkanEnabled = m_graphics->currentData().toBool();
     result.networkEnabled = m_network->isChecked();
     result.hostSshPort = result.networkEnabled ? m_hostSshPort->value() : 0;
+    result.sshUser = m_sshUser->text().trimmed();
+    result.sshIdentityFile = QDir::fromNativeSeparators(m_sshIdentityFile->text().trimmed());
+    result.sshKnownHostsFile = QDir::fromNativeSeparators(m_sshKnownHostsFile->text().trimmed());
     result.accelerator = m_accelerator->currentData().toString();
     result.diskBus = m_diskBus->currentData().toString();
     result.extraArguments = parseExtraArguments(m_extra->toPlainText());
@@ -351,6 +373,9 @@ void VmSettingsDialog::reject()
     original.baseImage = QDir::fromNativeSeparators(original.baseImage);
     original.isoImage = QDir::fromNativeSeparators(original.isoImage);
     original.seedImage = QDir::fromNativeSeparators(original.seedImage);
+    original.sshUser = original.sshUser.trimmed();
+    original.sshIdentityFile = QDir::fromNativeSeparators(original.sshIdentityFile.trimmed());
+    original.sshKnownHostsFile = QDir::fromNativeSeparators(original.sshKnownHostsFile.trimmed());
     const auto current = profile();
     if (fields(current) != fields(original)) {
         QMessageBox dialog(QMessageBox::Question, QStringLiteral("未保存的设置"),

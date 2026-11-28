@@ -24,12 +24,19 @@ struct VmProfile {
     QString accelerator = QStringLiteral("whpx");
     QString diskBus = QStringLiteral("virtio");
     QStringList extraArguments;
+    QString sshUser = QStringLiteral("ubuntu");
+    QString sshIdentityFile;
+    QString sshKnownHostsFile;
 };
 
 VmProfile makeVmProfile(const QString &name);
 QStringList validateVmProfile(const VmProfile &profile);
 QString vmQemuBinary(const VmProfile &profile);
 QString vmImageTool(const VmProfile &profile);
+QString vmGuestIdentityFile(const VmProfile &profile);
+QString vmGuestKnownHostsFile(const VmProfile &profile);
+QString vmSshExecutable();
+QStringList vulkanGuestConfigurationIssues(const VmProfile &profile);
 QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort);
 
 class VmProfileStore {

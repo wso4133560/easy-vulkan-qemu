@@ -38,6 +38,10 @@ Windows 每秒采集一次 `\GPU Engine(*)\Utilization Percentage`，保留 PID 
 
 这个镜像是 Ubuntu Server，控制台提供文本终端，`ubuntu` 用户使用 SSH 密钥登录。硬件验证覆盖无窗口 Vulkan 计算和回读，桌面会话、窗口交换链及 Vulkan 应用画面呈现尚未验证。
 
+## 工作台诊断页验收
+
+2026-11-28 03:05 UTC，通过 Windows 原生界面在临时 overlay 启动同一 Ubuntu。启动前五项环境检查通过，启动后先导出 gfxstream 初始化记录，再点击 **验证 Vulkan**。6 秒内完成 5,255 次调度，262,144 个整数回读正确。5 个采样时刻均观测到 QEMU PID 36900 的 Compute 0 活动，该引擎的峰值为 74.61%。再次验证时暂停客体，界面将这次结果记录为中断，随后客体正常关机。 [原生界面截图](../temp/workbench-diagnostics-native/workbench-ubuntu-diagnostics.png) · [导出的完整报告](../temp/workbench-diagnostics-native/workbench-diagnostics.json) · [中断报告](../temp/workbench-diagnostics-native/workbench-interrupted.json)
+
 ## 登录与复测
 
 从仓库根目录执行以下 PowerShell 命令。私钥和已核对的宿主公钥记录位于 Git 忽略的 VM 目录内，Windows ACL 仅授权当前用户。
@@ -57,7 +61,7 @@ cd "$HOME"
 ./vk-readback vk-readback.spv 0
 ```
 
-一次调度的期望结果是 `PASS words=262144 dispatches=1`，校验和为 `0001ff72978d7e24`。源文件 `vk-readback.c` 和 `vk-readback.comp` 保存在客体用户目录和本机 `temp/ubuntu-vulkan/`。客体内安装了 Ubuntu 的 `gcc`、`libvulkan-dev`、`glslang-tools`、`vulkan-tools` 和 `mesa-vulkan-drivers`，可以重编译并校验 SPIR-V。
+一次调度的期望结果是 `PASS words=262144 dispatches=1`，校验和为 `0001ff72978d7e24`。仓库保存了[回读程序](../guest/vulkan-probe/vk-readback.c)和[计算着色器](../guest/vulkan-probe/vk-readback.comp)。要准备另一个 Ubuntu 客体，请把这两个文件放入对应 SSH 用户的主目录，安装 `gcc`、`libvulkan-dev`、`glslang-tools`、`spirv-tools`、`vulkan-tools` 和提供 GFXStream ICD 的 `mesa-vulkan-drivers`，在该目录执行以下命令。工作台的 **诊断 → 验证 Vulkan** 会调用这个程序。
 
 ```bash
 gcc -std=c17 -O2 -Wall -Wextra -Werror vk-readback.c -lvulkan -o vk-readback

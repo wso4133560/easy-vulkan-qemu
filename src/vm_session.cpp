@@ -36,6 +36,8 @@ VmSession::VmSession(QObject *parent)
     m_connectionRetry.setInterval(550);
     m_shutdownTimeout.setSingleShot(true);
     m_shutdownTimeout.setInterval(20000);
+    connect(&m_diagnostics, &VmDiagnostics::changed, this, &VmSession::changed);
+    connect(&m_diagnostics, &VmDiagnostics::message, this, &VmSession::appendLog);
 
     connect(&m_mediaTimeout, &QTimer::timeout, this, [this] {
         reportError(QStringLiteral("qemu-img 操作超时。"));
@@ -79,6 +81,9 @@ VmSession::VmSession(QObject *parent)
     connect(&m_qemu, &QemuProcessController::logReceived, this, &VmSession::appendLog);
     connect(&m_qemu, &QemuProcessController::backendEvidenceChanged, this, [this](bool ready) {
         m_backendReady = ready;
+        if (ready) {
+            m_diagnostics.recordBackendInitialization(pid());
+        }
         emit changed();
     });
     connect(&m_qmp, &QmpClient::readyChanged, this, &VmSession::onQmpReady);
@@ -154,6 +159,9 @@ qint64 VmSession::pid() const
 void VmSession::setState(State state)
 {
     m_state = state;
+    if (state != State::Running && m_diagnostics.verifyingVulkan()) {
+        m_diagnostics.cancelVulkan(QStringLiteral("虚拟机已离开运行状态，验证已中断"));
+    }
     emit changed();
 }
 
@@ -200,6 +208,7 @@ void VmSession::start(const VmProfile &profile)
         return;
     }
     m_profile = profile;
+    m_diagnostics.newBoot();
     m_log.clear();
     m_lastError.clear();
     m_forcedStop = false;
@@ -223,6 +232,13 @@ void VmSession::start(const VmProfile &profile)
     }
     setState(State::Preparing);
     startMediaPreparation();
+}
+
+void VmSession::verifyVulkan()
+{
+    if (m_state == State::Running) {
+        m_diagnostics.verifyVulkan(m_profile, pid());
+    }
 }
 
 void VmSession::startMediaPreparation()
@@ -384,12 +400,13 @@ void VmSession::handleReply(const QString &id, const QJsonObject &reply)
         if (!m_shutdownTimeout.isActive()) {
             const auto state = result.toObject().value(QStringLiteral("status")).toString();
             if (state == QStringLiteral("running")) {
-                m_state = State::Running;
+                setState(State::Running);
             } else if (state == QStringLiteral("shutdown")) {
-                m_state = State::ShuttingDown;
+                setState(State::ShuttingDown);
             } else {
-                m_state = State::Paused;
+                setState(State::Paused);
             }
+            return;
         }
     } else if (command == QStringLiteral("query-vnc")) {
         const auto info = result.toObject();
@@ -406,6 +423,9 @@ void VmSession::handleReply(const QString &id, const QJsonObject &reply)
         }
     } else if (command == QStringLiteral("stop") || command == QStringLiteral("cont")
                || command == QStringLiteral("system_reset")) {
+        if (command == QStringLiteral("system_reset")) {
+            m_diagnostics.clearVulkan();
+        }
         sendCommand(QStringLiteral("query-status"));
     }
     emit changed();
@@ -414,6 +434,11 @@ void VmSession::handleReply(const QString &id, const QJsonObject &reply)
 void VmSession::handleEvent(const QString &name, const QJsonObject &data)
 {
     if (name == QStringLiteral("STOP") || name == QStringLiteral("RESUME") || name == QStringLiteral("RESET")) {
+        if (name == QStringLiteral("RESET")) {
+            m_diagnostics.clearVulkan();
+        } else if (name == QStringLiteral("STOP")) {
+            m_diagnostics.cancelVulkan(QStringLiteral("虚拟机已暂停，验证已中断"));
+        }
         appendLog(QStringLiteral("QMP %1\n").arg(name));
         sendCommand(QStringLiteral("query-status"));
     } else if (name == QStringLiteral("SHUTDOWN")) {
@@ -435,6 +460,7 @@ void VmSession::shutdown()
 void VmSession::forceStop()
 {
     m_forcedStop = true;
+    m_diagnostics.cancelVulkan(QStringLiteral("虚拟机正在停止，验证已中断"));
     if (m_state == State::Preparing) {
         m_imageProcess.kill();
     } else if (m_qemu.isRunning()) {

@@ -2,6 +2,7 @@
 
 #include "qemu_process_controller.h"
 #include "qmp_client.h"
+#include "vm_diagnostics.h"
 #include "vm_profile.h"
 
 #include <QHash>
@@ -34,8 +35,11 @@ public:
     QString log() const;
     QString lastError() const;
     qint64 pid() const;
+    VmDiagnostics &diagnostics() { return m_diagnostics; }
+    const VmDiagnostics &diagnostics() const { return m_diagnostics; }
 
     void start(const VmProfile &profile);
+    void verifyVulkan();
     void shutdown();
     void forceStop();
     void setPaused(bool paused);
@@ -80,6 +84,7 @@ private:
     QProcess m_imageProcess;
     QemuProcessController m_qemu;
     QmpClient m_qmp;
+    VmDiagnostics m_diagnostics;
 };
 
 } // namespace launcher

@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
@@ -33,6 +34,46 @@ QString comparablePath(const QString &path)
     return QDir::cleanPath(absolute).toCaseFolded();
 }
 
+struct GuestSshFiles {
+    QString identity;
+    QString knownHosts;
+};
+
+GuestSshFiles guestSshFiles(const VmProfile &profile)
+{
+    const auto absolutePath = [](const QString &path) {
+        return path.isEmpty() ? QString{} : QFileInfo(path).absoluteFilePath();
+    };
+    GuestSshFiles files{absolutePath(profile.sshIdentityFile), absolutePath(profile.sshKnownHostsFile)};
+    if (!files.identity.isEmpty() && !files.knownHosts.isEmpty()) {
+        return files;
+    }
+    const QString configured = files.identity.isEmpty() ? files.knownHosts : files.identity;
+    const QString configuredDir = configured.isEmpty()
+        ? QString{} : comparablePath(QFileInfo(configured).absolutePath());
+    for (const auto &image : {profile.diskImage, profile.baseImage}) {
+        if (image.trimmed().isEmpty()) {
+            continue;
+        }
+        const QDir sshDir(QFileInfo(image).absoluteDir().filePath(QStringLiteral(".ssh")));
+        if (!configuredDir.isEmpty() && configuredDir != comparablePath(sshDir.path())) {
+            continue;
+        }
+        const QString identity = sshDir.filePath(QStringLiteral("guest_ed25519"));
+        const QString knownHosts = sshDir.filePath(QStringLiteral("known_hosts"));
+        if (QFileInfo(identity).isFile() && QFileInfo(knownHosts).isFile()) {
+            if (files.identity.isEmpty()) {
+                files.identity = identity;
+            }
+            if (files.knownHosts.isEmpty()) {
+                files.knownHosts = knownHosts;
+            }
+            break;
+        }
+    }
+    return files;
+}
+
 bool validIdentity(const VmProfile &profile, const QSet<QString> &usedIds)
 {
     return !QUuid(profile.id).isNull() && !profile.name.trimmed().isEmpty()
@@ -52,6 +93,8 @@ VmProfile withAbsolutePaths(VmProfile profile, const QDir &directory)
     resolve(profile.diskImage);
     resolve(profile.isoImage);
     resolve(profile.seedImage);
+    resolve(profile.sshIdentityFile);
+    resolve(profile.sshKnownHostsFile);
     return profile;
 }
 
@@ -70,6 +113,9 @@ QJsonObject toJson(const VmProfile &profile)
         {QStringLiteral("memoryMiB"), profile.memoryMiB},
         {QStringLiteral("diskGiB"), profile.diskGiB},
         {QStringLiteral("hostSshPort"), profile.hostSshPort},
+        {QStringLiteral("sshUser"), profile.sshUser},
+        {QStringLiteral("sshIdentityFile"), profile.sshIdentityFile},
+        {QStringLiteral("sshKnownHostsFile"), profile.sshKnownHostsFile},
         {QStringLiteral("vulkanEnabled"), profile.vulkanEnabled},
         {QStringLiteral("networkEnabled"), profile.networkEnabled},
         {QStringLiteral("accelerator"), profile.accelerator},
@@ -93,6 +139,9 @@ VmProfile fromJson(const QJsonObject &value)
     profile.memoryMiB = value.value(QStringLiteral("memoryMiB")).toInt(profile.memoryMiB);
     profile.diskGiB = value.value(QStringLiteral("diskGiB")).toInt(profile.diskGiB);
     profile.hostSshPort = value.value(QStringLiteral("hostSshPort")).toInt(profile.hostSshPort);
+    profile.sshUser = value.value(QStringLiteral("sshUser")).toString(profile.sshUser);
+    profile.sshIdentityFile = value.value(QStringLiteral("sshIdentityFile")).toString();
+    profile.sshKnownHostsFile = value.value(QStringLiteral("sshKnownHostsFile")).toString();
     profile.vulkanEnabled = value.value(QStringLiteral("vulkanEnabled")).toBool(profile.vulkanEnabled);
     profile.networkEnabled = value.value(QStringLiteral("networkEnabled")).toBool(profile.networkEnabled);
     profile.accelerator = value.value(QStringLiteral("accelerator")).toString(profile.accelerator);
@@ -141,6 +190,62 @@ QString vmQemuBinary(const VmProfile &profile)
 QString vmImageTool(const VmProfile &profile)
 {
     return QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("qemu-img.exe"));
+}
+
+QString vmGuestIdentityFile(const VmProfile &profile)
+{
+    return guestSshFiles(profile).identity;
+}
+
+QString vmGuestKnownHostsFile(const VmProfile &profile)
+{
+    return guestSshFiles(profile).knownHosts;
+}
+
+QString vmSshExecutable()
+{
+#ifdef Q_OS_WIN
+    return QStandardPaths::findExecutable(QStringLiteral("ssh.exe"));
+#else
+    return QStandardPaths::findExecutable(QStringLiteral("ssh"));
+#endif
+}
+
+QStringList vulkanGuestConfigurationIssues(const VmProfile &profile)
+{
+    QStringList issues;
+    if (!profile.vulkanEnabled) {
+        issues.append(QStringLiteral("请在“常规与硬件”中选择 Vulkan（gfxstream）图形设备。"));
+    }
+    if (!profile.networkEnabled) {
+        issues.append(QStringLiteral("请启用虚拟机的用户模式网络。"));
+    }
+    if (profile.hostSshPort < 1 || profile.hostSshPort > 65535) {
+        issues.append(QStringLiteral("请在“SSH 与验证”中设置 1 到 65535 之间的本机 SSH 转发端口。"));
+    }
+    static const QRegularExpression login(QRegularExpression::anchoredPattern(
+        QStringLiteral("[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?")));
+    if (!login.match(profile.sshUser).hasMatch()) {
+        issues.append(QStringLiteral("SSH 用户名无效。请输入来宾的本地账户名，例如 ubuntu。"));
+    }
+    const auto checkFile = [&issues](const QString &path, const QString &label) {
+        if (path.isEmpty()) {
+            issues.append(QStringLiteral("请在“SSH 与验证”中选择%1。").arg(label));
+            return;
+        }
+        QFile file(path);
+        // Opening also checks Windows ACLs and sharing locks without reading key material.
+        if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)) {
+            issues.append(QStringLiteral("%1缺失或不可读。请检查所选文件和读取权限。").arg(label));
+        }
+    };
+    const auto files = guestSshFiles(profile);
+    checkFile(files.identity, QStringLiteral("SSH 私钥文件"));
+    checkFile(files.knownHosts, QStringLiteral("已核对的 known_hosts 文件"));
+    if (vmSshExecutable().isEmpty()) {
+        issues.append(QStringLiteral("请安装 OpenSSH 客户端，并将 ssh 加入 PATH。"));
+    }
+    return issues;
 }
 
 QStringList validateVmProfile(const VmProfile &profile)

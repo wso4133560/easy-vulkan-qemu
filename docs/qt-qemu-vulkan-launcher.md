@@ -1,6 +1,6 @@
 # QEMU Workbench
 
-在 Windows 上新建、导入和运行本地 QEMU 虚拟机。左侧虚拟机库可切换实例，右侧提供概览、内嵌控制台和日志。每台虚拟机有独立的 QEMU、QMP 和显示会话。控制台的 RFB 与电源操作使用本机回环连接。
+在 Windows 上新建、导入和运行本地 QEMU 虚拟机。左侧虚拟机库可切换实例，右侧提供概览、内嵌控制台、日志和诊断。每台虚拟机有独立的 QEMU、QMP 和显示会话。控制台的 RFB 与电源操作使用本机回环连接。
 
 ## 启动已配置的 Ubuntu
 
@@ -27,6 +27,8 @@ ctest --test-dir temp/workbench-build --output-on-failure
 
 构建生成 `temp/workbench-build/qemu-vulkan-launcher.exe`。本机定制 QEMU 所需的共享 DLL 随 MSYS2 UCRT64 环境提供。
 
+发布构建可用 `cmake --install temp/workbench-release --prefix out/QEMU-Workbench` 更新程序和 `guest/vulkan-probe/` 下的客体测试源码。使用全新发布目录时还需部署 Qt 运行库和插件。后续首次安装、磁盘恢复和硬件覆盖的验收顺序见[功能实施路线图](workbench-product-roadmap.md)。
+
 ## 本机 QEMU 运行时
 
 本机选用 `D:/code/qemu/build-windows-rutabaga/` 中的 QEMU 11.1.50，运行时目录内包含 `qemu-system-x86_64.exe` 和 `qemu-img.exe`。本机固件目录为 `D:/code/qemu/pc-bios`。安装脚本也从 QEMU 可执行文件的同目录运行 `qemu-img.exe`。
@@ -43,9 +45,13 @@ ctest --test-dir temp/workbench-build --output-on-failure
 
 ## 执行证据和复测
 
-界面显示当前会话的 QEMU、QMP、控制台和 gfxstream 初始化状态。Ubuntu 的计算结果及按 QEMU PID 采集的宿主 GPU Engine 记录见 [Ubuntu 验证记录](ubuntu-vulkan-validation.md)。当前验证的是无窗口 Vulkan 计算和结果回读。
+1. 选择虚拟机，进入 **诊断 → 检查运行环境**。关机状态下也可以核对磁盘配置、两个 QEMU 工具的版本、所选 CPU 加速器和 Vulkan 设备支持。每个检查项给出结果和处理提示。
+2. 启动已配置的 **Ubuntu 26.04 · Vulkan**，回到 **诊断 → 验证 Vulkan**。工作台通过本机 SSH 转发运行约六秒的计算着色器，并在调度开始后采集同一 QEMU PID 的 Windows GPU Engine。客户机逐项回读通过，且在至少两个采样时刻测到该 PID 的 Compute 引擎活动，界面才会显示硬件执行已验证。两侧结果可独立查看。暂停或关闭正在验证的虚拟机会中断本次验证。
+3. 点击 **导出诊断报告**，保存当前虚拟机的 JSON。报告包含检查结果、QEMU PID、客体设备、回读数量、校验和，以及带 UTC 时间和完整引擎实例名的采样。每个百分数对应一个引擎实例。切换虚拟机后可以回来查看之前的结果，退出工作台前请导出需要保留的报告。
 
-运行以下命令包括双实例 QMP 测试和真实 Ubuntu 管理器测试。Ubuntu 测试在临时盘上运行，通过 SSH 执行 Vulkan 回读，并从界面触发暂停、恢复和正常关机。
+已有 Ubuntu 配置可使用虚拟磁盘或基础镜像旁的 `.ssh/guest_ed25519` 和 `.ssh/known_hosts`。其他来宾可在虚拟机设置中指定登录用户、私钥文件和已核对的主机公钥记录。需要开启网络及本机 SSH 端口转发，并在客户机预置同一回读程序。构建方法和首轮硬件、软件对照见 [Ubuntu Vulkan 验证记录](ubuntu-vulkan-validation.md)。
+
+运行以下命令包括双实例 QMP 测试和真实 Ubuntu 管理器测试。Ubuntu 测试在临时盘上运行，从诊断页触发环境检查、Vulkan 回读和 JSON 导出，并操作暂停、恢复和正常关机。
 
 ```powershell
 $env:TEMP = (Resolve-Path temp).Path

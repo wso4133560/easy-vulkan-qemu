@@ -27,6 +27,14 @@ add_library(qemu-manager-core STATIC
     src/vm_session.h
     src/qmp_client.cpp
     src/qmp_client.h
+    src/gpu_engine_sampler.h
+    src/gpu_engine_sampler.cpp
+    src/vulkan_guest_probe.h
+    src/vulkan_guest_probe.cpp
+    src/runtime_check.h
+    src/runtime_check.cpp
+    src/vm_diagnostics.h
+    src/vm_diagnostics.cpp
 )
 target_include_directories(qemu-manager-core PUBLIC src)
 target_link_libraries(qemu-manager-core PUBLIC Qt6::Network)
@@ -38,11 +46,16 @@ add_library(qemu-workbench-ui STATIC
     src/vm_settings_dialog.h
     src/vm_console.cpp
     src/vm_console.h
+    src/diagnostics_page.cpp
+    src/diagnostics_page.h
 )
 target_link_libraries(qemu-workbench-ui PUBLIC qemu-manager-core Qt6::Widgets)
 
 add_executable(qemu-vulkan-launcher WIN32 src/main.cpp)
 target_link_libraries(qemu-vulkan-launcher PRIVATE qemu-workbench-ui)
+install(TARGETS qemu-vulkan-launcher RUNTIME DESTINATION .)
+install(FILES guest/vulkan-probe/vk-readback.c guest/vulkan-probe/vk-readback.comp
+        DESTINATION guest/vulkan-probe)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -71,4 +84,10 @@ if(BUILD_TESTING)
     target_link_libraries(qemu-workbench-tests PRIVATE qemu-workbench-ui Qt6::Test)
     add_test(NAME qemu-workbench-tests COMMAND qemu-workbench-tests)
     set_tests_properties(qemu-workbench-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    foreach(test_name IN ITEMS gpu_engine_sampler vulkan_guest_probe runtime_check)
+        add_executable(${test_name}_tests tests/${test_name}_tests.cpp)
+        target_link_libraries(${test_name}_tests PRIVATE qemu-manager-core Qt6::Test)
+        add_test(NAME ${test_name}_tests COMMAND ${test_name}_tests)
+    endforeach()
 endif()
