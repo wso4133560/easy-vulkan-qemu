@@ -62,6 +62,8 @@ typedef struct {
     Sample samples[MAX_SAMPLES];
     uint32_t serial, depth;
     Mode mode;
+    enum { ROLLING, GROUP_SINGLE, GROUP_BATCH } reset_mode;
+    uint32_t reset_calls;
     int64_t frequency;
 } Run;
 static Run run;
@@ -84,6 +86,7 @@ static uint32_t reverse18(uint32_t n) {
 static void issue(uint32_t id, uint32_t slot_id) {
     Slot *slot = &run.slots[slot_id];
     Sample *sample = &run.samples[id];
+    sample->reset_ticks = 0;
     sample->serial = run.serial++;
     if (sample->serial >= word_count) fail("unique seed space exhausted");
     sample->delta = reverse18(sample->serial);
@@ -153,22 +156,47 @@ static void retire(uint32_t id) {
     }
     int64_t reset_start = now();
     sample->verify_ticks = reset_start - verified_start;
-    CHECK(vkResetFences(run.device, 1, &slot->fence));
-    sample->reset_ticks = now() - reset_start;
+}
+static void retire_slots(uint32_t first, uint32_t end) {
+    VkFence fences[MAX_SLOTS];
+    uint32_t count = end - first;
+    for (uint32_t i = 0; i < count; ++i) {
+        retire(first + i);
+        fences[i] = run.slots[run.samples[first + i].slot_id].fence;
+    }
+    int64_t start = now();
+    if (run.reset_mode == GROUP_BATCH) {
+        CHECK(vkResetFences(run.device, count, fences));
+        ++run.reset_calls;
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            CHECK(vkResetFences(run.device, 1, &fences[i]));
+            ++run.reset_calls;
+        }
+    }
+    // The timing summary divides total API time by the dispatch count.
+    run.samples[end - 1].reset_ticks += now() - start;
 }
 static uint32_t phase(uint32_t minimum, int seconds, int64_t *duration) {
     uint32_t issued = 0, retired = 0;
+    run.reset_calls = 0;
     int64_t start = now();
     int64_t deadline = start + seconds * run.frequency;
     while (issued < minimum || now() < deadline) {
         if (issued - retired == run.depth) {
-            retire(retired++);
+            uint32_t end = run.reset_mode == ROLLING ? retired + 1 : issued;
+            retire_slots(retired, end);
+            retired = end;
         }
         if (issued >= MAX_SAMPLES) fail("timing sample capacity exhausted");
         issue(issued, issued % run.depth);
         ++issued;
     }
-    while (retired < issued) retire(retired++);
+    while (retired < issued) {
+        uint32_t end = run.reset_mode == ROLLING ? retired + 1 : issued;
+        retire_slots(retired, end);
+        retired = end;
+    }
     *duration = now() - start;
     return issued;
 }
@@ -179,7 +207,12 @@ static unsigned argument(const char *s, unsigned maximum) {
     return (unsigned)n;
 }
 int main(int argc, char **argv) {
-    if (argc != 7) fail("usage: probe SHADER.spv SECONDS ROUNDS DEPTH clean|write|dense DISPATCHES");
+    if (argc != 7 && argc != 8) fail("usage: probe SHADER.spv SECONDS ROUNDS DEPTH clean|write|dense DISPATCHES [rolling|group-single|group-batch]");
+    if (argc == 8) {
+        if (!strcmp(argv[7], "group-batch")) run.reset_mode = GROUP_BATCH;
+        else if (!strcmp(argv[7], "group-single")) run.reset_mode = GROUP_SINGLE;
+        else if (strcmp(argv[7], "rolling")) fail("invalid reset mode");
+    }
     unsigned fixed = argument(argv[6], MAX_SAMPLES);
     unsigned seconds = argument(argv[2], 180);
     unsigned rounds = argument(argv[3], 16384);
@@ -381,6 +414,7 @@ int main(int argc, char **argv) {
     printf("WARM_PASS dispatches=%u\nTIMED_BEGIN\n", warm);
     fflush(stdout);
     uint32_t count = phase(fixed ? fixed : run.depth, seconds, &elapsed);
+    printf("RESET_CALLS %u\n", run.reset_calls);
     puts("TIMED_END");
     fflush(stdout);
     int64_t checks = 0;

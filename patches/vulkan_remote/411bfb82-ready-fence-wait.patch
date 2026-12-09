@@ -1,0 +1,190 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d1c2331..77cd05b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -488,6 +488,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     target_link_libraries(vulkan_remoting_test_wait_client PRIVATE
+         vulkan_remoting_icd vulkan_remoting_wire Threads::Threads)
+     add_test(NAME wait_completion_client COMMAND vulkan_remoting_test_wait_client)
++    add_test(NAME ready_wait
++        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ready_wait.py
++                --build-dir ${CMAKE_CURRENT_BINARY_DIR})
++    set_tests_properties(ready_wait PROPERTIES TIMEOUT 15)
+     add_test(NAME wait_completion
+         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wait_completion.py
+                 --build-dir ${CMAKE_CURRENT_BINARY_DIR})
+diff --git a/server/session.cpp b/server/session.cpp
+index f119a27..75c8f79 100644
+--- a/server/session.cpp
++++ b/server/session.cpp
+@@ -563,6 +563,13 @@ public:
+         return true;
+     }
+ 
++    // Only the connection reader admits jobs. Workers can release IDs, but
++    // cannot claim one while the reader handles an immediate reply.
++    bool can_reply_inline(uint64_t request_id) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return !stopping_ && !active_ids_.count(request_id) && active_ids_.size() < kMaxJobs;
++    }
++
+     void stop() {
+         {
+             std::lock_guard<std::mutex> lock(mutex_);
+@@ -632,6 +639,12 @@ void Server::serve(remoting::socket_t fd) {
+     StallWatchdog watchdog(stall_deadline_seconds());
+     std::mutex reply_mutex;
+     std::atomic<bool> closing{false};
++    const char* fast_env = std::getenv("VK_REMOTING_READY_WAIT");
++    const bool ready_wait = fast_env && std::strcmp(fast_env, "1") == 0;
++    const char* stats_env = std::getenv("VK_REMOTING_READY_WAIT_STATS");
++    const bool wait_stats = stats_env && std::strcmp(stats_env, "1") == 0;
++    uint64_t probes = 0, ready = 0, zero_timeouts = 0;
++    std::atomic<uint64_t> worker_count{0}, worker_queue_ns{0};
+     RequestWorkers workers(8);
+     remoting::WaitCompletions completions(fd, tables, reply_mutex);
+ 
+@@ -739,8 +752,9 @@ void Server::serve(remoting::socket_t fd) {
+                 count <= remoting::kMaxArrayElements && remoting::count_fits(reader, count, 8);
+             std::vector<VkFence> fences(valid ? count : 0);
+             for (uint32_t i = 0; valid && i < count; ++i) {
+-                fences[i] = tables.fence(reader.handle());
+-                valid = fences[i] != VK_NULL_HANDLE;
++                const auto id = reader.handle();
++                valid = tables.fences.owned_by(id, device);
++                if (valid) fences[i] = tables.fence(id);
+             }
+             const uint64_t timeout = valid ? reader.u64() : 0;
+             valid = valid && reader.ok() && reader.remaining() == 0;
+@@ -751,13 +765,42 @@ void Server::serve(remoting::socket_t fd) {
+                 session.reply_status(remoting::Status::DecodeError);
+                 continue;
+             }
++            auto reply_wait = [fd, id = header.request_id, direct_fd = tables.direct.sync_fd(),
++                               &reply_mutex](VkResult result) {
++                remoting::Writer writer;
++                writer.u32(static_cast<uint32_t>(remoting::Status::Ok));
++                writer.i32(remoting::DirectArena::after_gpu(direct_fd, result));
++                std::lock_guard<std::mutex> lock(reply_mutex);
++                remoting::send_message(fd, static_cast<uint32_t>(remoting::Opcode::vkWaitForFences),
++                                       writer.data(), id);
++            };
++            using Clock = std::chrono::steady_clock;
++            const auto arrival = (ready_wait || wait_stats) ? Clock::now() : Clock::time_point{};
++            if (ready_wait && count == 1 && workers.can_reply_inline(header.request_id)) {
++                const VkResult probe = vkWaitForFences(device, 1, fences.data(), wait_all, 0);
++                if (wait_stats) {
++                    ++probes;
++                    if (probe == VK_SUCCESS) ++ready;
++                    if (probe == VK_TIMEOUT && !timeout) ++zero_timeouts;
++                }
++                if (probe != VK_TIMEOUT || !timeout) {
++                    reply_wait(probe);
++                    continue;
++                }
++            }
+             const bool submitted = workers.submit(header.request_id, [
+-                fd, request_id = header.request_id, device, wait_all, timeout,
+-                fences = std::move(fences), direct_fd=tables.direct.sync_fd(), &reply_mutex, &closing
++                fd, device, wait_all, timeout, fences = std::move(fences), reply_wait, &closing,
++                arrival, ready_wait, wait_stats, &worker_count, &worker_queue_ns
+             ]() mutable {
+                 try {
+                     constexpr uint64_t kSliceNs = 100000000;
+-                    const auto start = std::chrono::steady_clock::now();
++                    const auto worker_start = Clock::now();
++                    if (wait_stats) {
++                        worker_count.fetch_add(1, std::memory_order_relaxed);
++                        worker_queue_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                            worker_start - arrival).count(), std::memory_order_relaxed);
++                    }
++                    const auto start = ready_wait ? arrival : worker_start;
+                     VkResult result = VK_TIMEOUT;
+                     bool first = true;
+                     for (;;) {
+@@ -778,13 +821,7 @@ void Server::serve(remoting::socket_t fd) {
+                                                  fences.data(), wait_all, slice);
+                         if (result != VK_TIMEOUT) break;
+                     }
+-                    remoting::Writer writer;
+-                    writer.u32(static_cast<uint32_t>(remoting::Status::Ok));
+-                    writer.i32(remoting::DirectArena::after_gpu(direct_fd,result));
+-                    std::lock_guard<std::mutex> lock(reply_mutex);
+-                    remoting::send_message(fd,
+-                        static_cast<uint32_t>(remoting::Opcode::vkWaitForFences),
+-                        writer.data(), request_id);
++                    reply_wait(result);
+                 } catch (const std::exception& error) {
+                     fprintf(stderr, "server: asynchronous fence wait exception: %s\n", error.what());
+                     closing.store(true, std::memory_order_release);
+@@ -922,6 +959,12 @@ void Server::serve(remoting::socket_t fd) {
+     closing.store(true, std::memory_order_release);
+     completions.stop();
+     workers.stop();
++    if (wait_stats) {
++        std::fprintf(stderr, "ready-wait probes=%llu ready=%llu zero_timeouts=%llu workers=%llu dispatch_ns=%llu\n",
++                     (unsigned long long)probes, (unsigned long long)ready,
++                     (unsigned long long)zero_timeouts, (unsigned long long)worker_count.load(),
++                     (unsigned long long)worker_queue_ns.load());
++    }
+     destroy_session_objects(tables, *this);
+     g_current_error_counter = nullptr;
+     if (close_connection) return;
+diff --git a/tests/test_ready_wait.py b/tests/test_ready_wait.py
+new file mode 100644
+index 0000000..74fdd39
+--- /dev/null
++++ b/tests/test_ready_wait.py
+@@ -0,0 +1,52 @@
++"""Check single-fence inline completion, deadlines and ordinary worker fallback."""
++import argparse
++import os
++from pathlib import Path
++import struct
++
++import test_wire as wire
++from test_fused_readback import OK, call, connect, create_objects, pack
++
++def check(build):
++    os.environ.update(VK_REMOTING_EXPERIMENTAL_COHERENT='1', VK_REMOTING_READY_WAIT='1',
++                      VK_REMOTING_READY_WAIT_STATS='1')
++    with wire.Server(str(build/'vulkan_remoting_server'),wire.free_port()) as server:
++        with connect(server,build) as peer:
++            peer.settimeout(5)
++            device,ready,busy,_,_,_ = create_objects(peer,build)
++            op=lambda name: wire.read_opcode(build,name)
++            wait=op('vkWaitForFences')
++            def request(fences,timeout,all_fences=True):
++                return (pack('QII',device,all_fences,len(fences)) +
++                        b''.join(pack('Q',f) for f in fences) + pack('Q',timeout))
++            success=pack('Ii',OK,0)
++            timeout=pack('Ii',OK,2)
++            assert call(peer,wait,request([ready],0))==success
++            assert call(peer,wait,request([busy],0))==timeout
++            assert call(peer,wait,request([busy],3_000_000))==timeout
++            assert call(peer,wait,request([busy,ready],0,False))==success
++            assert call(peer,wait,request([busy,ready],0))==timeout
++            status,q=struct.unpack('<IQ',call(peer,op('vkGetDeviceQueue'),pack('QII',device,0,0)))
++            assert status==OK and q
++            # Register an unready wait. A subsequent submit on the same connection
++            # must proceed while the worker is waiting and unblock that request.
++            wire.send_message(peer,wait,request([busy],(1<<64)-1),2001)
++            assert call(peer,op('Ping'))==pack('I',OK)
++            submit=op('vkQueueSubmit')
++            wire.send_message(peer,submit,pack('QQI',q,busy,0),2002)
++            replies=[wire.recv_message_with_id(peer) for _ in range(2)]
++            assert (wait,2001,success) in replies and (submit,2002,pack('IiI',OK,0,0)) in replies
++            assert call(peer,op('vkResetFences'),pack('QIQQ',device,2,ready,busy))==success
++            for f in [busy,ready]:
++                assert call(peer,wait,request([f],0))==timeout
++        # Reading stderr waits for all workers and for the session summary.
++        for line in server.process.stdout:
++            if 'ready-wait probes=6 ready=1 zero_timeouts=3 workers=4 ' in line:
++                break
++        else:
++            raise AssertionError('missing fence path counts')
++
++if __name__=='__main__':
++    parser=argparse.ArgumentParser()
++    parser.add_argument('--build-dir',type=Path,required=True)
++    check(parser.parse_args().build_dir.resolve())
