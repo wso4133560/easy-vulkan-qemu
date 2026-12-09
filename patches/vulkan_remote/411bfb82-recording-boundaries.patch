@@ -1,0 +1,232 @@
+diff --git a/client/command_ring.cpp b/client/command_ring.cpp
+index 5bbe9af..63a595a 100644
+--- a/client/command_ring.cpp
++++ b/client/command_ring.cpp
+@@ -6,20 +6,30 @@ bool ClientCommandRing::negotiate(Connection& connection, ClientReadback& mappin
+     const char* flag = std::getenv("VK_REMOTING_COMMAND_RING");
+     char* candidate = mapping.region(kRingOffset, kRingSize);
+     if (!candidate || !flag || std::strcmp(flag, "1")) return true;
+-    Writer request;
+-    request.u32(kRingVersion);
+-    std::vector<char> reply;
+-    const bool ok = connection.round_trip(kOpenCommandRing, request, &reply);
+-    Reader r(reply.data(), reply.size());
+-    const auto status = static_cast<Status>(r.u32());
+-    if (!ok)
+-        return status == Status::UnsupportedCommand && r.ok() && !r.remaining() &&
+-               !connection.failed;
+-    if (status != Status::Ok || r.u32() != kRingVersion || r.u32() != kRingOffset ||
+-        r.u32() != kRingSize || !r.ok() || r.remaining() ||
+-        ring_load(candidate) || ring_load(candidate + 64)) return false;
+-    region = candidate;
+-    return true;
++    const char* option = std::getenv("VK_REMOTING_RING_BOUNDARIES");
++    const bool boundaries = option && !std::strcmp(option, "1");
++    uint32_t requested = boundaries ? kRingBoundaryVersion : kRingVersion;
++    for (;;) {
++        Writer request;
++        request.u32(requested);
++        std::vector<char> reply;
++        const bool ok = connection.round_trip(kOpenCommandRing, request, &reply);
++        Reader r(reply.data(), reply.size());
++        const auto status = static_cast<Status>(r.u32());
++        if (!ok) {
++            if (status != Status::UnsupportedCommand || !r.ok() || r.remaining() ||
++                connection.failed) return false;
++            if (requested == kRingVersion) return true;
++            requested = kRingVersion;
++            continue;
++        }
++        if (status != Status::Ok || r.u32() != requested || r.u32() != kRingOffset ||
++            r.u32() != kRingSize || !r.ok() || r.remaining() ||
++            ring_load(candidate) || ring_load(candidate + 64)) return false;
++        region = candidate;
++        version = requested;
++        return true;
++    }
+ }
+ 
+ bool ClientCommandRing::record(socket_t fd, Opcode opcode, const Writer& record) {
+@@ -38,7 +48,8 @@ bool ClientCommandRing::record(socket_t fd, Opcode opcode, const Writer& record)
+     batch.u32(static_cast<uint32_t>(length));
+     batch.append(record);
+     ++count;
+-    return true;
++    // End publishes even if the application makes no subsequent API call.
++    return opcode != Opcode::vkEndCommandBuffer || flush(fd);
+ }
+ 
+ bool ClientCommandRing::flush(socket_t fd) {
+diff --git a/client/command_ring.hpp b/client/command_ring.hpp
+index df42be3..a2b0fd6 100644
+--- a/client/command_ring.hpp
++++ b/client/command_ring.hpp
+@@ -14,6 +14,7 @@ struct ClientCommandRing {
+     bool record(socket_t fd, Opcode opcode, const Writer& record);
+     bool flush(socket_t fd);
+ 
++    uint32_t version = 0;
+     char* region = nullptr;
+     uint32_t produced = 0;
+     uint64_t command_buffer = 0;
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+index 3e16e34..dde0f07 100644
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -234,7 +234,7 @@ void Connection::shutdown() {
+ bool Connection::send_oneway(Opcode opcode, const Writer& request) {
+     std::lock_guard<std::mutex> lock(send_mutex);
+     if (failed || fd == kInvalidSocket) return false;
+-    const bool recorded = command_ring.region && is_recording_opcode(opcode);
++    const bool recorded = command_ring.region && is_ring_opcode(opcode, command_ring.version);
+     const bool sent = recorded ? command_ring.record(fd, opcode, request) :
+         command_ring.flush(fd) && send_message(fd, static_cast<uint32_t>(opcode), request.data(), 0);
+     if (!sent) {
+diff --git a/common/command_ring.hpp b/common/command_ring.hpp
+index c385eda..0b4558a 100644
+--- a/common/command_ring.hpp
++++ b/common/command_ring.hpp
+@@ -11,6 +11,14 @@ constexpr Opcode kOpenCommandRing = static_cast<Opcode>(0x45565230);
+ constexpr Opcode kRingDoorbell = static_cast<Opcode>(0x45565231);
+ constexpr Opcode kRingOverflow = static_cast<Opcode>(0x45565232);
+ constexpr uint32_t kRingVersion = 1;
++constexpr uint32_t kRingBoundaryVersion = 2;
++
++inline bool is_ring_opcode(Opcode opcode, uint32_t version) {
++    if (version == kRingBoundaryVersion &&
++        (opcode == Opcode::vkBeginCommandBuffer || opcode == Opcode::vkEndCommandBuffer))
++        return true;
++    return is_recording_opcode(opcode);
++}
+ constexpr uint32_t kRingOffset = 2u << 20;
+ constexpr uint32_t kRingSize = 2u << 20;
+ constexpr uint32_t kRingControlBytes = 128;
+diff --git a/server/command_ring.cpp b/server/command_ring.cpp
+index ec1cc44..205fd15 100644
+--- a/server/command_ring.cpp
++++ b/server/command_ring.cpp
+@@ -18,7 +18,8 @@ void open_ring(Session& s) {
+     auto& ring = s.tables.command_ring;
+     const char* flag = std::getenv("VK_REMOTING_COMMAND_RING");
+     char* region = s.tables.readback.region(kRingOffset, kRingSize);
+-    if (!s.request_id || s.reader.u32() != kRingVersion || !s.reader.ok() ||
++    const uint32_t version = s.reader.u32();
++    if (!s.request_id || (version != kRingVersion && version != kRingBoundaryVersion) || !s.reader.ok() ||
+         s.reader.remaining() || !region || ring.region || !flag || std::strcmp(flag, "1")) {
+         s.reply_status(Status::UnsupportedCommand);
+         return;
+@@ -28,8 +29,9 @@ void open_ring(Session& s) {
+     ring_store(region, 0);
+     ring_store(region + 64, 0);
+     ring.region = region;
++    ring.version = version;
+     s.writer.u32(static_cast<uint32_t>(Status::Ok));
+-    s.writer.u32(kRingVersion);
++    s.writer.u32(version);
+     s.writer.u32(kRingOffset);
+     s.writer.u32(kRingSize);
+     s.reply();
+@@ -86,7 +88,7 @@ void drain_ring(Session& s) {
+     for (uint32_t i = 0; i < count; ++i) {
+         Record record{};
+         record.opcode = static_cast<Opcode>(frames.u32());
+-        if (!is_recording_opcode(record.opcode) || !(record.handler = find_handler(record.opcode)) ||
++        if (!is_ring_opcode(record.opcode, ring.version) || !(record.handler = find_handler(record.opcode)) ||
+             !frames.byte_view(&record.data, &record.size, kRingSlotBytes)) {
+             reject_batch(s);
+             return;
+diff --git a/server/command_ring.hpp b/server/command_ring.hpp
+index e38d8a9..2596f05 100644
+--- a/server/command_ring.hpp
++++ b/server/command_ring.hpp
+@@ -5,6 +5,7 @@
+ namespace remoting {
+ struct ServerCommandRing {
+     ~ServerCommandRing();
++    uint32_t version = 0;
+     char* region = nullptr;
+     uint32_t consumed = 0;
+     uint64_t batches = 0;
+diff --git a/tests/test_command_ring.py b/tests/test_command_ring.py
+index 70e9c05..9ea7ee1 100644
+--- a/tests/test_command_ring.py
++++ b/tests/test_command_ring.py
+@@ -36,10 +36,11 @@ def run(build):
+         os.environ.update(VK_REMOTING_COMMAND_RING='1', VK_REMOTING_IVSHMEM_FILE=str(backing))
+         binary = str(build / 'vulkan_remoting_server')
+         with wire.Server(binary, wire.free_port()) as server:
+-            def check_workload(name, *args):
++            def check_workload(name, *args, boundaries=False):
+                 icd = str(build / 'vulkan_remoting_icd.json')
+                 env = dict(os.environ, VK_REMOTING_PORT=str(server.port),
+-                           VK_REMOTING_HOST='127.0.0.1', VK_ICD_FILENAMES=icd, VK_DRIVER_FILES=icd)
++                           VK_REMOTING_HOST='127.0.0.1', VK_ICD_FILENAMES=icd, VK_DRIVER_FILES=icd,
++                           VK_REMOTING_RING_BOUNDARIES='1' if boundaries else '0')
+                 result = subprocess.run([str(build / ('vulkan_remoting_' + name)),
+                                          '--no-validate', *args], env=env, capture_output=True,
+                                         text=True, timeout=60)
+@@ -48,6 +49,10 @@ def run(build):
+ 
+             assert 'f85808aa' in check_workload('compute', '--many-dispatch')
+             assert 'PASS' in check_workload('indexed_draw', '--many-draw', str(Path(tmp) / 'quad.ppm'))
++            assert 'f85808aa' in check_workload('compute', '--many-dispatch', boundaries=True)
++            v2_image = Path(tmp) / 'quad-v2.ppm'
++            assert 'PASS' in check_workload('indexed_draw', '--many-draw', str(v2_image), boundaries=True)
++            assert v2_image.read_bytes() == (Path(tmp) / 'quad.ppm').read_bytes()
+             with connect(server.port, build) as a, connect(server.port, build) as b:
+                 assert call(a, OPEN_RING, VERSION) == UNSUPPORTED
+                 assert open_slot(a, cookie) == ACCEPT
+@@ -74,6 +79,10 @@ def run(build):
+             assert re.search(r'command-ring: batches=1 commands=263 bytes=9680 '
+                              r'overflow_batches=0 overflow_commands=0 draws=256 dispatches=0', log)
+ 
++            # Version 2 also carries Begin and End, retaining one published batch.
++            assert re.search(r'command-ring: batches=1 commands=516 .*draws=0 dispatches=256', log)
++            assert re.search(r'command-ring: batches=1 commands=265 .*draws=256 dispatches=0', log)
++
+         with backing.open('r+b') as f:
+             f.truncate(2 * MIB)
+         with wire.Server(binary, wire.free_port()) as server:
+diff --git a/tests/test_command_ring_producer.cpp b/tests/test_command_ring_producer.cpp
+index c8e28c2..bf5883c 100644
+--- a/tests/test_command_ring_producer.cpp
++++ b/tests/test_command_ring_producer.cpp
+@@ -67,6 +67,38 @@ int main() {
+     receive(2, 10, false, first + kRingSlots);
+     CHECK(ring.flush(pair[0]));
+     receive(3, 11, false, first + kRingSlots + 1);
++    // Recording switches buffers before either End. Empty CBs must still
++    // publish their boundaries immediately and keep connection ordering.
++    Writer first_cb, second_cb;
++    first_cb.handle(81);
++    second_cb.handle(82);
++    auto boundary_batch = [&](uint64_t cb, const std::vector<Opcode>& expected) {
++        MessageHeader header{};
++        std::vector<char> message;
++        CHECK(recv_message(pair[1], &header, &message));
++        CHECK(header.opcode == static_cast<uint32_t>(kRingDoorbell));
++        Reader notice(message.data(), message.size());
++        CHECK(notice.handle() == cb && notice.u32() == expected.size());
++        const auto size = notice.u32();
++        const auto seq = notice.u32();
++        CHECK(notice.ok() && !notice.remaining());
++        Reader batch(ring_slot(ring.region, seq), size);
++        for (Opcode op : expected) {
++            CHECK(batch.u32() == static_cast<uint32_t>(op));
++            CHECK(batch.u32() == 8 && batch.handle() == cb);
++        }
++        CHECK(batch.ok() && !batch.remaining());
++        ring_store(ring.region + 64, seq);
++    };
++    CHECK(!is_ring_opcode(Opcode::vkBeginCommandBuffer, kRingVersion));
++    CHECK(is_ring_opcode(Opcode::vkEndCommandBuffer, kRingBoundaryVersion));
++    CHECK(ring.record(pair[0], Opcode::vkBeginCommandBuffer, first_cb));
++    CHECK(ring.record(pair[0], Opcode::vkBeginCommandBuffer, second_cb));
++    boundary_batch(81, {Opcode::vkBeginCommandBuffer});
++    CHECK(ring.record(pair[0], Opcode::vkEndCommandBuffer, second_cb));
++    boundary_batch(82, {Opcode::vkBeginCommandBuffer, Opcode::vkEndCommandBuffer});
++    CHECK(ring.record(pair[0], Opcode::vkEndCommandBuffer, first_cb));
++    boundary_batch(81, {Opcode::vkEndCommandBuffer});
+     close(pair[1]);
+     record(4, 12);
+     CHECK(!ring.flush(pair[0]));
