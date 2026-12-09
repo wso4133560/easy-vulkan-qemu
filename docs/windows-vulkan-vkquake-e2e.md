@@ -37,3 +37,5 @@ FPS 由游戏 timedemo 输出。宿主探针在原生 vkQueuePresentKHR 返回�
 ## 游戏侧复测
 
 在已配置本项目远程 ICD 的 Windows 环境，将 `cl_startdemos 0`、`vid_vsync 0`、`timedemo demo1` 各占一行写入该测试副本的 `id1/autoexec.cfg`。启动 `vkQuake.exe -window -width 640 -height 480 -nosound -nojoy -condebug`，从游戏目录的 `qconsole.log` 读取带 frames、seconds、fps 的计时结果。默认轮播也会播放 demo1，须以游戏输出的计时行验证 timedemo 确已完成。
+
+同一回放的宿主原生基线、逐帧内存上传与 GPU 时间戳、压缩优化的 Windows 实测见[逐帧分析与大块上传优化](windows-vulkan-vkquake-frame-profile.md)。

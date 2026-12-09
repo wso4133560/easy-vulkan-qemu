@@ -1,0 +1,231 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 77cd05b..6399132 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -63,6 +63,21 @@ target_include_directories(vulkan_remoting_wire PUBLIC
+     ${CMAKE_CURRENT_BINARY_DIR}
+ )
+ target_link_libraries(vulkan_remoting_wire PUBLIC Vulkan::Headers)
++# A Windows ICD must not acquire a new DLL dependency.
++option(REMOTING_UPLOAD_LZ4 "Support lossless compression of large mapped uploads" ON)
++if(REMOTING_UPLOAD_LZ4)
++    find_path(REMOTING_LZ4_INCLUDE lz4.h)
++    if(WIN32)
++        find_library(REMOTING_LZ4_LIBRARY NAMES liblz4.a lz4_static)
++    else()
++        find_library(REMOTING_LZ4_LIBRARY NAMES lz4)
++    endif()
++    if(REMOTING_LZ4_INCLUDE AND REMOTING_LZ4_LIBRARY)
++        target_compile_definitions(vulkan_remoting_wire PUBLIC REMOTING_HAVE_LZ4=1)
++        target_include_directories(vulkan_remoting_wire PUBLIC ${REMOTING_LZ4_INCLUDE})
++        target_link_libraries(vulkan_remoting_wire PUBLIC ${REMOTING_LZ4_LIBRARY})
++    endif()
++endif()
+ target_compile_features(vulkan_remoting_wire PUBLIC cxx_std_17)
+ set_target_properties(vulkan_remoting_wire PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ if(WIN32)
+@@ -213,6 +228,13 @@ target_link_libraries(vulkan_remoting_mipmap PRIVATE Vulkan::Vulkan)
+ add_executable(vulkan_remoting_noncoherent_memory tools/noncoherent_memory.cpp)
+ target_link_libraries(vulkan_remoting_noncoherent_memory PRIVATE Vulkan::Vulkan)
+ 
++add_executable(vulkan_remoting_large_upload tools/noncoherent_memory.cpp)
++target_compile_definitions(vulkan_remoting_large_upload PRIVATE REMOTING_LARGE_UPLOAD_TEST)
++target_link_libraries(vulkan_remoting_large_upload PRIVATE Vulkan::Vulkan)
++if(MINGW)
++    target_link_options(vulkan_remoting_large_upload PRIVATE -static)
++endif()
++
+ add_executable(vulkan_remoting_coherent_memory tools/coherent_memory.cpp)
+ target_link_libraries(vulkan_remoting_coherent_memory PRIVATE Vulkan::Vulkan)
+ 
+diff --git a/common/memory_contract.hpp b/common/memory_contract.hpp
+index 7e002b2..d3ff156 100644
+--- a/common/memory_contract.hpp
++++ b/common/memory_contract.hpp
+@@ -1,10 +1,13 @@
+ #pragma once
+ 
+ #include <vulkan/vulkan.h>
++#include "remoting_commands.inl"
+ 
+ namespace remoting {
+ 
+ inline constexpr uint32_t kCapabilityWholeCopyHostCoherent = 1u << 0;
++inline constexpr Opcode kFlushMappedLz4 = static_cast<Opcode>(0x45565240);
++inline constexpr uint32_t kMinCompressedUpload = 64u << 10;
+ inline constexpr uint32_t kKnownCapabilities = kCapabilityWholeCopyHostCoherent;
+ 
+ inline VkMemoryPropertyFlags public_memory_property_flags(VkMemoryPropertyFlags flags,
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+index da10e45..84639b1 100644
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -200,6 +200,11 @@ struct RemoteDevice {
+     std::vector<struct RemoteCommandBuffer*> command_buffers;
+     std::vector<MappedRange> mapped;
+     std::mutex mapped_mutex;
++#ifdef REMOTING_HAVE_LZ4
++    // Protected by mapped_mutex. An old renderer declines the first compressed upload.
++    bool try_compressed_upload = true;
++    std::vector<char> upload_scratch;
++#endif
+     std::mutex metadata_mutex;
+     std::unordered_map<uint64_t, MemoryAllocation> memories;
+     std::unordered_map<uint64_t, ResourceBinding> buffer_bindings;
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+index dde0f07..58097ca 100644
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -5,6 +5,10 @@
+ 
+ #include "remote_objects.hpp"
+ #include "coherent_merge.hpp"
++#include "memory_contract.hpp"
++#ifdef REMOTING_HAVE_LZ4
++#include <lz4.h>
++#endif
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -355,11 +359,37 @@ VkResult RemoteDevice::flush_mapped(const VkMappedMemoryRange* ranges, uint32_t
+             request.handle(mapping->memory_id);
+             request.u64(offset + done);
+             request.u64(chunk);
+-            request.bytes(static_cast<const char*>(mapping->shadow) + local + done,
+-                          static_cast<size_t>(chunk));
++            const char* data = static_cast<const char*>(mapping->shadow) + local + done;
+             std::vector<char> reply;
+-            if (!instance->connection.round_trip(Opcode::FlushMappedMemory, request, &reply)) {
+-                return VK_ERROR_DEVICE_LOST;
++            bool send_raw = true;
++#ifdef REMOTING_HAVE_LZ4
++            static const bool enabled = [] {
++                const char* value = std::getenv("VK_REMOTING_UPLOAD_LZ4");
++                return !value || std::strcmp(value, "0") != 0;
++            }();
++            if (enabled && try_compressed_upload && chunk >= kMinCompressedUpload) {
++                const int length = static_cast<int>(chunk);
++                const int limit = length - length / 8;
++                upload_scratch.resize(limit);
++                const int packed = LZ4_compress_default(data, upload_scratch.data(), length, limit);
++                if (packed > 0) {
++                    Writer compressed = request;
++                    compressed.bytes(upload_scratch.data(), packed);
++                    const bool ok = instance->connection.round_trip(kFlushMappedLz4, compressed, &reply);
++                    Reader status(reply.data(), reply.size());
++                    const bool unsupported = !ok && !instance->connection.failed &&
++                        status.u32() == static_cast<uint32_t>(Status::UnsupportedCommand) &&
++                        status.ok() && !status.remaining();
++                    if (!ok && !unsupported) return VK_ERROR_DEVICE_LOST;
++                    try_compressed_upload = !unsupported;
++                    send_raw = unsupported;
++                }
++            }
++#endif
++            if (send_raw) {
++                request.bytes(data, static_cast<size_t>(chunk));
++                if (!instance->connection.round_trip(Opcode::FlushMappedMemory, request, &reply))
++                    return VK_ERROR_DEVICE_LOST;
+             }
+             Reader reader(reply.data(), reply.size());
+             if (reader.u32() != static_cast<uint32_t>(Status::Ok)) return VK_ERROR_DEVICE_LOST;
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+index f2885cd..fded636 100644
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -14,6 +14,9 @@
+ 
+ #include "marshal.hpp"
+ #include "memory_contract.hpp"
++#ifdef REMOTING_HAVE_LZ4
++#include <lz4.h>
++#endif
+ #include "session.hpp"
+ #include "wait_completion.hpp"
+ 
+@@ -236,6 +239,34 @@ void handle_FlushMappedMemory(Session& c) {
+     c.reply();
+ }
+ 
++#ifdef REMOTING_HAVE_LZ4
++void handle_FlushMappedLz4(Session& c) {
++    const uint64_t device = c.reader.handle();
++    const uint64_t allocation = c.reader.handle();
++    const uint64_t offset = c.reader.u64();
++    const uint64_t size = c.reader.u64();
++    ServerMemory* memory = nullptr;
++    std::vector<char> packed;
++    if (!c.request_id || size < remoting::kMinCompressedUpload ||
++        !validate_transfer(c.tables, device, allocation, offset, size, &memory) ||
++        !c.reader.bytes(&packed, size - size / 8) || packed.empty() || c.reader.remaining()) {
++        c.reply_status(Status::DecodeError);
++        return;
++    }
++    std::vector<char> plain(static_cast<size_t>(size));
++    if (LZ4_decompress_safe(packed.data(), plain.data(), static_cast<int>(packed.size()),
++                            static_cast<int>(size)) != static_cast<int>(size)) {
++        c.reply_status(Status::DecodeError);
++        return;
++    }
++    const VkResult result = map_transfer(*memory, offset, size, plain.data(), nullptr);
++    c.writer.u32(static_cast<uint32_t>(Status::Ok));
++    c.writer.i32(result);
++    c.reply();
++}
++const remoting::HandlerRegistrar compressed_upload(remoting::kFlushMappedLz4, handle_FlushMappedLz4);
++#endif
++
+ void handle_DirectCpuAccess(Session& c) {
+     const uint64_t device_id=c.reader.handle(), memory_id=c.reader.handle();
+     const uint32_t begin=c.reader.u32();
+diff --git a/tools/noncoherent_memory.cpp b/tools/noncoherent_memory.cpp
+index 2667125..121ade3 100644
+--- a/tools/noncoherent_memory.cpp
++++ b/tools/noncoherent_memory.cpp
+@@ -19,9 +19,15 @@
+ 
+ namespace {
+ 
++#ifdef REMOTING_LARGE_UPLOAD_TEST
++constexpr VkDeviceSize kRangeBytes = 128u << 10;
++constexpr size_t kOracleBytes = 2 * kRangeBytes;
++constexpr uint32_t kExpectedChecksum = 0x9cbed09cu;
++#else
+ constexpr VkDeviceSize kRangeBytes = 64;
+ constexpr size_t kOracleBytes = 128;
+ constexpr uint32_t kExpectedChecksum = 0xc7c92645u;
++#endif
+ constexpr const char* kSkip =
+     "SKIP: non-coherent host-visible memory unavailable";
+ 
+@@ -32,6 +38,15 @@ struct Buffer {
+ };
+ 
+ uint8_t pattern_byte(size_t index) {
++#ifdef REMOTING_LARGE_UPLOAD_TEST
++    // One compressible range and one deterministic, high-entropy range.
++    if (index >= kRangeBytes) {
++        uint32_t x = static_cast<uint32_t>(index);
++        x = (x ^ (x >> 16)) * 0x7feb352du;
++        x = (x ^ (x >> 15)) * 0x846ca68bu;
++        return static_cast<uint8_t>(x ^ (x >> 16));
++    }
++#endif
+     return static_cast<uint8_t>((index * 37 + 11) & 255);
+ }
+ 
+diff --git a/tests/test_command_ring.py b/tests/test_command_ring.py
+index 9ea7ee1..a4354bb 100644
+--- a/tests/test_command_ring.py
++++ b/tests/test_command_ring.py
+@@ -45,6 +45,10 @@ def run(build):
+                                          '--no-validate', *args], env=env, capture_output=True,
+                                         text=True, timeout=60)
+                 assert result.returncode == 0, (result.stdout, result.stderr)
++                # The renderer releases the BAR after the client process has exited.
++                # Give each independent workload its own lease before checking batch counts.
++                subprocess.run(['flock', '--exclusive', '--wait', '5', str(backing), 'true'],
++                               check=True, timeout=7)
+                 return result.stdout
+ 
+             assert 'f85808aa' in check_workload('compute', '--many-dispatch')

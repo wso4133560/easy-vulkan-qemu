@@ -46,3 +46,11 @@
 - [x] 7.2 使用独立槽参数缓冲区和不同种子比较逐次录制和命令复用，核验全量结果、录制次数、吞吐及首结果 P95。
 
 测量数据见 [Windows Vulkan 备用 fence 与命令预录实验](../../../docs/windows-vulkan-fence-pool-record-reuse.md)。
+
+## 8. vkQuake 端到端映射与录制
+
+- [x] 8.1 根据服务端确认的快照更新影子映射的上传基线，验证部分失败、并发新写入、回读合并与大映射写页跟踪。
+- [x] 8.2 为合格的 HOST_CACHED 缓冲区协商直接映射，验证游戏的六个目标分配、缓存同步、超量回退和 GPU 回读。
+- [x] 8.3 协商 v3 跨命令缓冲区批次，验证前后端混用、命令顺序、图像哈希、实机命令环发布次数及端到端 FPS 和 P95。
+
+测试条件和结果见 [vkQuake 映射与录制优化](../../../docs/windows-vulkan-vkquake-mapped-recording.md)。

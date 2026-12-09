@@ -1,0 +1,1277 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -525,3 +525,16 @@
+         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shared_readback.py
+                 --build-dir ${CMAKE_CURRENT_BINARY_DIR})
+ endif()
++
++add_executable(vulkan_remoting_test_coherent_flush tests/test_coherent_flush.cpp)
++target_link_libraries(vulkan_remoting_test_coherent_flush PRIVATE vulkan_remoting_wire Threads::Threads)
++if(WIN32)
++    # Keep the test's C++ objects in the same runtime as the ICD methods using them.
++    target_sources(vulkan_remoting_test_coherent_flush PRIVATE client/remote_objects.cpp client/memory.cpp
++        client/direct_map.cpp client/shared_readback.cpp client/command_ring.cpp)
++    target_link_libraries(vulkan_remoting_test_coherent_flush PRIVATE setupapi)
++else()
++    target_link_libraries(vulkan_remoting_test_coherent_flush PRIVATE vulkan_remoting_icd)
++endif()
++add_test(NAME coherent_flush COMMAND vulkan_remoting_test_coherent_flush)
++set_tests_properties(coherent_flush PROPERTIES TIMEOUT 20 ENVIRONMENT "VK_REMOTING_UPLOAD_LZ4=1")
+diff --git a/client/command_ring.cpp b/client/command_ring.cpp
+--- a/client/command_ring.cpp
++++ b/client/command_ring.cpp
+@@ -8,7 +8,10 @@
+     if (!candidate || !flag || std::strcmp(flag, "1")) return true;
+     const char* option = std::getenv("VK_REMOTING_RING_BOUNDARIES");
+     const bool boundaries = option && !std::strcmp(option, "1");
+-    uint32_t requested = boundaries ? kRingBoundaryVersion : kRingVersion;
++    const char* multi = std::getenv("VK_REMOTING_RING_MULTI_BUFFER");
++    uint32_t requested = kRingVersion;
++    if (boundaries)
++        requested = !multi || !std::strcmp(multi, "1") ? kRingMultiBufferVersion : kRingBoundaryVersion;
+     for (;;) {
+         Writer request;
+         request.u32(requested);
+@@ -20,7 +23,7 @@
+             if (status != Status::UnsupportedCommand || !r.ok() || r.remaining() ||
+                 connection.failed) return false;
+             if (requested == kRingVersion) return true;
+-            requested = kRingVersion;
++            requested = requested == kRingMultiBufferVersion ? kRingBoundaryVersion : kRingVersion;
+             continue;
+         }
+         if (status != Status::Ok || r.u32() != requested || r.u32() != kRingOffset ||
+@@ -37,19 +40,21 @@
+     const uint64_t cb = payload.handle();
+     if (!payload.ok() || !cb) return false;
+     const size_t length = record.data().size();
+-    if (count && (cb != command_buffer || length > kRingSlotBytes - 8 ||
++    const bool multi = version == kRingMultiBufferVersion;
++    if (count && ((!multi && cb != command_buffer) || length > kRingSlotBytes - 8 ||
+                   batch.data().size() > kRingSlotBytes - 8 - length)) {
+         if (!flush(fd)) return false;
+     }
+     if (length > kRingSlotBytes - 8)
+         return send_message(fd, static_cast<uint32_t>(opcode), record.data(), 0);
+-    command_buffer = cb;
++    command_buffer = multi ? 0 : cb;
+     batch.u32(static_cast<uint32_t>(opcode));
+     batch.u32(static_cast<uint32_t>(length));
+     batch.append(record);
+     ++count;
+-    // End publishes even if the application makes no subsequent API call.
+-    return opcode != Opcode::vkEndCommandBuffer || flush(fd);
++    // In v3 the whole ordered stream drains before any non-recording operation,
++    // including submission, reset, free and every application round trip.
++    return multi || opcode != Opcode::vkEndCommandBuffer || flush(fd);
+ }
+ 
+ bool ClientCommandRing::flush(socket_t fd) {
+diff --git a/client/command_ring.hpp b/client/command_ring.hpp
+--- a/client/command_ring.hpp
++++ b/client/command_ring.hpp
+@@ -7,8 +7,8 @@
+ struct Connection;
+ class ClientReadback;
+ 
+-// The send mutex protects the producer and its current command-buffer batch.
+-// A buffer switch or any non-recording operation closes the current batch.
++// One producer under the connection send mutex preserves order across threads.
++// v1/v2 partition records by command buffer. v3 can mix them in wire order.
+ struct ClientCommandRing {
+     bool negotiate(Connection& connection, ClientReadback& mapping);
+     bool record(socket_t fd, Opcode opcode, const Writer& record);
+diff --git a/client/commands.cpp b/client/commands.cpp
+--- a/client/commands.cpp
++++ b/client/commands.cpp
+@@ -135,16 +135,16 @@
+     cb->bound_compute_sets.clear();
+     cb->writable_descriptor_sets.clear();
+     cb->descriptor_writes_host_visible = false;
+-    cb->device->instance->connection.send_oneway(Opcode::vkBeginCommandBuffer, request);
+-    return VK_SUCCESS;
++    return cb->device->instance->connection.send_oneway(Opcode::vkBeginCommandBuffer, request)
++        ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer handle) {
+     RemoteCommandBuffer* cb = to_cmd(handle);
+     Writer request;
+     request.handle(cb->remote_id);
+-    cb->device->instance->connection.send_oneway(Opcode::vkEndCommandBuffer, request);
+-    return VK_SUCCESS;
++    return cb->device->instance->connection.send_oneway(Opcode::vkEndCommandBuffer, request)
++        ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer handle,
+diff --git a/client/device.cpp b/client/device.cpp
+--- a/client/device.cpp
++++ b/client/device.cpp
+@@ -241,7 +241,6 @@
+     device->instance->connection.send_oneway(Opcode::vkDestroyDevice, request);
+     {
+         std::lock_guard<std::mutex> lock(device->mapped_mutex);
+-        for (const MappedRange& mapping : device->mapped) std::free(mapping.allocation_base);
+         device->mapped.clear();
+     }
+     for (auto* q : device->queues) delete q;
+diff --git a/client/direct_map.cpp b/client/direct_map.cpp
+--- a/client/direct_map.cpp
++++ b/client/direct_map.cpp
+@@ -47,10 +47,26 @@
+             request.u64(cookie[0]);
+             request.u64(cookie[1]);
+             std::vector<char> reply;
+-            if (connection.round_trip(kOpenDirectMap,request,&reply)) {
++            MEMORY_BASIC_INFORMATION pages{};
++            const bool cached_view = VirtualQuery(candidate,&pages,sizeof(pages)) == sizeof(pages) &&
++                pages.BaseAddress == candidate && pages.RegionSize >= view.size && pages.State == MEM_COMMIT &&
++                (pages.Protect & 0xffu) == PAGE_READWRITE &&
++                !(pages.Protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GUARD));
++            uint32_t expected_begin = cached_view ? kExpandedDirectBegin : kDirectBegin;
++            bool opened = connection.round_trip(cached_view ? kOpenExpandedDirectMap : kOpenDirectMap,request,&reply);
++            if (cached_view && !opened && !connection.failed) {
++                Reader status(reply.data(),reply.size());
++                if (status.u32() == static_cast<uint32_t>(Status::UnsupportedCommand) &&
++                    status.ok() && !status.remaining()) {
++                    expected_begin = kDirectBegin;
++                    opened = connection.round_trip(kOpenDirectMap,request,&reply);
++                }
++            }
++            if (opened) {
+                 Reader r(reply.data(),reply.size());
+-                if (r.u32() == static_cast<uint32_t>(Status::Ok) && r.u32() == kDirectBegin &&
++                if (r.u32() == static_cast<uint32_t>(Status::Ok) && r.u32() == expected_begin &&
+                     r.u32() == kDirectEnd && r.ok() && !r.remaining()) {
++                    begin = expected_begin;
+                     base = candidate;
+                     handle = device;
+                     break;
+diff --git a/client/direct_map.hpp b/client/direct_map.hpp
+--- a/client/direct_map.hpp
++++ b/client/direct_map.hpp
+@@ -8,11 +8,12 @@
+     ~ClientDirect();
+     void negotiate(Connection& connection);
+     char* region(uint32_t offset, uint64_t size) const {
+-        return base && offset >= kDirectBegin && offset < kDirectEnd &&
++        return base && offset >= begin && offset < kDirectEnd &&
+                size <= kDirectEnd - offset ? base + offset : nullptr;
+     }
+     bool active() const { return base != nullptr; }
+ private:
++    uint32_t begin = kDirectBegin;
+     char* base = nullptr;
+     void* handle = nullptr;
+ };
+diff --git a/client/memory.cpp b/client/memory.cpp
+--- a/client/memory.cpp
++++ b/client/memory.cpp
+@@ -107,7 +107,6 @@
+         std::lock_guard<std::mutex> lock(device->mapped_mutex);
+         for (auto it = device->mapped.begin(); it != device->mapped.end(); ++it) {
+             if (it->memory_id == id) {
+-                std::free(it->allocation_base);
+                 device->mapped.erase(it);
+                 break;
+             }
+@@ -142,7 +141,8 @@
+         if (allocation->second.direct_offset) {
+             char* base=device->instance->direct.region(allocation->second.direct_offset,allocation->second.size);
+             if (!base || device->direct_cpu_access(memory_id,true) != VK_SUCCESS) return VK_ERROR_MEMORY_MAP_FAILED;
+-            MappedRange mapping{memory_id,offset,real_size,nullptr,base+offset};
++            MappedRange mapping{memory_id,offset,real_size};
++            mapping.shadow = base + offset;
+             mapping.direct=true;
+             device->mapped.push_back(std::move(mapping));
+             std::atomic_thread_fence(std::memory_order_acquire);
+@@ -158,27 +158,42 @@
+         real_size > std::numeric_limits<size_t>::max() - (alignment - 1)) {
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+-    void* base = std::malloc(static_cast<size_t>(real_size) + alignment - 1);
+-    if (!base) return VK_ERROR_OUT_OF_HOST_MEMORY;
+-    const uintptr_t address = reinterpret_cast<uintptr_t>(base);
++    MappedRange pending{memory_id, offset, real_size};
++    const size_t storage_size = static_cast<size_t>(real_size) + alignment - 1;
++#if defined(_WIN32)
++    if (emulated_coherent && real_size >= (8u << 20)) {
++        void* base = VirtualAlloc(nullptr, storage_size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
++                                  PAGE_READWRITE);
++        if (base) {
++            pending.allocation_base = {base, [](void* p) { VirtualFree(p, 0, MEM_RELEASE); }};
++            SYSTEM_INFO info{};
++            GetSystemInfo(&info);
++            try {
++                pending.written_pages.resize(1 + (storage_size - 1) / info.dwPageSize);
++            } catch (const std::bad_alloc&) {
++                // Tracking is optional. Keep the allocation and use the full scanner.
++            }
++        }
++    }
++#endif
++    if (!pending.allocation_base) pending.allocation_base.reset(std::malloc(storage_size));
++    if (!pending.allocation_base) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    const uintptr_t address = reinterpret_cast<uintptr_t>(pending.allocation_base.get());
+     const uintptr_t residue = static_cast<uintptr_t>(offset) & (alignment - 1);
+     const uintptr_t adjustment = (residue - address) & (alignment - 1);
+     void* shadow = reinterpret_cast<void*>(address + adjustment);
+ 
+     {
+         std::lock_guard<std::mutex> lock(device->mapped_mutex);
+-        MappedRange mapping{memory_id, offset, real_size, base, shadow};
+-        mapping.emulated_coherent = emulated_coherent;
+-        mapping.transfer_ready = !emulated_coherent;
+-        if (emulated_coherent) {
+-            try {
+-                mapping.baseline.resize(static_cast<size_t>(real_size));
+-            } catch (const std::bad_alloc&) {
+-                std::free(base);
+-                return VK_ERROR_OUT_OF_HOST_MEMORY;
+-            }
+-        }
+-        device->mapped.push_back(std::move(mapping));
++        pending.shadow = shadow;
++        pending.emulated_coherent = emulated_coherent;
++        pending.transfer_ready = !emulated_coherent;
++        try {
++            if (emulated_coherent) pending.baseline.resize(static_cast<size_t>(real_size));
++            device->mapped.push_back(std::move(pending));
++        } catch (const std::bad_alloc&) {
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++        }
+     }
+ 
+     VkMappedMemoryRange initial{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+@@ -189,7 +204,6 @@
+         std::lock_guard<std::mutex> lock(device->mapped_mutex);
+         for (auto it = device->mapped.begin(); it != device->mapped.end(); ++it) {
+             if (it->memory_id == memory_id) {
+-                std::free(it->allocation_base);
+                 device->mapped.erase(it);
+                 break;
+             }
+@@ -200,8 +214,13 @@
+         std::lock_guard<std::mutex> lock(device->mapped_mutex);
+         for (MappedRange& mapping : device->mapped) {
+             if (mapping.memory_id == memory_id) {
+-                std::memcpy(mapping.baseline.data(), mapping.shadow,
+-                            static_cast<size_t>(mapping.size));
++                // The initial download populated both copies. Discard its stores
++                // before the application gets its pointer.
++#if defined(_WIN32)
++                if (!mapping.written_pages.empty() &&
++                    ResetWriteWatch(mapping.shadow, static_cast<size_t>(mapping.size)) != 0)
++                    mapping.written_pages.clear();
++#endif
+                 mapping.transfer_ready = true;
+                 break;
+             }
+@@ -236,7 +255,6 @@
+     std::lock_guard<std::mutex> lock(device->mapped_mutex);
+     for (auto it = device->mapped.begin(); it != device->mapped.end(); ++it) {
+         if (it->memory_id == memory_id) {
+-            std::free(it->allocation_base);
+             device->mapped.erase(it);
+             break;
+         }
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -28,6 +28,23 @@
+ 
+ namespace {
+ constexpr VkDeviceSize kMaxMappedChunk = 64ull * 1024ull * 1024ull - 64ull;
++
++// The view is valid until the next write to this request.
++const char* append_upload_bytes(Writer& request, const char* source, size_t size) {
++    request.bytes(source, size);
++    return request.data().data() + (request.data().size() - size);
++}
++
++// Skip large clean regions once, then refine only the first differing block.
++size_t clean_prefix(const char* shadow, const char* baseline, size_t size) {
++    size_t pos = 0;
++    for (const size_t block : {size_t{65536}, size_t{256}}) {
++        while (size - pos >= block && !std::memcmp(shadow + pos, baseline + pos, block))
++            pos += block;
++    }
++    while (pos < size && shadow[pos] == baseline[pos]) ++pos;
++    return pos;
++}
+ 
+ std::chrono::milliseconds heartbeat_duration(const char* name, long fallback) {
+     const char* text = std::getenv(name);
+@@ -334,14 +351,20 @@
+ 
+ VkResult RemoteDevice::flush_mapped(const VkMappedMemoryRange* ranges, uint32_t count) {
+     std::lock_guard<std::mutex> lock(mapped_mutex);
++    bool direct_slab_flushed = false;
+     for (uint32_t i = 0; i < count; ++i) {
+         MappedRange* mapping = nullptr;
+         VkDeviceSize offset = 0;
+         VkDeviceSize size = 0;
+         if (!resolve_range(mapped, ranges[i], &mapping, &offset, &size)) return VK_ERROR_DEVICE_LOST;
+         if (mapping->direct) {
+-            const auto result=direct_cpu_access(mapping->memory_id,false);
+-            if (result!=VK_SUCCESS) return result;
++            // All direct mappings on this device share one DMA-BUF. CPU cache
++            // handoff covers the entire slab, regardless of the range offset.
++            if (!direct_slab_flushed) {
++                const VkResult result = direct_cpu_access(mapping->memory_id, false);
++                if (result != VK_SUCCESS) return result;
++                direct_slab_flushed = true;
++            }
+             continue;
+         }
+         const VkDeviceSize local = offset - mapping->offset;
+@@ -367,13 +390,21 @@
+                 const char* value = std::getenv("VK_REMOTING_UPLOAD_LZ4");
+                 return !value || std::strcmp(value, "0") != 0;
+             }();
+-            if (enabled && try_compressed_upload && chunk >= kMinCompressedUpload) {
++            const bool compress = enabled && try_compressed_upload && chunk >= kMinCompressedUpload;
++            Writer compressed;
++            if (compress) compressed = request;
++#endif
++            // A later application store must remain dirty while the server handles
++            // this request. Compress, retry and commit from a single immutable copy.
++            if (mapping->emulated_coherent)
++                data = append_upload_bytes(request, data, static_cast<size_t>(chunk));
++#ifdef REMOTING_HAVE_LZ4
++            if (compress) {
+                 const int length = static_cast<int>(chunk);
+                 const int limit = length - length / 8;
+                 upload_scratch.resize(limit);
+                 const int packed = LZ4_compress_default(data, upload_scratch.data(), length, limit);
+                 if (packed > 0) {
+-                    Writer compressed = request;
+                     compressed.bytes(upload_scratch.data(), packed);
+                     const bool ok = instance->connection.round_trip(kFlushMappedLz4, compressed, &reply);
+                     Reader status(reply.data(), reply.size());
+@@ -387,65 +418,114 @@
+             }
+ #endif
+             if (send_raw) {
+-                request.bytes(data, static_cast<size_t>(chunk));
++                if (!mapping->emulated_coherent) request.bytes(data, static_cast<size_t>(chunk));
+                 if (!instance->connection.round_trip(Opcode::FlushMappedMemory, request, &reply))
+                     return VK_ERROR_DEVICE_LOST;
+             }
+             Reader reader(reply.data(), reply.size());
+             if (reader.u32() != static_cast<uint32_t>(Status::Ok)) return VK_ERROR_DEVICE_LOST;
+             const VkResult result = static_cast<VkResult>(reader.i32());
+-            if (!reader.ok()) return VK_ERROR_DEVICE_LOST;
++            if (!reader.ok() || reader.remaining()) return VK_ERROR_DEVICE_LOST;
+             if (result != VK_SUCCESS) return result;
++            if (mapping->emulated_coherent)
++                std::memcpy(mapping->baseline.data() + local + done, data, static_cast<size_t>(chunk));
+             done += chunk;
+         }
+     }
+     return VK_SUCCESS;
+ }
++
++namespace {
++bool publish_span(RemoteDevice& device, MappedRange& mapping, size_t begin, size_t limit) {
++    const char* shadow = static_cast<const char*>(mapping.shadow);
++    while (begin < limit) {
++        begin += clean_prefix(shadow + begin, mapping.baseline.data() + begin,
++                              limit - begin);
++        if (begin == limit) break;
++        size_t end = begin + 1;
++        while (end < limit) {
++            const size_t gap_begin = end;
++            while (end < limit && shadow[end] == mapping.baseline[end] &&
++                   end - gap_begin < 4096)
++                ++end;
++            if (end == limit || end - gap_begin == 4096) {
++                end = gap_begin;
++                break;
++            }
++            while (end < limit && shadow[end] != mapping.baseline[end]) ++end;
++        }
++        for (size_t done = begin; done < end;) {
++            const size_t chunk = (std::min)(static_cast<size_t>(kMaxMappedChunk), end - done);
++            Writer request;
++            request.handle(device.remote_id);
++            request.handle(mapping.memory_id);
++            request.u64(mapping.offset + done);
++            request.u64(chunk);
++            const char* sent = append_upload_bytes(request, shadow + done, chunk);
++            std::vector<char> reply;
++            if (!device.instance->connection.round_trip(Opcode::FlushMappedMemory, request, &reply))
++                return false;
++            Reader reader(reply.data(), reply.size());
++            if (reader.u32() != static_cast<uint32_t>(Status::Ok) ||
++                static_cast<VkResult>(reader.i32()) != VK_SUCCESS || !reader.ok() || reader.remaining())
++                return false;
++            std::memcpy(mapping.baseline.data() + done, sent, chunk);
++            done += chunk;
++        }
++        begin = end;
++    }
++    return true;
++}
++
++bool publish_mapping(RemoteDevice& device, MappedRange& mapping) {
++#if defined(_WIN32)
++    if (!mapping.written_pages.empty()) {
++        auto& pages = mapping.written_pages;
++        ULONG_PTR count = pages.size();
++        ULONG page_size = 0;
++        // Reset atomically with collection, before reading any shadow bytes. A
++        // later store, including one during an upload, belongs to the next epoch.
++        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, mapping.shadow, static_cast<size_t>(mapping.size),
++                          pages.data(), &count, &page_size) == 0 && page_size && count <= pages.size()) {
++            if (mapping.rescan_all) {
++                mapping.rescan_all = !publish_span(device, mapping, 0, static_cast<size_t>(mapping.size));
++                return !mapping.rescan_all;
++            }
++            const uintptr_t start = reinterpret_cast<uintptr_t>(mapping.shadow);
++            const uintptr_t limit = start + static_cast<size_t>(mapping.size);
++            // GetWriteWatch does not promise to return addresses in ascending order.
++            if (!std::is_sorted(pages.begin(), pages.begin() + count))
++                std::sort(pages.begin(), pages.begin() + count);
++            for (size_t i = 0; i < count;) {
++                uintptr_t first = reinterpret_cast<uintptr_t>(pages[i++]);
++                uintptr_t last = first + page_size;
++                while (i < count && reinterpret_cast<uintptr_t>(pages[i]) == last) {
++                    ++i;
++                    last += page_size;
++                }
++                if (!publish_span(device, mapping, (std::max)(first, start) - start,
++                                  (std::min)(last, limit) - start)) {
++                    // The OS has already forgotten this batch, including unprocessed pages.
++                    mapping.rescan_all = true;
++                    return false;
++                }
++            }
++            return true;
++        }
++        // Even if a failed query reset some bits, a full comparison is conclusive.
++        pages.clear();
++    }
++#endif
++    return publish_span(device, mapping, 0, static_cast<size_t>(mapping.size));
++}
++}  // namespace
+ 
+ bool RemoteDevice::publish_coherent_mapped() {
+     std::atomic_thread_fence(std::memory_order_release);
+     std::lock_guard<std::mutex> lock(mapped_mutex);
+     for (MappedRange& mapping : mapped) {
+-        if (!mapping.emulated_coherent || !mapping.transfer_ready) continue;
+-        const char* shadow = static_cast<const char*>(mapping.shadow);
+-        // Readback-only mappings normally have no host stores to publish.
+-        if (std::memcmp(shadow, mapping.baseline.data(), mapping.size) == 0) continue;
+-        size_t begin = 0;
+-        while (begin < mapping.size) {
+-            while (begin < mapping.size && shadow[begin] == mapping.baseline[begin]) ++begin;
+-            if (begin == mapping.size) break;
+-            size_t end = begin + 1;
+-            while (end < mapping.size) {
+-                const size_t gap_begin = end;
+-                while (end < mapping.size && shadow[end] == mapping.baseline[end] &&
+-                       end - gap_begin < 4096)
+-                    ++end;
+-                if (end == mapping.size || end - gap_begin == 4096) {
+-                    end = gap_begin;
+-                    break;
+-                }
+-                while (end < mapping.size && shadow[end] != mapping.baseline[end]) ++end;
+-            }
+-            for (size_t done = begin; done < end;) {
+-                const size_t chunk = (std::min)(static_cast<size_t>(kMaxMappedChunk), end - done);
+-                Writer request;
+-                request.handle(remote_id);
+-                request.handle(mapping.memory_id);
+-                request.u64(mapping.offset + done);
+-                request.u64(chunk);
+-                request.bytes(shadow + done, chunk);
+-                std::vector<char> reply;
+-                if (!instance->connection.round_trip(Opcode::FlushMappedMemory, request, &reply))
+-                    return false;
+-                Reader reader(reply.data(), reply.size());
+-                if (reader.u32() != static_cast<uint32_t>(Status::Ok) ||
+-                    static_cast<VkResult>(reader.i32()) != VK_SUCCESS || !reader.ok())
+-                    return false;
+-                std::memcpy(mapping.baseline.data() + done, shadow + done, chunk);
+-                done += chunk;
+-            }
+-            begin = end;
+-        }
++        if (mapping.emulated_coherent && mapping.transfer_ready && !publish_mapping(*this, mapping))
++            return false;
+     }
+     return true;
+ }
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -6,6 +6,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -90,12 +91,17 @@
+     uint64_t memory_id = 0;
+     VkDeviceSize offset = 0;
+     VkDeviceSize size = 0;
+-    void* allocation_base = nullptr;
++    std::unique_ptr<void, void (*)(void*)> allocation_base{nullptr, std::free};
+     void* shadow = nullptr;
+     bool emulated_coherent = false;
+     bool transfer_ready = true;
+     std::vector<char> baseline;
+     bool direct = false;
++#if defined(_WIN32)
++    // Nonempty only for large MEM_WRITE_WATCH allocations. Sized for every OS page.
++    std::vector<void*> written_pages;
++    bool rescan_all = false;
++#endif
+ };
+ 
+ struct RemoteInstance {
+diff --git a/server/command_ring.cpp b/server/command_ring.cpp
+--- a/server/command_ring.cpp
++++ b/server/command_ring.cpp
+@@ -19,7 +19,8 @@
+     const char* flag = std::getenv("VK_REMOTING_COMMAND_RING");
+     char* region = s.tables.readback.region(kRingOffset, kRingSize);
+     const uint32_t version = s.reader.u32();
+-    if (!s.request_id || (version != kRingVersion && version != kRingBoundaryVersion) || !s.reader.ok() ||
++    if (!s.request_id || (version != kRingVersion && version != kRingBoundaryVersion &&
++                          version != kRingMultiBufferVersion) || !s.reader.ok() ||
+         s.reader.remaining() || !region || ring.region || !flag || std::strcmp(flag, "1")) {
+         s.reply_status(Status::UnsupportedCommand);
+         return;
+@@ -54,7 +55,9 @@
+     const bool in_ring = s.opcode == kRingDoorbell;
+     const uint64_t cb = s.reader.handle();
+     const uint32_t count = s.reader.u32();
+-    if (s.request_id || !ring.region || !count || !s.tables.command_buffer(cb)) {
++    const bool multi = ring.version == kRingMultiBufferVersion;
++    if (s.request_id || !ring.region || !count ||
++        (multi ? cb != 0 : !s.tables.command_buffer(cb))) {
+         reject_batch(s);
+         return;
+     }
+@@ -85,6 +88,7 @@
+     Reader frames(bytes, size);
+     std::vector<Record> records;
+     records.reserve(count);
++    uint64_t validated_cb = cb;
+     for (uint32_t i = 0; i < count; ++i) {
+         Record record{};
+         record.opcode = static_cast<Opcode>(frames.u32());
+@@ -94,10 +98,13 @@
+             return;
+         }
+         Reader payload(record.data, record.size);
+-        if (payload.handle() != cb || !payload.ok()) {
++        const uint64_t target = payload.handle();
++        if (!payload.ok() || !target ||
++            (target != validated_cb && (!multi || !s.tables.command_buffer(target)))) {
+             reject_batch(s);
+             return;
+         }
++        validated_cb = target;
+         records.push_back(record);
+     }
+     if (!frames.ok() || frames.remaining()) {
+diff --git a/server/direct_map.cpp b/server/direct_map.cpp
+--- a/server/direct_map.cpp
++++ b/server/direct_map.cpp
+@@ -113,7 +113,7 @@
+ #endif
+ }
+ 
+-bool DirectArena::select_physical(VkPhysicalDevice gpu) {
++bool DirectArena::select_physical(VkPhysicalDevice gpu, bool expanded) {
+     VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&ids};
+     vkGetPhysicalDeviceProperties2(gpu,&props);
+@@ -124,33 +124,51 @@
+         props.properties.limits.minMemoryMapAlignment > 4096) return false;
+     constexpr VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+     if (mem.memoryTypes[packet.type].propertyFlags != (visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) return false;
+-    for (uint32_t i=0; i<mem.memoryTypeCount; ++i) {
++    // Keep the original first-visible direct type. Also offer an alias for the
++    // exporter's cached type so applications that prefer HOST_CACHED can use
++    // the same coherent pages. Each alias precedes its native fallback.
++    uint32_t first_visible = packet.type;
++    for (uint32_t i = 0; i < packet.type; ++i) {
+         if (mem.memoryTypes[i].heapIndex == mem.memoryTypes[packet.type].heapIndex &&
+-            (mem.memoryTypes[i].propertyFlags == visible || i == packet.type)) {
+-            insertion=i;
+-            physical=gpu;
+-            return true;
+-        }
+-    }
+-    return false;
++            mem.memoryTypes[i].propertyFlags == visible) {
++            first_visible = i;
++            break;
++        }
++    }
++    const bool second_slot = expanded && mem.memoryTypeCount + 2 <= VK_MAX_MEMORY_TYPES;
++    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
++        if (i == first_visible || (i == packet.type && second_slot)) {
++            direct_types |= 1u << guest_type_count;
++            guest_to_native[guest_type_count++] = i;
++        }
++        guest_to_native[guest_type_count++] = i;
++    }
++    arena_begin = expanded ? kExpandedDirectBegin : kDirectBegin;
++    physical = gpu;
++    return true;
+ }
+ 
+ void DirectArena::expose_types(VkPhysicalDevice gpu,VkPhysicalDeviceMemoryProperties& props) const {
+     if (!physical || physical != gpu) return;
+-    for (uint32_t i=props.memoryTypeCount; i>insertion; --i) props.memoryTypes[i]=props.memoryTypes[i-1];
+-    ++props.memoryTypeCount;
++    // Copy backwards because the translated array contains inserted aliases.
++    for (uint32_t i = guest_type_count; i > 0; --i)
++        props.memoryTypes[i-1] = props.memoryTypes[guest_to_native[i-1]];
++    props.memoryTypeCount = guest_type_count;
+ }
+ 
+ uint32_t DirectArena::native_type(VkPhysicalDevice gpu,uint32_t guest) const {
+-    return physical && gpu == physical && guest > insertion ? guest-1 : guest;
++    if (!physical || gpu != physical) return guest;
++    return guest < guest_type_count ? guest_to_native[guest] : UINT32_MAX;
+ }
+ 
+ uint32_t DirectArena::buffer_types(VkPhysicalDevice gpu,uint32_t mask,bool eligible) const {
+     if (!physical || gpu != physical) return mask;
+-    const uint32_t bit = 1u << insertion;
+-    const uint32_t low = bit-1;
+-    const bool both = (mask & bit) && (mask & (1u << packet.type));
+-    return (mask & low) | ((mask & ~low) << 1) | (eligible && both ? bit : 0);
++    uint32_t result = 0;
++    for (uint32_t i = 0; i < guest_type_count; ++i)
++        if (mask & (1u << guest_to_native[i])) result |= 1u << i;
++    // A direct type must support both the import and its ordinary fallback.
++    if (!eligible || !(mask & (1u << packet.type))) result &= ~direct_types;
++    return result;
+ }
+ 
+ bool DirectArena::attach(VkDevice device) {
+@@ -202,18 +220,18 @@
+     pool_limited = false;
+     const auto it=slabs.find(device);
+     if (it==slabs.end() || !bytes) return VK_NULL_HANDLE;
+-    if (bytes > kDirectEnd-kDirectBegin) {
++    if (bytes > kDirectEnd-arena_begin) {
+         pool_limited = true;
+         return VK_NULL_HANDLE;
+     }
+     const size_t count=(bytes+kDirectGranule-1)/kDirectGranule;
+     size_t run=0;
+-    for (size_t i=0; i<used.size(); ++i) {
++    for (size_t i=arena_begin/kDirectGranule; i<used.size(); ++i) {
+         run = used[i] ? 0 : run+1;
+         if (run != count) continue;
+         const size_t start=i+1-count;
+         std::fill_n(used.begin()+start,count,true);
+-        offset=kDirectBegin+static_cast<uint32_t>(start)*kDirectGranule;
++        offset=static_cast<uint32_t>(start)*kDirectGranule;
+         return it->second;
+     }
+     pool_limited = true;  // No contiguous run of the required length.
+@@ -221,7 +239,7 @@
+ }
+ 
+ void DirectArena::release(uint32_t offset,uint64_t bytes) {
+-    if (offset) std::fill_n(used.begin()+(offset-kDirectBegin)/kDirectGranule,
++    if (offset) std::fill_n(used.begin()+offset/kDirectGranule,
+                             (bytes+kDirectGranule-1)/kDirectGranule,false);
+ }
+ }
+diff --git a/server/direct_map.hpp b/server/direct_map.hpp
+--- a/server/direct_map.hpp
++++ b/server/direct_map.hpp
+@@ -10,12 +10,13 @@
+ public:
+     ~DirectArena();
+     bool connect_broker(const uint64_t cookie[2]);
+-    bool select_physical(VkPhysicalDevice gpu);
++    bool select_physical(VkPhysicalDevice gpu, bool expanded);
+     void expose_types(VkPhysicalDevice gpu, VkPhysicalDeviceMemoryProperties& props) const;
+     uint32_t buffer_types(VkPhysicalDevice gpu, uint32_t native_mask, bool eligible) const;
+     uint32_t native_type(VkPhysicalDevice gpu, uint32_t guest) const;
+     bool virtual_type(VkPhysicalDevice gpu, uint32_t guest) const {
+-        return physical && gpu == physical && guest == insertion;
++        return physical && gpu == physical && guest < guest_type_count &&
++               (direct_types & (1u << guest));
+     }
+     bool attach(VkDevice device);
+     void detach(VkDevice device);
+@@ -33,8 +34,11 @@
+ private:
+     int socket_fd = -1, dma_fd = -1;
+     DirectPacket packet{};
+-    uint32_t insertion = UINT32_MAX;
++    uint32_t arena_begin = kDirectBegin;
++    uint32_t guest_type_count = 0;
++    uint32_t direct_types = 0;
++    std::array<uint32_t,VK_MAX_MEMORY_TYPES> guest_to_native{};
+     std::unordered_map<VkDevice,VkDeviceMemory> slabs;
+-    std::array<bool,(kDirectEnd-kDirectBegin)/kDirectGranule> used{};
++    std::array<bool,kDirectEnd/kDirectGranule> used{};
+ };
+ }
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -289,10 +289,11 @@
+         c.reply_status(Status::UnsupportedCommand);
+         return;
+     }
++    const bool expanded = c.opcode == remoting::kOpenExpandedDirectMap;
+     for (size_t id=1; id<=c.server.physical_device_count(); ++id) {
+-        if (!c.tables.direct.select_physical(c.server.physical_device_from_id(id))) continue;
++        if (!c.tables.direct.select_physical(c.server.physical_device_from_id(id),expanded)) continue;
+         c.writer.u32(static_cast<uint32_t>(Status::Ok));
+-        c.writer.u32(remoting::kDirectBegin);
++        c.writer.u32(expanded ? remoting::kExpandedDirectBegin : remoting::kDirectBegin);
+         c.writer.u32(remoting::kDirectEnd);
+         c.reply();
+         return;
+@@ -300,6 +301,7 @@
+     c.reply_status(Status::UnsupportedCommand);
+ }
+ const remoting::HandlerRegistrar open_direct(remoting::kOpenDirectMap,handle_OpenDirectMap);
++const remoting::HandlerRegistrar open_expanded_direct(remoting::kOpenExpandedDirectMap,handle_OpenDirectMap);
+ const remoting::HandlerRegistrar alloc_direct(remoting::kAllocateDirectMap,handle_AllocateMemory);
+ 
+ void handle_OpenReadback(Session& c) {
+diff --git a/common/command_ring.hpp b/common/command_ring.hpp
+--- a/common/command_ring.hpp
++++ b/common/command_ring.hpp
+@@ -12,9 +12,10 @@
+ constexpr Opcode kRingOverflow = static_cast<Opcode>(0x45565232);
+ constexpr uint32_t kRingVersion = 1;
+ constexpr uint32_t kRingBoundaryVersion = 2;
++constexpr uint32_t kRingMultiBufferVersion = 3;
+ 
+ inline bool is_ring_opcode(Opcode opcode, uint32_t version) {
+-    if (version == kRingBoundaryVersion &&
++    if ((version == kRingBoundaryVersion || version == kRingMultiBufferVersion) &&
+         (opcode == Opcode::vkBeginCommandBuffer || opcode == Opcode::vkEndCommandBuffer))
+         return true;
+     return is_recording_opcode(opcode);
+diff --git a/common/direct_map.hpp b/common/direct_map.hpp
+--- a/common/direct_map.hpp
++++ b/common/direct_map.hpp
+@@ -8,6 +8,9 @@
+ inline constexpr Opcode kOpenDirectMap = static_cast<Opcode>(0x45565210);
+ inline constexpr Opcode kAllocateDirectMap = static_cast<Opcode>(0x45565211);
+ inline constexpr Opcode kDirectCpuAccess = static_cast<Opcode>(0x45565212);
++inline constexpr Opcode kOpenExpandedDirectMap = static_cast<Opcode>(0x45565213);
++// The broker header is in the first granule of the separate DMA-BUF BAR.
++inline constexpr uint32_t kExpandedDirectBegin = 64u << 10;
+ inline constexpr uint32_t kDirectBegin = 4u << 20;
+ inline constexpr uint32_t kDirectEnd = 8u << 20;
+ inline constexpr uint32_t kDirectGranule = 64u << 10;
+diff --git a/tests/direct_map_copy.c b/tests/direct_map_copy.c
+--- a/tests/direct_map_copy.c
++++ b/tests/direct_map_copy.c
+@@ -4,12 +4,15 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#if defined(_WIN32)
++#include <windows.h>
++#endif
+ 
+ #define CHECK(call) do { VkResult rv=(call); if (rv != VK_SUCCESS) { fprintf(stderr,"%s: %d\n",#call,rv); exit(1); } } while (0)
+ enum { bytes=4096, words=bytes/sizeof(uint32_t) };
+ struct Allocation { VkBuffer buffer; VkDeviceMemory memory; VkDeviceSize offset; volatile uint32_t* data; };
+ 
+-static struct Allocation make_buffer(VkDevice d,VkPhysicalDeviceMemoryProperties* props,VkDeviceSize extra,int defer_bind) {
++static struct Allocation make_buffer(VkDevice d,VkPhysicalDeviceMemoryProperties* props,VkDeviceSize extra,int defer_bind,VkMemoryPropertyFlags preferred) {
+     struct Allocation a={0};
+     VkBufferCreateInfo b={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=bytes,
+         .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+@@ -23,7 +26,7 @@
+     vkGetBufferMemoryRequirements2(d,&rq,&req2);
+     if (ded.requiresDedicatedAllocation || req2.memoryRequirements.memoryTypeBits!=req.memoryTypeBits ||
+         req2.memoryRequirements.size!=req.size || req2.memoryRequirements.alignment!=req.alignment) exit(2);
+-    const VkMemoryPropertyFlags wanted=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    const VkMemoryPropertyFlags wanted=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|preferred;
+     uint32_t t=0;
+     while (t<props->memoryTypeCount && (!(req.memoryTypeBits & (1u<<t)) ||
+            (props->memoryTypes[t].propertyFlags & wanted) != wanted)) ++t;
+@@ -35,6 +38,17 @@
+     void* p=NULL;
+     CHECK(vkMapMemory(d,a.memory,a.offset,bytes,0,&p));
+     a.data=p;
++#if defined(_WIN32)
++    if (preferred & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
++        MEMORY_BASIC_INFORMATION view;
++        if (!VirtualQuery(p,&view,sizeof(view)) || view.State != MEM_COMMIT ||
++            (view.Protect & (PAGE_NOCACHE|PAGE_WRITECOMBINE))) {
++            fputs("cached allocation has incompatible guest mapping protection\n",stderr);
++            exit(2);
++        }
++        printf("cached guest mapping type=%u protection=0x%lx\n",t,(unsigned long)view.Protect);
++    }
++#endif
+     if (!defer_bind) CHECK(vkBindBufferMemory(d,a.buffer,a.memory,a.offset));
+     printf("allocation type=%u reqMask=0x%x bindOffset=%" PRIu64 " size=%" PRIu64 "\n",
+             t,req.memoryTypeBits,(uint64_t)a.offset,(uint64_t)info.allocationSize);
+@@ -81,8 +95,8 @@
+     CHECK(vkCreateDevice(gpu,&dc,NULL,&d));
+     VkQueue queue;
+     vkGetDeviceQueue(d,family,0,&queue);
+-    struct Allocation in=make_buffer(d,&props,0,0);
+-    struct Allocation out=make_buffer(d,&props,0,1), overflow=make_buffer(d,&props,4u<<20,1);
++    struct Allocation in=make_buffer(d,&props,0,0,0);
++    struct Allocation out=make_buffer(d,&props,0,1,VK_MEMORY_PROPERTY_HOST_CACHED_BIT), overflow=make_buffer(d,&props,8u<<20,1,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+     VkBindBufferMemoryInfo pair[]={
+         {.sType=VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,.buffer=out.buffer,.memory=out.memory,.memoryOffset=out.offset},
+         {.sType=VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,.buffer=overflow.buffer,.memory=overflow.memory,.memoryOffset=overflow.offset}
+diff --git a/tests/test_coherent_flush.cpp b/tests/test_coherent_flush.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_coherent_flush.cpp
+@@ -0,0 +1,266 @@
++// Drive the real ICD transfer paths against a loopback peer that can delay each ACK.
++#undef NDEBUG
++#include <cassert>
++#include <algorithm>
++#include <future>
++#include "../client/remote_objects.hpp"
++#ifdef _WIN32
++#include "../client/entry_table.hpp"
++#endif
++#include "memory_contract.hpp"
++#ifdef REMOTING_HAVE_LZ4
++#include <lz4.h>
++#endif
++#ifndef _WIN32
++#include <netinet/in.h>
++#include <sys/socket.h>
++#endif
++
++using namespace remoting;
++
++int main() {
++    ensure_sockets_initialised();
++    socket_t listener = socket(AF_INET, SOCK_STREAM, 0);
++    assert(listener != kInvalidSocket);
++    sockaddr_in address{};
++    address.sin_family = AF_INET;
++    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    assert(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
++    assert(listen(listener, 1) == 0);
++#ifdef _WIN32
++    int length = sizeof(address);
++#else
++    socklen_t length = sizeof(address);
++#endif
++    assert(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
++    RemoteInstance instance;
++    instance.connection.fd = connect_to("127.0.0.1", ntohs(address.sin_port));
++    assert(instance.connection.fd != kInvalidSocket);
++    socket_t peer = accept(listener, nullptr, nullptr);
++    assert(peer != kInvalidSocket);
++    close_socket(listener);
++    assert(instance.connection.start_receiver());
++
++    RemoteDevice device;
++    device.remote_id = 4;
++    device.instance = &instance;
++    constexpr size_t base = 32, start = 17, big = kMinCompressedUpload;
++    std::vector<char> shadow(start + big + 16, '0');
++    MappedRange mapping;
++    mapping.memory_id = 9;
++    mapping.offset = base;
++    mapping.size = shadow.size();
++    mapping.shadow = shadow.data();
++    mapping.emulated_coherent = true;
++    mapping.baseline = shadow;
++    device.mapped.push_back(std::move(mapping));
++    auto& baseline = device.mapped.front().baseline;
++
++    auto range = [&](size_t pos, size_t size) {
++        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
++        r.memory = handle_from_id<VkDeviceMemory>(9);
++        r.offset = base + pos;
++        r.size = size;
++        return r;
++    };
++    VkMappedMemoryRange ranges[] = {range(start, big), range(start + big, 1)};
++    MessageHeader header{};
++    auto receive = [&](Opcode op, size_t pos, size_t size, char value) {
++        std::vector<char> payload;
++        assert(recv_message(peer, &header, &payload));
++        assert(header.request_id && header.opcode == static_cast<uint32_t>(op));
++        Reader r(payload.data(), payload.size());
++        assert(r.handle() == 4 && r.handle() == 9 && r.u64() == base + pos && r.u64() == size);
++        std::vector<char> wire;
++        assert(r.bytes(&wire) && !r.remaining());
++#ifdef REMOTING_HAVE_LZ4
++        if (op == kFlushMappedLz4) {
++            std::vector<char> unpacked(size);
++            assert(LZ4_decompress_safe(wire.data(), unpacked.data(), int(wire.size()), int(size)) == int(size));
++            wire.swap(unpacked);
++        }
++#endif
++        assert(wire == std::vector<char>(size, value));
++    };
++    auto reply = [&](Status status, VkResult result) {
++        Writer w;
++        w.u32(static_cast<uint32_t>(status));
++        if (status == Status::Ok) w.i32(result);
++        assert(send_message(peer, header.opcode, w.data(), header.request_id));
++    };
++    auto publish = [&] { return std::async(std::launch::async, [&] { return device.publish_coherent_mapped(); }); };
++
++    std::fill_n(shadow.begin() + start, big, 'A');
++    shadow[start + big] = 'B';
++    auto flush = std::async(std::launch::async, [&] { return device.flush_mapped(ranges, 2); });
++#ifdef REMOTING_HAVE_LZ4
++    receive(kFlushMappedLz4, start, big, 'A');
++#else
++    receive(Opcode::FlushMappedMemory, start, big, 'A');
++#endif
++    shadow[start] = 'C';
++    reply(Status::Ok, VK_SUCCESS);
++    receive(Opcode::FlushMappedMemory, start + big, 1, 'B');
++    reply(Status::Ok, VK_ERROR_MEMORY_MAP_FAILED);
++    assert(flush.get() == VK_ERROR_MEMORY_MAP_FAILED);
++    auto expected = std::vector<char>(shadow.size(), '0');
++    std::fill_n(expected.begin() + start, big, 'A');
++    assert(baseline == expected);
++
++    auto retry = publish();
++    receive(Opcode::FlushMappedMemory, start, 1, 'C');
++    shadow[start] = 'D';
++    reply(Status::Ok, VK_SUCCESS);
++    receive(Opcode::FlushMappedMemory, start + big, 1, 'B');
++    reply(Status::Ok, VK_SUCCESS);
++    assert(retry.get());
++    assert(baseline[start] == 'C');
++
++    auto newer = publish();
++    receive(Opcode::FlushMappedMemory, start, 1, 'D');
++    reply(Status::Ok, VK_SUCCESS);
++    assert(newer.get() && baseline == shadow);
++    assert(device.publish_coherent_mapped());
++
++#ifdef REMOTING_HAVE_LZ4
++    // Older renderers decline LZ4. Both attempts represent the same flush.
++    std::fill_n(shadow.begin() + start, big, 'E');
++    auto fallback = std::async(std::launch::async, [&] { return device.flush_mapped(ranges, 1); });
++    receive(kFlushMappedLz4, start, big, 'E');
++    shadow[start] = 'F';
++    reply(Status::UnsupportedCommand, VK_SUCCESS);
++    receive(Opcode::FlushMappedMemory, start, big, 'E');
++    shadow[start] = 'G';
++    reply(Status::Ok, VK_SUCCESS);
++    assert(fallback.get() == VK_SUCCESS && baseline[start] == 'E');
++#endif
++    // A single flush may interleave ranges on the slab with a shadow range.
++    MappedRange direct;
++    direct.direct = true;
++    direct.size = 16;
++    direct.memory_id = 10;
++    device.mapped.push_back(std::move(direct));
++    MappedRange second;
++    second.direct = true;
++    second.size = 16;
++    second.memory_id = 11;
++    device.mapped.push_back(std::move(second));
++    VkMappedMemoryRange mixed[] = {range(0, 1), range(start, 1), range(0, 1)};
++    mixed[0].memory = handle_from_id<VkDeviceMemory>(10);
++    mixed[2].memory = handle_from_id<VkDeviceMemory>(11);
++    mixed[0].offset = mixed[2].offset = 0;
++    for (bool valid : {true, false}) {
++        if (!valid) mixed[2].offset = 16;
++        auto mixed_flush = std::async(std::launch::async, [&] { return device.flush_mapped(mixed, 3); });
++        std::vector<char> payload;
++        assert(recv_message(peer, &header, &payload));
++        assert(header.request_id && header.opcode == static_cast<uint32_t>(kDirectCpuAccess));
++        Reader decoded(payload.data(), payload.size());
++        assert(decoded.handle() == 4 && decoded.handle() == 10 && decoded.u32() == 0 && !decoded.remaining());
++        reply(Status::Ok, VK_SUCCESS);
++        receive(Opcode::FlushMappedMemory, start, 1, shadow[start]);
++        reply(Status::Ok, VK_SUCCESS);
++        assert(mixed_flush.get() == (valid ? VK_SUCCESS : VK_ERROR_DEVICE_LOST));
++    }
++#ifdef _WIN32
++    device.mapped.clear();
++    const size_t watched_size = (8u << 20) + 3;
++    device.map_alignment = 4096;
++    device.memories[9] = {watched_size + base, 0, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 1, true};
++    size_t entry_count;
++    const DeviceEntry* entries = get_memory_entries(&entry_count);
++    auto lookup_memory = [&](const char* name) {
++        auto it = std::find_if(entries, entries + entry_count,
++                               [&](const DeviceEntry& e) { return !std::strcmp(e.name, name); });
++        assert(it != entries + entry_count);
++        return it->function;
++    };
++    auto map_memory = reinterpret_cast<PFN_vkMapMemory>(lookup_memory("vkMapMemory"));
++    auto free_memory = reinterpret_cast<PFN_vkFreeMemory>(lookup_memory("vkFreeMemory"));
++    auto handle = reinterpret_cast<VkDevice>(&device);
++    auto memory = handle_from_id<VkDeviceMemory>(9);
++    void* ptr = nullptr;
++    auto map_async = [&] {
++        return std::async(std::launch::async, [&] {
++            return map_memory(handle, memory, base, watched_size, 0, &ptr);
++        });
++    };
++    auto download_request = [&] {
++        std::vector<char> payload;
++        assert(recv_message(peer, &header, &payload));
++        assert(header.opcode == static_cast<uint32_t>(Opcode::DownloadMappedMemory) && header.request_id);
++        Reader r(payload.data(), payload.size());
++        assert(r.handle() == 4 && r.handle() == 9 && r.u64() == base && r.u64() == watched_size);
++        assert(r.ok() && !r.remaining());
++    };
++    auto bad_map = map_async();
++    download_request();
++    reply(Status::Ok, VK_ERROR_MEMORY_MAP_FAILED);
++    assert(bad_map.get() == VK_ERROR_MEMORY_MAP_FAILED && device.mapped.empty());
++
++    std::vector<char> gpu(watched_size, '0');
++    auto send_download = [&] {
++        Writer w;
++        w.u32(static_cast<uint32_t>(Status::Ok));
++        w.i32(VK_SUCCESS);
++        w.bytes(gpu.data(), gpu.size());
++        assert(send_message(peer, header.opcode, w.data(), header.request_id));
++    };
++    auto good_map = map_async();
++    download_request();
++    send_download();
++    assert(good_map.get() == VK_SUCCESS);
++    auto* watched = static_cast<char*>(ptr);
++    assert(reinterpret_cast<uintptr_t>(watched) % 4096 == base);
++    ULONG_PTR count = 1;
++    ULONG granularity = 0;
++    void* page = nullptr;
++    assert(GetWriteWatch(0, watched, watched_size, &page, &count, &granularity) == 0 && count == 0);
++    SYSTEM_INFO sys{};
++    GetSystemInfo(&sys);
++    // A clean page with no read permission makes any unintended scan observable.
++    void* guard = watched - base + 2 * sys.dwPageSize;
++    DWORD prior;
++    assert(VirtualProtect(guard, sys.dwPageSize, PAGE_NOACCESS, &prior));
++    assert(device.publish_coherent_mapped());
++    watched[0] = 'H';
++    watched[watched_size - 1] = 'I';
++    auto dirty = publish();
++    receive(Opcode::FlushMappedMemory, 0, 1, 'H');
++    watched[0] = 'J';
++    reply(Status::Ok, VK_SUCCESS);
++    receive(Opcode::FlushMappedMemory, watched_size - 1, 1, 'I');
++    reply(Status::Ok, VK_ERROR_DEVICE_LOST);
++    assert(!dirty.get());
++    assert(VirtualProtect(guard, sys.dwPageSize, prior, &prior));
++
++    // The failed page had already been reported/reset. A retry must recover it.
++    auto repaired = publish();
++    receive(Opcode::FlushMappedMemory, 0, 1, 'J');
++    reply(Status::Ok, VK_SUCCESS);
++    receive(Opcode::FlushMappedMemory, watched_size - 1, 1, 'I');
++    reply(Status::Ok, VK_SUCCESS);
++    assert(repaired.get());
++
++    // The GPU changes a clean byte and one with a newer CPU write. Only the latter needs upload.
++    watched[0] = 'K';
++    gpu[0] = 'G';
++    gpu[2 * sys.dwPageSize] = 'G';
++    gpu.back() = 'I';
++    auto acquire = std::async(std::launch::async, [&] { return device.acquire_coherent_mapped(); });
++    download_request();
++    send_download();
++    assert(acquire.get());
++    assert(watched[0] == 'K' && watched[2 * sys.dwPageSize] == 'G');
++    auto acquired = publish();
++    receive(Opcode::FlushMappedMemory, 0, 1, 'K');
++    reply(Status::Ok, VK_SUCCESS);
++    assert(acquired.get() && device.publish_coherent_mapped());
++    free_memory(handle, memory, nullptr);
++    assert(device.mapped.empty());
++    MEMORY_BASIC_INFORMATION info{};
++    assert(VirtualQuery(watched, &info, sizeof(info)) && info.State == MEM_FREE);
++#endif
++    close_socket(peer);
++    instance.connection.shutdown();
++}
+diff --git a/tests/test_command_ring.py b/tests/test_command_ring.py
+--- a/tests/test_command_ring.py
++++ b/tests/test_command_ring.py
+@@ -13,6 +13,7 @@
+ 
+ OPEN_RING = 0x45565230
+ DOORBELL = 0x45565231
++OVERFLOW = 0x45565232
+ MIB = 1 << 20
+ VERSION = struct.pack('<I', 1)
+ UNSUPPORTED = struct.pack('<I', wire.STATUS_UNSUPPORTED)
+@@ -36,11 +37,15 @@
+         os.environ.update(VK_REMOTING_COMMAND_RING='1', VK_REMOTING_IVSHMEM_FILE=str(backing))
+         binary = str(build / 'vulkan_remoting_server')
+         with wire.Server(binary, wire.free_port()) as server:
+-            def check_workload(name, *args, boundaries=False):
++            def check_workload(name, *args, version=1):
+                 icd = str(build / 'vulkan_remoting_icd.json')
+                 env = dict(os.environ, VK_REMOTING_PORT=str(server.port),
+                            VK_REMOTING_HOST='127.0.0.1', VK_ICD_FILENAMES=icd, VK_DRIVER_FILES=icd,
+-                           VK_REMOTING_RING_BOUNDARIES='1' if boundaries else '0')
++                           VK_REMOTING_RING_BOUNDARIES='1' if version >= 2 else '0')
++                if version == 3:
++                    env.pop('VK_REMOTING_RING_MULTI_BUFFER', None)
++                else:
++                    env['VK_REMOTING_RING_MULTI_BUFFER'] = '0'
+                 result = subprocess.run([str(build / ('vulkan_remoting_' + name)),
+                                          '--no-validate', *args], env=env, capture_output=True,
+                                         text=True, timeout=60)
+@@ -53,10 +58,13 @@
+ 
+             assert 'f85808aa' in check_workload('compute', '--many-dispatch')
+             assert 'PASS' in check_workload('indexed_draw', '--many-draw', str(Path(tmp) / 'quad.ppm'))
+-            assert 'f85808aa' in check_workload('compute', '--many-dispatch', boundaries=True)
++            assert 'f85808aa' in check_workload('compute', '--many-dispatch', version=2)
+             v2_image = Path(tmp) / 'quad-v2.ppm'
+-            assert 'PASS' in check_workload('indexed_draw', '--many-draw', str(v2_image), boundaries=True)
++            assert 'PASS' in check_workload('indexed_draw', '--many-draw', str(v2_image), version=2)
+             assert v2_image.read_bytes() == (Path(tmp) / 'quad.ppm').read_bytes()
++            for version in (2, 3):
++                output = check_workload('multi_submit_reuse', version=version)
++                assert 'PASS: multi-submit-reuse' in output
+             with connect(server.port, build) as a, connect(server.port, build) as b:
+                 assert call(a, OPEN_RING, VERSION) == UNSUPPORTED
+                 assert open_slot(a, cookie) == ACCEPT
+@@ -76,6 +84,22 @@
+                 else:
+                     raise AssertionError('lease remained busy after disconnect')
+                 assert call(b, OPEN_RING, VERSION) == struct.pack('<IIII', 0, 1, 2*MIB, 2*MIB)
++            end = wire.read_opcode(build, 'vkEndCommandBuffer')
++            submit = wire.read_opcode(build, 'vkQueueSubmit')
++            for outer, op, target in ((1, end, 1), (0, end, 0), (0, end, 999), (0, submit, 1)):
++                with connect(server.port, build) as peer:
++                    for _ in range(100):
++                        if open_slot(peer, cookie) == ACCEPT:
++                            break
++                        time.sleep(.01)
++                    else:
++                        raise AssertionError('ring lease remained busy')
++                    assert call(peer, OPEN_RING, struct.pack('<I', 3)) == struct.pack(
++                        '<IIII', 0, 3, 2*MIB, 2*MIB)
++                    frame = struct.pack('<IIQ', op, 8, target)
++                    wire.send_message(peer, OVERFLOW, struct.pack('<QII', outer, 1, len(frame)) + frame,
++                                      request_id=0)
++                    assert wire.recv_message(peer) == (None, None)
+             log = server.stop()
+             print(log)
+             assert re.search(r'command-ring: batches=1 commands=514 bytes=24652 '
+@@ -86,6 +110,11 @@
+             # Version 2 also carries Begin and End, retaining one published batch.
+             assert re.search(r'command-ring: batches=1 commands=516 .*draws=0 dispatches=256', log)
+             assert re.search(r'command-ring: batches=1 commands=265 .*draws=256 dispatches=0', log)
++
++            # Three CBs recorded before first fence creation, then two re-recorded
++            # before reset. Both versions reproduce the independently checked bytes.
++            assert re.search(r'command-ring: batches=5 commands=17 ', log)
++            assert re.search(r'command-ring: batches=2 commands=17 ', log)
+ 
+         with backing.open('r+b') as f:
+             f.truncate(2 * MIB)
+diff --git a/tests/test_command_ring_producer.cpp b/tests/test_command_ring_producer.cpp
+--- a/tests/test_command_ring_producer.cpp
++++ b/tests/test_command_ring_producer.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdlib>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#include <utility>
+ #include <vector>
+ 
+ using namespace remoting;
+@@ -99,6 +100,55 @@
+     boundary_batch(82, {Opcode::vkBeginCommandBuffer, Opcode::vkEndCommandBuffer});
+     CHECK(ring.record(pair[0], Opcode::vkEndCommandBuffer, first_cb));
+     boundary_batch(81, {Opcode::vkEndCommandBuffer});
++    ring.version = kRingMultiBufferVersion;
++    CHECK(is_ring_opcode(Opcode::vkBeginCommandBuffer, ring.version));
++    CHECK(!is_ring_opcode(Opcode::vkQueueSubmit, ring.version));
++    CHECK(!is_ring_opcode(Opcode::vkFreeCommandBuffers, ring.version));
++    // Simulate two interleaved recorders after serialization by send_mutex.
++    // Neither a switch nor an End may emit a partial stream.
++    auto mixed = [&](bool overflow) {
++        const uint32_t before = ring.produced;
++        if (overflow) ring_store(ring.region + 64, before - kRingSlots);
++        for (const auto& frame : {std::make_pair(Opcode::vkBeginCommandBuffer, &first_cb),
++                                  std::make_pair(Opcode::vkBeginCommandBuffer, &second_cb),
++                                  std::make_pair(Opcode::vkEndCommandBuffer, &second_cb),
++                                  std::make_pair(Opcode::vkEndCommandBuffer, &first_cb)})
++            CHECK(ring.record(pair[0], frame.first, *frame.second));
++        CHECK(ring.count == 4 && ring.produced == before);
++        CHECK(ring.flush(pair[0]));
++        MessageHeader header{};
++        std::vector<char> message;
++        CHECK(recv_message(pair[1], &header, &message));
++        CHECK(header.opcode == static_cast<uint32_t>(overflow ? kRingOverflow : kRingDoorbell));
++        Reader notice(message.data(), message.size());
++        CHECK(notice.handle() == 0 && notice.u32() == 4);
++        uint32_t size = 0;
++        const char* data = nullptr;
++        if (overflow) {
++            CHECK(notice.byte_view(&data, &size, kRingSlotBytes) && ring.produced == before);
++        } else {
++            size = notice.u32();
++            const uint32_t seq = notice.u32();
++            CHECK(seq == before + 1 && ring_load(ring.region) == seq);
++            data = ring_slot(ring.region, seq);
++        }
++        CHECK(notice.ok() && !notice.remaining());
++        Reader stream(data, size);
++        const uint64_t targets[] = {81, 82, 82, 81};
++        for (unsigned i = 0; i < 4; ++i) {
++            const auto op = i < 2 ? Opcode::vkBeginCommandBuffer : Opcode::vkEndCommandBuffer;
++            CHECK(stream.u32() == static_cast<uint32_t>(op));
++            CHECK(stream.u32() == 8 && stream.handle() == targets[i]);
++        }
++        CHECK(stream.ok() && !stream.remaining());
++        ring_store(ring.region + 64, ring.produced);
++    };
++    mixed(false);
++    mixed(true);
++    Writer bad;
++    bad.handle(0);
++    CHECK(!ring.record(pair[0], Opcode::vkEndCommandBuffer, bad));
++    CHECK(!ring.count);
+     close(pair[1]);
+     record(4, 12);
+     CHECK(!ring.flush(pair[0]));
+diff --git a/docs/direct-mapped-buffers.md b/docs/direct-mapped-buffers.md
+--- a/docs/direct-mapped-buffers.md
++++ b/docs/direct-mapped-buffers.md
+@@ -13,7 +13,7 @@
+ 
+ ## Allocation and synchronization
+ 
+-The top 4 MiB of the second BAR hold concurrent allocations in 64 KiB increments. The guest sees an additional coherent memory type only in compatible buffer requirement masks. Original memory types remain selectable. Both memory-property queries and both buffer/image requirement queries translate their indices consistently. Native `vkBindBufferMemory` and `vkBindBufferMemory2` add the guest allocation's base to the app's binding offset.
++The renderer allocates in 64 KiB increments. New peers negotiate an interval from byte 65,536 through the end of the 8 MiB DMA-BUF BAR after the Windows client verifies a committed, writable cached mapping. The first granule contains the broker header. An older peer uses the original upper 4 MiB interval. Compatible buffer requirement masks offer an alias before the first host-visible coherent type on the exporter's heap. In the expanded mode, when that type lacks the cached flag and a second type slot is available, they also offer an alias before the exporter's cached type. The Windows ICD requests the driver's cached BAR mapping. Each alias has the flags of its corresponding native fallback, including when the arena is full. Original memory types remain selectable. Both memory-property queries and both buffer/image requirement queries translate their indices consistently. Native `vkBindBufferMemory` and `vkBindBufferMemory2` add the guest allocation's base to the app's binding offset.
+ 
+ Images, sparse or device-address buffers, dedicated-only resources, unsupported allocation chains and arena overflow use the ordinary path. The renderer releases each subrange on free or device teardown. The imported slab remains alive until its device is destroyed. The primary BAR retains its original layout.
+ 
+@@ -21,4 +21,4 @@
+ 
+ ## Functional check
+ 
+-Build `tests/direct_map_copy.c` against Vulkan 1.1 headers and the platform Vulkan loader. Run the executable through the Windows ICD. It maps three allocations before binding, uses nonzero map and bind offsets and submits three copies with changing host input through the same pointers. A fourth allocation backs a linear image. The test compares the two Vulkan memory property interfaces, both requirements interfaces, mixed bindings and 6,144 GPU output words. In direct mode the first two buffer allocations should log different positive DMA-BUF offsets, the oversized third buffer and the image should log the shadow backend. Repeat with the direct option disabled and experimental coherency enabled to exercise the ordinary fallback.
++Build `tests/direct_map_copy.c` against Vulkan 1.1 headers and the platform Vulkan loader. Run the executable through the Windows ICD. It maps three allocations before binding, uses nonzero map and bind offsets and submits three copies with changing host input through the same pointers. A fourth allocation backs a linear image. The input requests coherent memory, and both outputs request coherent cached memory. On Windows, the test also checks the cached mappings' reported protection. It compares the two Vulkan memory property interfaces, both requirements interfaces, mixed bindings and 6,144 GPU output words. In direct mode the first two buffer allocations should log different positive DMA-BUF offsets, the oversized third buffer and the image should log the shadow backend. Repeat with the direct option disabled and experimental coherency enabled to exercise the ordinary fallback.
