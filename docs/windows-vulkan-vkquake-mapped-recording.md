@@ -44,3 +44,5 @@
 在 easy-vulkan-qemu 的 411bfb82-lz4-upload.patch 之后应用 [本次增量补丁](../patches/vulkan_remote/411bfb82-vkquake-mapped-recording.patch)，使用 Release 配置分别构建 Ubuntu 的 vulkan_remoting_server 和 Windows x64 的 vulkan_remoting_icd。已有双 BAR、RTX 3080 和 broker 的宿主继续按直接映射配置启动渲染器。Windows 入口 guest/ivshmem-readback/run-transport.cmd 默认启用录制边界，连接新渲染器时自动协商 v3。设置 VK_REMOTING_RING_MULTI_BUFFER=0 可以固定为 v2。装载旧端时仍按协商回退。
 
 本机复测目录为 `/home/tanglin/workspace2/easy-vulkan-qemu/temp/vgpu3d-hxD21l/priority-9uEsRBjT`。在 SSH 会话中进入该目录，使用一个新标签运行 `./step myrun final.dll final-server plain`。脚本为该次测试启动独立渲染器与 Weston，通过已有 Windows 虚拟机回放，退出时恢复原挂载介质。验证入口为 `./step myverify final.dll final-server verify`。归档中的 deploy/windows 包含 ICD、清单和启动脚本，deploy/linux 包含配套渲染器。打开 results.json 查看精确数值，运行 python3 summarize.py 可从原始日志复算。
+
+缓存交接、fence 和交换链获取的后续实测见 [vkQuake 同步往返优化](windows-vulkan-vkquake-sync-roundtrips.md)。

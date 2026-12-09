@@ -54,3 +54,11 @@
 - [x] 8.3 协商 v3 跨命令缓冲区批次，验证前后端混用、命令顺序、图像哈希、实机命令环发布次数及端到端 FPS 和 P95。
 
 测试条件和结果见 [vkQuake 映射与录制优化](../../../docs/windows-vulkan-vkquake-mapped-recording.md)。
+
+## 9. vkQuake 同步调用
+
+- [x] 9.1 在共享 BAR 发布真实 DMA-BUF 缓存交接的有序回执，验证协商、并发槽竞争、无响应和 GPU 回读。
+- [x] 9.2 优化单 fence 的就绪探测与重置回执，验证未就绪的剩余超时、同连接后续提交和 GPU 可见性。
+- [x] 9.3 优化交换链图像获取与空输入轮询，验证成功及超时返回、真实窗口的按键投递和空队列，并以同一段游戏回放比较各阶段。
+
+稳定区间数据、端到端 FPS、兼容性和复测入口见 [vkQuake 同步往返优化](../../../docs/windows-vulkan-vkquake-sync-roundtrips.md)。

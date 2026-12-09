@@ -1,0 +1,1727 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -93,6 +93,7 @@
+     server/handlers_memory.cpp
+     server/wait_completion.cpp
+     server/handlers_command.cpp
++    server/inline_result.cpp
+     server/command_ring.cpp
+     server/handlers_wsi.cpp
+     server/own_window_input.cpp
+@@ -122,6 +123,7 @@
+     client/device.cpp
+     client/memory.cpp
+     client/commands.cpp
++    client/inline_result.cpp
+     client/command_ring.cpp
+     client/wsi.cpp
+     client/entry_table.cpp
+@@ -493,10 +495,14 @@
+     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_capabilities.py
+             --icd $<TARGET_FILE:vulkan_remoting_icd>
+             --source-dir ${CMAKE_CURRENT_SOURCE_DIR}
++            --vulkan-include-dir "${Vulkan_INCLUDE_DIR}"
+ )
+ set_tests_properties(capabilities PROPERTIES TIMEOUT 30)
+ 
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    add_executable(vulkan_remoting_test_acquire_budget tests/test_acquire_budget.cpp)
++    target_link_libraries(vulkan_remoting_test_acquire_budget PRIVATE vulkan_remoting_wire)
++    add_test(NAME acquire_budget COMMAND vulkan_remoting_test_acquire_budget)
+     add_executable(vulkan_remoting_test_command_ring tests/test_command_ring_producer.cpp)
+     target_link_libraries(vulkan_remoting_test_command_ring PRIVATE vulkan_remoting_icd vulkan_remoting_wire)
+     add_test(NAME command_ring_producer COMMAND vulkan_remoting_test_command_ring)
+@@ -510,6 +516,22 @@
+     target_link_libraries(vulkan_remoting_test_wait_client PRIVATE
+         vulkan_remoting_icd vulkan_remoting_wire Threads::Threads)
+     add_test(NAME wait_completion_client COMMAND vulkan_remoting_test_wait_client)
++    add_executable(vulkan_remoting_test_inline_client tests/test_inline_result_client.cpp)
++    target_link_libraries(vulkan_remoting_test_inline_client PRIVATE
++        vulkan_remoting_icd vulkan_remoting_wire Threads::Threads)
++    add_test(NAME inline_result_client COMMAND vulkan_remoting_test_inline_client)
++    add_test(NAME inline_result COMMAND Python3::Interpreter
++        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_inline_result.py --build-dir ${CMAKE_CURRENT_BINARY_DIR})
++    set_tests_properties(inline_result inline_result_client PROPERTIES TIMEOUT 30)
++    add_executable(vulkan_remoting_test_inline_fence_client tests/test_inline_fence_client.cpp)
++    target_link_libraries(vulkan_remoting_test_inline_fence_client PRIVATE
++        vulkan_remoting_icd vulkan_remoting_wire Threads::Threads)
++    add_test(NAME inline_fence_client COMMAND vulkan_remoting_test_inline_fence_client)
++    set_tests_properties(inline_fence_client PROPERTIES TIMEOUT 15)
++    add_test(NAME inline_fence_handlers
++        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_inline_fence_handlers.py
++                --build-dir ${CMAKE_CURRENT_BINARY_DIR})
++    set_tests_properties(inline_fence_handlers PROPERTIES TIMEOUT 15)
+     add_test(NAME ready_wait
+         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ready_wait.py
+                 --build-dir ${CMAKE_CURRENT_BINARY_DIR})
+@@ -531,7 +553,7 @@
+ if(WIN32)
+     # Keep the test's C++ objects in the same runtime as the ICD methods using them.
+     target_sources(vulkan_remoting_test_coherent_flush PRIVATE client/remote_objects.cpp client/memory.cpp
+-        client/direct_map.cpp client/shared_readback.cpp client/command_ring.cpp)
++        client/direct_map.cpp client/shared_readback.cpp client/command_ring.cpp client/inline_result.cpp)
+     target_link_libraries(vulkan_remoting_test_coherent_flush PRIVATE setupapi)
+ else()
+     target_link_libraries(vulkan_remoting_test_coherent_flush PRIVATE vulkan_remoting_icd)
+diff --git a/client/device.cpp b/client/device.cpp
+--- a/client/device.cpp
++++ b/client/device.cpp
+@@ -856,8 +856,7 @@
+     device->instance->connection.send_oneway(Opcode::vkDestroyFence, request);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL ResetFences(VkDevice handle, uint32_t count,
+-                                           const VkFence* pFences) {
++VkResult reset_fences(VkDevice handle, uint32_t count, const VkFence* pFences) {
+     if (handle == VK_NULL_HANDLE || count == 0 || count > kMaxArrayElements ||
+         pFences == nullptr) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+@@ -871,9 +870,12 @@
+     request.u32(count);
+     for (uint32_t i = 0; i < count; ++i) request.handle(id_from_handle(pFences[i]));
+     std::vector<char> reply;
+-    if (!device->instance->connection.round_trip(Opcode::vkResetFences, request, &reply)) {
+-        return VK_ERROR_DEVICE_LOST;
+-    }
++    auto& link = device->instance->connection;
++    const bool use_inline = count == 1 && device->inline_fences &&
++                            link.inline_supported(Opcode::vkResetFences);
++    const bool ok = use_inline ? link.inline_round_trip(Opcode::vkResetFences, request, &reply)
++                               : link.round_trip(Opcode::vkResetFences, request, &reply);
++    if (!ok) return VK_ERROR_DEVICE_LOST;
+     Reader r = payload_reader(reply);
+     const VkResult result = static_cast<VkResult>(r.i32());
+     if (r.ok() && r.remaining() == 0 && result == VK_SUCCESS) {
+@@ -882,6 +884,12 @@
+             device->fence_writes.erase(id_from_handle(pFences[i]));
+     }
+     return r.ok() && r.remaining() == 0 ? result : VK_ERROR_DEVICE_LOST;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL ResetFences(VkDevice handle, uint32_t count, const VkFence* fences) {
++    if (!handle) return VK_ERROR_INITIALIZATION_FAILED;
++    return to_device(handle)->fence_timings.measure(FencePhase::GuestReset,
++        [&] { return reset_fences(handle, count, fences); });
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice handle, VkFence fence) {
+@@ -912,9 +920,45 @@
+     return result;
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice handle, uint32_t count,
+-                                             const VkFence* pFences, VkBool32 waitAll,
+-                                             uint64_t timeout) {
++VkResult wait_on_renderer(RemoteDevice& device, uint32_t count, const VkFence* fences,
++                          VkBool32 wait_all, uint64_t timeout) {
++    auto& link = device.instance->connection;
++    if (count == 1 && device.inline_fences && link.inline_supported(kProbeFenceReady)) {
++        using Clock = std::chrono::steady_clock;
++        const auto start = timeout && timeout != UINT64_MAX ? Clock::now() : Clock::time_point{};
++        Writer probe;
++        probe.handle(device.remote_id);
++        probe.handle(id_from_handle(fences[0]));
++        std::vector<char> reply;
++        if (!link.inline_round_trip(kProbeFenceReady, probe, &reply)) return VK_ERROR_DEVICE_LOST;
++        Reader r = payload_reader(reply);
++        const auto result = static_cast<VkResult>(r.i32());
++        if (!r.ok() || r.remaining()) return VK_ERROR_DEVICE_LOST;
++        if (result != VK_TIMEOUT || !timeout) return result;
++        if (timeout != UINT64_MAX) {
++            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                Clock::now() - start).count();
++            if (static_cast<uint64_t>(ns) >= timeout) return VK_TIMEOUT;
++            timeout -= static_cast<uint64_t>(ns);
++        }
++    }
++    // No inline lease is held here. A later same-connection submit can satisfy
++    // a previously unsignaled fence while the ordinary RPC worker is waiting.
++    Writer request;
++    request.handle(device.remote_id);
++    request.u32(wait_all ? 1 : 0);
++    request.u32(count);
++    for (uint32_t i = 0; i < count; ++i) request.handle(id_from_handle(fences[i]));
++    request.u64(timeout);
++    std::vector<char> reply;
++    if (!link.round_trip(Opcode::vkWaitForFences, request, &reply)) return VK_ERROR_DEVICE_LOST;
++    Reader r = payload_reader(reply);
++    const auto result = static_cast<VkResult>(r.i32());
++    return r.ok() && !r.remaining() ? result : VK_ERROR_DEVICE_LOST;
++}
++
++VkResult wait_for_fences(VkDevice handle, uint32_t count, const VkFence* pFences,
++                         VkBool32 waitAll, uint64_t timeout) {
+     if (handle == VK_NULL_HANDLE || count == 0 || count > kMaxArrayElements ||
+         pFences == nullptr) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+@@ -930,24 +974,12 @@
+         if (auto result = device->try_wait_readback(id_from_handle(pFences[0]), timeout))
+             return *result;
+     }
+-    Writer request;
+-    request.handle(device->remote_id);
+-    request.u32(waitAll ? 1 : 0);
+-    request.u32(count);
+-    for (uint32_t i = 0; i < count; ++i) request.handle(id_from_handle(pFences[i]));
+-    request.u64(timeout);
+-    std::vector<char> reply;
+-    if (!device->instance->connection.round_trip(Opcode::vkWaitForFences, request, &reply)) {
+-        return VK_ERROR_DEVICE_LOST;
+-    }
+-    Reader r = payload_reader(reply);
+-    const VkResult result = static_cast<VkResult>(r.i32());
+-    if (!r.ok()) return VK_ERROR_DEVICE_LOST;
++    const VkResult result = wait_on_renderer(*device, count, pFences, waitAll, timeout);
+     if (result == VK_SUCCESS) {
+         std::unordered_set<uint64_t> completed;
+         std::vector<uint64_t> completed_fences;
+         for (uint32_t i = 0; i < count; ++i) {
+-            if (!waitAll) {
++            if (!waitAll && count > 1) {
+                 Writer status_request;
+                 status_request.handle(device->remote_id);
+                 status_request.handle(id_from_handle(pFences[i]));
+@@ -974,6 +1006,13 @@
+         for (uint64_t id : completed_fences) device->fence_writes.erase(id);
+     }
+     return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice handle, uint32_t count, const VkFence* fences,
++                                             VkBool32 wait_all, uint64_t timeout) {
++    if (!handle) return VK_ERROR_INITIALIZATION_FAILED;
++    return to_device(handle)->fence_timings.measure(FencePhase::GuestWait,
++        [&] { return wait_for_fences(handle, count, fences, wait_all, timeout); });
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice handle,
+diff --git a/client/icd.cpp b/client/icd.cpp
+--- a/client/icd.cpp
++++ b/client/icd.cpp
+@@ -260,7 +260,8 @@
+             instance->direct.negotiate(instance->connection);
+         if (instance->connection.failed ||
+             !instance->connection.command_ring.negotiate(instance->connection, instance->readback) ||
+-            !instance->readback.negotiate_fused(instance->connection)) {
++            !instance->readback.negotiate_fused(instance->connection) ||
++            !instance->connection.negotiate_inline(instance->readback)) {
+             instance->connection.shutdown();
+             delete instance;
+             return VK_ERROR_INITIALIZATION_FAILED;
+diff --git a/client/inline_result.cpp b/client/inline_result.cpp
+new file mode 100644
+--- /dev/null
++++ b/client/inline_result.cpp
+@@ -0,0 +1,118 @@
++#include "remote_objects.hpp"
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#if defined(__SSE2__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
++
++namespace remoting {
++ClientInlineResult::~ClientInlineResult() {
++    if (!profile) return;
++    for (unsigned i=0; i<kInlineCount; ++i)
++        if (count[i]) std::fprintf(stderr,"inline-client op=%u calls=%" PRIu64 " total_ns=%" PRIu64 "\n",
++                                   unsigned(kInlineOps[i]),count[i],total_ns[i]);
++}
++
++bool Connection::negotiate_inline(ClientReadback& mapping) {
++    char* slot = mapping.region(kInlineOffset,kInlineBytes);
++    if (!slot) return true;
++    uint32_t requested = 15;
++    if (const char* value = std::getenv("VK_REMOTING_INLINE_MASK")) {
++        char* end = nullptr;
++        const unsigned long mask = std::strtoul(value,&end,10);
++        if (!*value || *end || mask>15) return false;
++        requested = uint32_t(mask);
++    }
++    if (!requested) return true;
++    if (requested & 8) requested |= 16; // Negotiated separately from ordinary acquire.
++    Writer req;
++    req.u32(requested);
++    std::vector<char> reply;
++    const bool ok = round_trip(kOpenInlineResult,req,&reply);
++    Reader r(reply.data(),reply.size());
++    const auto status = static_cast<Status>(r.u32());
++    if (!ok) return !failed && status==Status::UnsupportedCommand && r.ok() && !r.remaining();
++    const uint32_t mask = r.u32();
++    if (status!=Status::Ok || (mask & ~requested) || r.u32()!=kInlineOffset ||
++        r.u32()!=kInlineBytes || !r.ok() || r.remaining() || ring_load(slot)!=0) return false;
++    inline_results.slot = slot;
++    inline_results.mask = mask;
++    return true;
++}
++
++bool Connection::inline_supported(Opcode opcode) const {
++    const auto index = inline_index(opcode);
++    return index<kInlineCount && (inline_results.mask & (1u<<index));
++}
++
++bool Connection::inline_round_trip(Opcode opcode, const Writer& request, std::vector<char>* reply) {
++    auto& box = inline_results;
++    const unsigned index = inline_index(opcode);
++    if (!inline_supported(opcode) || !inline_shape(index,request.data().data(),request.data().size()))
++        return round_trip(opcode,request,reply);
++    std::unique_lock<std::mutex> owner(box.mutex,std::try_to_lock);
++    if (!owner.owns_lock()) return round_trip(opcode,request,reply);
++    using Clock = std::chrono::steady_clock;
++    const auto start = Clock::now();
++    const uint32_t sequence = ++box.sequence;
++    Writer doorbell;
++    doorbell.u32(sequence);
++    doorbell.u32(static_cast<uint32_t>(opcode));
++    doorbell.bytes(request.data().data(),request.data().size());
++    {
++        std::lock_guard<std::mutex> lock(pending_mutex);
++        if (failed) return false;
++        ++application_pending;
++        watchdog_cv.notify_all();
++    }
++    // send_oneway flushes every earlier ring record under send_mutex. Threads
++    // remain free to submit work, service Ping, or issue regular requests.
++    if (!send_oneway(kRunInlineResult,doorbell)) {
++        fail_all();
++        interrupt_peer();
++        return false;
++    }
++    const auto deadline = start + box.timeout;
++    while (ring_load(box.slot) != sequence) {
++#if defined(__SSE2__) || defined(_M_X64)
++        for (unsigned i=0; i<32; ++i) _mm_pause();
++#else
++        std::this_thread::yield();
++#endif
++        if (failed) return false;
++        const auto now = Clock::now();
++        if (now >= deadline) {
++            std::fprintf(stderr,"inline-result timed out waiting for opcode %u\n",unsigned(opcode));
++            fail_all();
++            interrupt_peer();
++            return false; // submitted operations must never be replayed
++        }
++        if (now-start > std::chrono::milliseconds(2))
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        else if (now-start > std::chrono::microseconds(100))
++            std::this_thread::yield();
++    }
++    uint32_t code, length, status;
++    std::memcpy(&code,box.slot+4,4);
++    std::memcpy(&length,box.slot+8,4);
++    if (code != uint32_t(opcode) || length<4 || length>kInlineMaxReply) {
++        fail_all();
++        interrupt_peer();
++        return false;
++    }
++    reply->assign(box.slot+12,box.slot+12+length);
++    std::memcpy(&status,reply->data(),4);
++    if (box.profile) {
++        ++box.count[index];
++        box.total_ns[index] += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
++    }
++    {
++        std::lock_guard<std::mutex> lock(pending_mutex);
++        if (failed) return false;
++        --application_pending;
++        watchdog_cv.notify_all();
++    }
++    return status == uint32_t(Status::Ok);
++}
++}
+diff --git a/client/inline_result.hpp b/client/inline_result.hpp
+new file mode 100644
+--- /dev/null
++++ b/client/inline_result.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++#include "../common/inline_result.hpp"
++#include <mutex>
++#include <chrono>
++
++namespace remoting {
++struct ClientInlineResult {
++    ~ClientInlineResult();
++    std::mutex mutex;
++    std::chrono::milliseconds timeout{20000};
++    char* slot = nullptr;
++    uint32_t mask = 0, sequence = 0;
++    bool profile = inline_stats_requested();
++    uint64_t count[kInlineCount]{}, total_ns[kInlineCount]{};
++};
++}
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -157,18 +157,7 @@
+             lock.unlock();
+             fprintf(stderr, "vulkan-remoting: server heartbeat timed out\n");
+             fail_all();
+-            socket_t socket = kInvalidSocket;
+-            {
+-                std::lock_guard<std::mutex> send_lock(send_mutex);
+-                socket = fd;
+-            }
+-            if (socket != kInvalidSocket) {
+-#if defined(_WIN32)
+-                ::shutdown(socket, SD_BOTH);
+-#else
+-                ::shutdown(socket, SHUT_RDWR);
+-#endif
+-            }
++            interrupt_peer();
+             return;
+         }
+         if (!completed && heartbeat_id == id) {
+@@ -228,28 +217,27 @@
+     fail_all();
+ }
+ 
++void Connection::interrupt_peer() {
++    std::lock_guard<std::mutex> lock(socket_lifetime_mutex);
++    if (fd == kInvalidSocket) return;
++#if defined(_WIN32)
++    ::shutdown(fd, SD_BOTH);
++#else
++    ::shutdown(fd, SHUT_RDWR);
++#endif
++}
++
+ void Connection::shutdown() {
+     fail_all();
+-    socket_t socket = kInvalidSocket;
+-    {
+-        std::lock_guard<std::mutex> lock(send_mutex);
+-        socket = fd;
+-    }
+-    if (socket != kInvalidSocket) {
+-#if defined(_WIN32)
+-        ::shutdown(socket, SD_BOTH);
+-#else
+-        ::shutdown(socket, SHUT_RDWR);
+-#endif
+-    }
++    interrupt_peer();
+     watchdog_cv.notify_all();
+     if (watchdog.joinable() && watchdog.get_id() != std::this_thread::get_id()) watchdog.join();
+     if (receiver.joinable() && receiver.get_id() != std::this_thread::get_id()) receiver.join();
+     {
+-        std::lock_guard<std::mutex> lock(send_mutex);
+-        if (fd == socket) fd = kInvalidSocket;
+-    }
+-    if (socket != kInvalidSocket) close_socket(socket);
++        std::scoped_lock lock(send_mutex,socket_lifetime_mutex);
++        if (fd != kInvalidSocket) close_socket(fd);
++        fd = kInvalidSocket;
++    }
+ }
+ 
+ bool Connection::send_oneway(Opcode opcode, const Writer& request) {
+@@ -341,7 +329,7 @@
+     request.handle(memory_id);
+     request.u32(begin);
+     std::vector<char> reply;
+-    if (!instance->connection.round_trip(kDirectCpuAccess,request,&reply)) return VK_ERROR_DEVICE_LOST;
++    if (!instance->connection.inline_round_trip(kDirectCpuAccess,request,&reply)) return VK_ERROR_DEVICE_LOST;
+     Reader r(reply.data(),reply.size());
+     if (r.u32() != static_cast<uint32_t>(Status::Ok)) return VK_ERROR_DEVICE_LOST;
+     auto result=static_cast<VkResult>(r.i32());
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -22,8 +22,10 @@
+ #include "remoting_commands.inl"
+ #include "wire.hpp"
+ #include "command_ring.hpp"
++#include "inline_result.hpp"
+ #include "shared_readback.hpp"
+ #include "direct_map.hpp"
++#include "fence_timing.hpp"
+ 
+ namespace remoting {
+ 
+@@ -48,6 +50,7 @@
+     };
+ 
+     ClientCommandRing command_ring;
++    ClientInlineResult inline_results;
+     socket_t fd = kInvalidSocket;
+     std::mutex send_mutex;
+     std::mutex pending_mutex;
+@@ -68,9 +71,15 @@
+     void shutdown();
+     bool send_oneway(Opcode opcode, const Writer& request);
+     bool round_trip(Opcode opcode, const Writer& request, std::vector<char>* reply);
++    bool negotiate_inline(ClientReadback& mapping);
++    bool inline_supported(Opcode opcode) const;
++    bool inline_round_trip(Opcode opcode, const Writer& request, std::vector<char>* reply);
+     bool try_round_trip(Opcode opcode, const Writer& request, std::vector<char>* reply);
+ 
+    private:
++    // Protect the descriptor lifetime separately from potentially blocked TCP sends.
++    std::mutex socket_lifetime_mutex;
++    void interrupt_peer();
+     void receive_loop();
+     void watchdog_loop();
+     void fail_all();
+@@ -111,6 +120,7 @@
+     Connection connection;
+     ClientReadback readback;
+     ClientDirect direct;
++    std::atomic<bool> acquire_fuse_available{true};
+     std::vector<struct RemotePhysicalDevice*> physical_devices;
+     std::unordered_set<std::string> enabled_extensions;
+     uint32_t requested_api_version = VK_API_VERSION_1_0;
+@@ -198,6 +208,8 @@
+ 
+ struct RemoteDevice {
+     VK_LOADER_DATA loader_data;
++    FenceTimings fence_timings;
++    const bool inline_fences = fence_flag("VK_REMOTING_INLINE_FENCES");
+     RemoteInstance* instance = nullptr;
+     uint64_t remote_id = 0;
+     std::unordered_set<std::string> enabled_extensions;
+diff --git a/client/wsi.cpp b/client/wsi.cpp
+--- a/client/wsi.cpp
++++ b/client/wsi.cpp
+@@ -36,6 +36,8 @@
+ #include <vulkan/vk_icd.h>
+ #include <vulkan/vulkan.h>
+ 
++#include "acquire.hpp"
++#include <cinttypes>
+ #include "entry_table.hpp"
+ #include "marshal.hpp"
+ #include "remote_objects.hpp"
+@@ -648,28 +650,103 @@
+                                                    uint64_t timeout, VkSemaphore semaphore,
+                                                    VkFence fence, uint32_t* pImageIndex) {
+     RemoteDevice* device = to_device(handle);
+-    Writer request;
+-    request.handle(device->remote_id);
+-    request.handle(id_from_handle(swapchain));
+-    request.u64(timeout);
+-    request.handle(id_from_handle(semaphore));
+-    request.handle(id_from_handle(fence));
+-    std::vector<char> reply;
+-    if (!device->instance->connection.round_trip(Opcode::vkAcquireNextImageKHR, request, &reply)) {
+-        return VK_ERROR_DEVICE_LOST;
+-    }
+-    Reader r = payload_reader(reply);
+-    const VkResult result = static_cast<VkResult>(r.i32());
+-    *pImageIndex = r.u32();
++    using namespace remoting;
++    static const bool fuse = acquire_option("VK_REMOTING_ACQUIRE_FUSE");
++    static const bool probe = acquire_option("VK_REMOTING_ACQUIRE_PROBE");
++    static const bool stats = acquire_option("VK_REMOTING_ACQUIRE_STATS");
++    const uint64_t begin = stats ? acquire_now_ns() : 0;
++    auto* instance = device->instance;
++    auto& connection = instance->connection;
++    uint64_t watched = 0;
++#if defined(_WIN32)
++    if (fuse && instance->acquire_fuse_available.load(std::memory_order_relaxed)) {
++        std::lock_guard<std::mutex> lock(instance->surface_input_mutex);
++        if (instance->surface_windows.size() == 1) watched = instance->surface_windows.begin()->first;
++    }
++#endif
++    const Opcode op = watched ? kAcquireWindowState : Opcode::vkAcquireNextImageKHR;
++    const bool fast = probe && connection.inline_supported(op);
++    uint32_t attempts = 0;
++    bool decoded = false;
++    auto call = [&](uint64_t budget, bool use_inline) -> AcquireReply {
++        auto payload_for = [&](uint64_t surface) {
++            Writer w;
++            w.handle(device->remote_id);
++            w.handle(id_from_handle(swapchain));
++            w.u64(budget);
++            w.handle(id_from_handle(semaphore));
++            w.handle(id_from_handle(fence));
++            if (surface) w.handle(surface);
++            return w;
++        };
++        const bool extended = watched != 0;
++        const Writer payload = payload_for(watched);
++        const Opcode opcode = extended ? kAcquireWindowState : Opcode::vkAcquireNextImageKHR;
++        std::vector<char> reply;
++        ++attempts;
++        bool ok = use_inline ? connection.inline_round_trip(opcode, payload, &reply)
++                             : connection.round_trip(opcode, payload, &reply);
++        if (!ok && extended && !connection.failed && reply.size() == sizeof(uint32_t)) {
++            Reader status(reply.data(), reply.size());
++            if (status.u32() == static_cast<uint32_t>(Status::UnsupportedCommand)) {
++                // An older peer rejected the extension before native acquisition.
++                instance->acquire_fuse_available.store(false, std::memory_order_relaxed);
++                watched = 0;
++                ++attempts;
++                ok = connection.round_trip(Opcode::vkAcquireNextImageKHR, payload_for(0), &reply);
++            }
++        }
++        decoded = false;
++        if (!ok) return {};
++        Reader r = payload_reader(reply);
++        AcquireReply out;
++        out.result = static_cast<VkResult>(r.i32());
++        out.index = r.u32();
++        const uint32_t empty = watched ? r.u32() : 0;
++        if (!r.ok() || r.remaining() || empty > 1) return {};
++        out.empty_input = empty != 0;
++        decoded = true;
++        return out;
++    };
++    const AcquireReply out = acquire_with_budget(timeout, fast, call, acquire_now_ns);
++    if (!decoded) return VK_ERROR_DEVICE_LOST;
++    if (out.has_image()) *pImageIndex = out.index;
++    const uint64_t rpc_end = stats ? acquire_now_ns() : 0;
++    uint32_t polls = 0;
+ #if defined(_WIN32)
+     std::vector<uint64_t> surfaces;
+     {
+-        std::lock_guard<std::mutex> lock(device->instance->surface_input_mutex);
+-        for (const auto& item : device->instance->surface_windows) surfaces.push_back(item.first);
+-    }
+-    for (uint64_t surface_id : surfaces) poll_window_events(device->instance, surface_id);
++        std::lock_guard<std::mutex> lock(instance->surface_input_mutex);
++        surfaces = acquire_poll_surfaces(instance->surface_windows, watched, out.empty_input);
++    }
++    polls = static_cast<uint32_t>(surfaces.size());
++    for (uint64_t surface_id : surfaces) poll_window_events(instance, surface_id);
+ #endif
+-    return r.ok() ? result : VK_ERROR_DEVICE_LOST;
++    if (stats) {
++        // Emit bounded diagnostics. Writing every acquire to a Windows console
++        // can dominate the cost of the call we are trying to measure.
++        struct Sample {
++            uint32_t calls = 0, attempts = 0, polls = 0, empty = 0;
++            uint64_t rpc_ns = 0, input_ns = 0;
++        };
++        thread_local Sample sample;
++        const uint64_t input_ns = acquire_now_ns() - rpc_end;
++        ++sample.calls;
++        if (sample.calls == 1)
++            fprintf(stderr, "ACQUIRE_GUEST first input_polls=%u empty=%d\n", polls, int(out.empty_input));
++        if (sample.calls > 100 && sample.calls <= 900) {
++            sample.attempts += attempts;
++            sample.polls += polls;
++            sample.empty += out.empty_input;
++            sample.rpc_ns += rpc_end - begin;
++            sample.input_ns += input_ns;
++        }
++        if (sample.calls == 900)
++            fprintf(stderr, "ACQ800 attempts=%u input_polls=%u empty=%u rpc_ns=%" PRIu64
++                    " input_ns=%" PRIu64 "\n", sample.attempts, sample.polls, sample.empty,
++                    sample.rpc_ns, sample.input_ns);
++    }
++    return out.result;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue handle,
+diff --git a/server/handlers_device.cpp b/server/handlers_device.cpp
+--- a/server/handlers_device.cpp
++++ b/server/handlers_device.cpp
+@@ -294,17 +294,39 @@
+     std::vector<VkFence> fences(count);
+     bool ok = device != VK_NULL_HANDLE;
+     for (uint32_t i = 0; i < count; ++i) {
+-        fences[i] = c.tables.fence(c.reader.handle());
+-        ok = ok && fences[i] != VK_NULL_HANDLE;
++        const uint64_t id = c.reader.handle();
++        ok = ok && c.tables.fences.owned_by(id, device);
++        fences[i] = c.tables.fence(id);
+     }
+     if (!ok || !c.reader.ok() || c.reader.remaining() != 0) {
+         c.reply_status(Status::DecodeError);
+         return;
+     }
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+-    c.writer.i32(vkResetFences(device, count, fences.data()));
+-    c.reply();
+-}
++    c.writer.i32(c.tables.fence_timings.measure(remoting::FencePhase::NativeReset,
++        [&] { return vkResetFences(device, count, fences.data()); }));
++    c.reply();
++}
++
++void handle_ProbeFenceReady(Session& c) {
++    const VkDevice device = c.tables.devices.get(c.reader.handle());
++    const uint64_t id = c.reader.handle();
++    if (!c.request_id || !c.reader.ok() || c.reader.remaining() || !device ||
++        !c.tables.fences.owned_by(id, device)) {
++        c.reply_status(Status::DecodeError);
++        return;
++    }
++    const VkFence fence = c.tables.fence(id);
++    auto& timing = c.tables.fence_timings;
++    const VkResult probe = timing.measure(remoting::FencePhase::InlineProbe,
++        [&] { return vkWaitForFences(device, 1, &fence, VK_TRUE, 0); });
++    const VkResult result = probe == VK_SUCCESS ? timing.measure(remoting::FencePhase::AfterGpu,
++        [&] { return remoting::DirectArena::after_gpu(c.tables.direct.sync_fd(), probe); }) : probe;
++    c.writer.u32(static_cast<uint32_t>(Status::Ok));
++    c.writer.i32(result);
++    c.reply();
++}
++const remoting::HandlerRegistrar probe_fence_ready(remoting::kProbeFenceReady, handle_ProbeFenceReady);
+ 
+ void handle_GetFenceStatus(Session& c) {
+     const uint64_t device_id = c.reader.handle();
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -1,6 +1,7 @@
+ // Server-side memory allocation, mapped transfer, binding, and requirements.
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -276,7 +277,16 @@
+         c.reply_status(Status::DecodeError); return;
+     }
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+-    c.writer.i32(c.tables.direct.cache_access(c.tables.direct.sync_fd(),begin) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST);
++    auto& stats = c.tables.inline_results;
++    using Clock = std::chrono::steady_clock;
++    const auto start = stats.profile ? Clock::now() : Clock::time_point{};
++    const bool done = c.tables.direct.cache_access(c.tables.direct.sync_fd(),begin);
++    if (stats.profile) {
++        ++stats.cache_calls;
++        stats.cache_errors += !done;
++        stats.cache_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
++    }
++    c.writer.i32(done ? VK_SUCCESS : VK_ERROR_DEVICE_LOST);
+     c.reply();
+ }
+ const remoting::HandlerRegistrar direct_cpu(remoting::kDirectCpuAccess,handle_DirectCpuAccess);
+diff --git a/server/handlers_wsi.cpp b/server/handlers_wsi.cpp
+--- a/server/handlers_wsi.cpp
++++ b/server/handlers_wsi.cpp
+@@ -24,6 +24,11 @@
+ 
+ #include <vulkan/vulkan.h>
+ 
++#include "acquire.hpp"
++#include <cinttypes>
++#if !defined(_WIN32)
++#include <time.h>
++#endif
+ #include "marshal.hpp"
+ #include "own_window.hpp"
+ #if !defined(_WIN32)
+@@ -504,6 +509,21 @@
+     c.reply();
+ }
+ 
++uint64_t thread_cpu_ns() {
++#if defined(_WIN32)
++    FILETIME create{}, exit{}, kernel{}, user{};
++    if (!GetThreadTimes(GetCurrentThread(), &create, &exit, &kernel, &user)) return 0;
++    auto ticks = [](FILETIME value) {
++        return (uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
++    };
++    return (ticks(kernel) + ticks(user)) * 100;
++#else
++    timespec t{};
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
++    return uint64_t(t.tv_sec) * 1000000000ull + t.tv_nsec;
++#endif
++}
++
+ void handle_AcquireNextImageKHR(Session& c) {
+     const uint64_t device_id = c.reader.handle();
+     VkDevice device = c.tables.devices.get(device_id);
+@@ -514,9 +534,12 @@
+     VkSemaphore semaphore = c.tables.semaphore(sem_id);
+     const uint64_t fence_id = c.reader.handle();
+     VkFence fence = c.tables.fence(fence_id);
+-    if (!c.reader.ok() || device == VK_NULL_HANDLE || swapchain == VK_NULL_HANDLE ||
+-        (sem_id != 0 && semaphore == VK_NULL_HANDLE) ||
+-        (fence_id != 0 && fence == VK_NULL_HANDLE)) {
++    const bool extended = c.opcode == remoting::kAcquireWindowState;
++    const uint64_t watched = extended ? c.reader.handle() : 0;
++    if (!c.reader.ok() || c.reader.remaining() || device == VK_NULL_HANDLE ||
++        !c.tables.swapchains.owned_by(swp_id, device) || (!sem_id && !fence_id) ||
++        (sem_id && !c.tables.semaphores.owned_by(sem_id, device)) ||
++        (fence_id && !c.tables.fences.owned_by(fence_id, device))) {
+         c.reply_status(Status::DecodeError);
+         return;
+     }
+@@ -531,16 +554,31 @@
+                                      : surface_it->second;
+     VkResult result = VK_SUCCESS;
+     uint32_t image_index = 0;
+-    if (c.server.poll_window_closed(surface)) {
++    static const bool stats = remoting::acquire_option("VK_REMOTING_ACQUIRE_STATS");
++    const uint64_t begin = stats ? remoting::acquire_now_ns() : 0;
++    uint64_t native_ns = 0, cpu_ns = 0;
++    if (c.server.poll_acquire_window_closed(surface)) {
+         result = VK_ERROR_SURFACE_LOST_KHR;
+     } else {
+-        c.server.poll_window_resized(surface);
++        const uint64_t native_start = stats ? remoting::acquire_now_ns() : 0;
++        const uint64_t cpu_start = stats ? thread_cpu_ns() : 0;
+         result = vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, &image_index);
+-    }
+-
++        if (stats) {
++            cpu_ns = thread_cpu_ns() - cpu_start;
++            native_ns = remoting::acquire_now_ns() - native_start;
++        }
++    }
++    const bool empty_input = extended && watched && surface &&
++        c.tables.surface(watched) == surface && c.server.window_input_empty(surface);
++    const uint64_t window_ns = stats ? remoting::acquire_now_ns() - begin - native_ns : 0;
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
+     c.writer.u32(image_index);
++    if (extended) c.writer.u32(empty_input);
++    if (stats)
++        fprintf(stderr, "ACQUIRE_HOST timeout_ns=%" PRIu64 " result=%d native_wall_ns=%" PRIu64
++                " native_cpu_ns=%" PRIu64 " window_ns=%" PRIu64 " empty=%d\n",
++                timeout, int(result), native_ns, cpu_ns, window_ns, int(empty_input));
+     c.reply();
+ }
+ 
+@@ -615,5 +653,7 @@
+ REGISTER_HANDLER(vkCreateSwapchainKHR, handle_CreateSwapchainKHR);
+ REGISTER_HANDLER(vkDestroySwapchainKHR, handle_DestroySwapchainKHR);
+ REGISTER_HANDLER(vkGetSwapchainImagesKHR, handle_GetSwapchainImagesKHR);
++static const remoting::HandlerRegistrar acquire_window_state(remoting::kAcquireWindowState,
++                                                            handle_AcquireNextImageKHR);
+ REGISTER_HANDLER(vkAcquireNextImageKHR, handle_AcquireNextImageKHR);
+ REGISTER_HANDLER(vkQueuePresentKHR, handle_QueuePresentKHR);
+diff --git a/server/inline_result.cpp b/server/inline_result.cpp
+new file mode 100644
+--- /dev/null
++++ b/server/inline_result.cpp
+@@ -0,0 +1,75 @@
++#include "session.hpp"
++#include "inline_result.hpp"
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++
++namespace remoting {
++ServerInlineResult::~ServerInlineResult() {
++    if (!profile) return;
++    for (unsigned i=0; i<kInlineCount; ++i)
++        if (count[i]) std::fprintf(stderr,"inline-result op=%u calls=%" PRIu64 " handler_ns=%" PRIu64 "\n",
++                                   unsigned(kInlineOps[i]),count[i],service_ns[i]);
++    if (cache_calls) std::fprintf(stderr,"direct-cache calls=%" PRIu64 " handoff_ns=%" PRIu64 " errors=%" PRIu64 "\n",
++                                  cache_calls,cache_ns,cache_errors);
++}
++namespace {
++void open_inline(Session& s) {
++    auto& box = s.tables.inline_results;
++    const uint32_t requested = s.reader.u32();
++    char* slot = s.tables.readback.region(kInlineOffset,kInlineBytes);
++    if (!s.request_id || !s.reader.ok() || s.reader.remaining() || !slot || box.slot) {
++        s.reply_status(Status::UnsupportedCommand);
++        return;
++    }
++    for (unsigned i=0; i<kInlineCount; ++i)
++        if ((requested & (1u<<i)) && find_handler(kInlineOps[i])) box.mask |= 1u<<i;
++    ring_store(slot,0);
++    box.slot = slot;
++    s.writer.u32(uint32_t(Status::Ok));
++    s.writer.u32(box.mask);
++    s.writer.u32(kInlineOffset);
++    s.writer.u32(kInlineBytes);
++    s.reply();
++}
++void run_inline(Session& s) {
++    auto& box = s.tables.inline_results;
++    const uint32_t sequence = s.reader.u32();
++    const Opcode op = static_cast<Opcode>(s.reader.u32());
++    const unsigned index = inline_index(op);
++    const char* body = nullptr;
++    uint32_t size = 0;
++    if (s.request_id || !box.slot || sequence != box.sequence + 1 ||
++        index == kInlineCount || !(box.mask & (1u<<index)) ||
++        !s.reader.byte_view(&body,&size,64) || s.reader.remaining() ||
++        !inline_shape(index,body,size)) {
++        s.close_connection = true;
++        return;
++    }
++    Reader payload(body,size);
++    Writer result;
++    Session child{s.fd,s.server,payload,result,s.tables,s.oneway_errors,op,1,s.reply_mutex,s.closing};
++    child.capture_reply = true;
++    child.completions = s.completions;
++    using Clock = std::chrono::steady_clock;
++    const auto start = box.profile ? Clock::now() : Clock::time_point{};
++    find_handler(op)(child);
++    if (box.profile) {
++        ++box.count[index];
++        box.service_ns[index] += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
++    }
++    if (!child.replied || child.close_connection || result.data().size()<4 || result.data().size()>kInlineMaxReply) {
++        s.close_connection = true;
++        return;
++    }
++    const uint32_t code = uint32_t(op), length = uint32_t(result.data().size());
++    std::memcpy(box.slot+4,&code,4);
++    std::memcpy(box.slot+8,&length,4);
++    std::memcpy(box.slot+12,result.data().data(),length);
++    box.sequence = sequence;
++    ring_store(box.slot,sequence);
++}
++const HandlerRegistrar open(kOpenInlineResult,open_inline);
++const HandlerRegistrar run(kRunInlineResult,run_inline);
++}
++}
+diff --git a/server/inline_result.hpp b/server/inline_result.hpp
+new file mode 100644
+--- /dev/null
++++ b/server/inline_result.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++#include "../common/inline_result.hpp"
++
++namespace remoting {
++struct ServerInlineResult {
++    ~ServerInlineResult();
++    char* slot = nullptr;
++    uint32_t mask = 0, sequence = 0;
++    bool profile = inline_stats_requested();
++    uint64_t count[kInlineCount]{}, service_ns[kInlineCount]{};
++    uint64_t cache_calls = 0, cache_ns = 0, cache_errors = 0;
++};
++}
+diff --git a/server/objects.hpp b/server/objects.hpp
+--- a/server/objects.hpp
++++ b/server/objects.hpp
+@@ -23,7 +23,9 @@
+ #include "marshal.hpp"
+ #include "shared_readback.hpp"
+ #include "command_ring.hpp"
++#include "inline_result.hpp"
+ #include "direct_map.hpp"
++#include "fence_timing.hpp"
+ 
+ namespace remoting {
+ 
+@@ -107,7 +109,9 @@
+ };
+ 
+ struct ObjectTables final : public HandleResolver {
++    FenceTimings fence_timings;
+     ServerReadback readback;
++    ServerInlineResult inline_results;
+     ServerCommandRing command_ring;
+     DirectArena direct;
+     uint32_t capabilities = 0;
+diff --git a/server/own_window.hpp b/server/own_window.hpp
+--- a/server/own_window.hpp
++++ b/server/own_window.hpp
+@@ -214,6 +214,7 @@
+     uint32_t width() const { return width_.load(); }
+     uint32_t height() const { return height_.load(); }
+ 
++    bool input_queue_empty();
+     std::vector<InputEvent> take_input_events(uint32_t max_events, bool* overflowed);
+     void record_input(InputType type, int32_t a = 0, int32_t b = 0,
+                       int32_t c = 0, int32_t d = 0);
+diff --git a/server/own_window_input.cpp b/server/own_window_input.cpp
+--- a/server/own_window_input.cpp
++++ b/server/own_window_input.cpp
+@@ -18,6 +18,11 @@
+         input_overflowed_ = true;
+     }
+     input_events_.push_back({next_input_sequence_++, type, a, b, c, d});
++}
++
++bool OwnWindow::input_queue_empty() {
++    std::lock_guard<std::mutex> lock(input_mutex_);
++    return input_events_.empty() && !input_overflowed_;
+ }
+ 
+ std::vector<OwnWindow::InputEvent> OwnWindow::take_input_events(uint32_t max_events,
+diff --git a/server/session.cpp b/server/session.cpp
+--- a/server/session.cpp
++++ b/server/session.cpp
+@@ -380,12 +380,20 @@
+     return it == m_surface_windows.end() ? nullptr : it->second;
+ }
+ 
+-bool Server::poll_window_closed(VkSurfaceKHR surface) {
++bool Server::poll_acquire_window_closed(VkSurfaceKHR surface) {
+     std::lock_guard<std::mutex> lock(m_own_windows_mutex);
+     auto it = m_surface_windows.find(surface);
+     if (it == m_surface_windows.end()) return false;
+     it->second->pump();
+-    return it->second->closed();
++    if (it->second->closed()) return true;
++    it->second->take_resized();
++    return false;
++}
++
++bool Server::window_input_empty(VkSurfaceKHR surface) {
++    std::lock_guard<std::mutex> lock(m_own_windows_mutex);
++    const auto it = m_surface_windows.find(surface);
++    return it != m_surface_windows.end() && it->second->input_queue_empty();
+ }
+ 
+ bool Server::poll_window_resized(VkSurfaceKHR surface) {
+@@ -765,11 +773,13 @@
+                 session.reply_status(remoting::Status::DecodeError);
+                 continue;
+             }
++            auto& timing = tables.fence_timings;
+             auto reply_wait = [fd, id = header.request_id, direct_fd = tables.direct.sync_fd(),
+-                               &reply_mutex](VkResult result) {
++                               &reply_mutex, &timing](VkResult result) {
+                 remoting::Writer writer;
+                 writer.u32(static_cast<uint32_t>(remoting::Status::Ok));
+-                writer.i32(remoting::DirectArena::after_gpu(direct_fd, result));
++                writer.i32(result == VK_SUCCESS ? timing.measure(remoting::FencePhase::AfterGpu,
++                    [&] { return remoting::DirectArena::after_gpu(direct_fd, result); }) : result);
+                 std::lock_guard<std::mutex> lock(reply_mutex);
+                 remoting::send_message(fd, static_cast<uint32_t>(remoting::Opcode::vkWaitForFences),
+                                        writer.data(), id);
+@@ -777,7 +787,8 @@
+             using Clock = std::chrono::steady_clock;
+             const auto arrival = (ready_wait || wait_stats) ? Clock::now() : Clock::time_point{};
+             if (ready_wait && count == 1 && workers.can_reply_inline(header.request_id)) {
+-                const VkResult probe = vkWaitForFences(device, 1, fences.data(), wait_all, 0);
++                const VkResult probe = timing.measure(remoting::FencePhase::TcpProbe,
++                    [&] { return vkWaitForFences(device, 1, fences.data(), wait_all, 0); });
+                 if (wait_stats) {
+                     ++probes;
+                     if (probe == VK_SUCCESS) ++ready;
+@@ -790,7 +801,7 @@
+             }
+             const bool submitted = workers.submit(header.request_id, [
+                 fd, device, wait_all, timeout, fences = std::move(fences), reply_wait, &closing,
+-                arrival, ready_wait, wait_stats, &worker_count, &worker_queue_ns
++                arrival, ready_wait, wait_stats, &worker_count, &worker_queue_ns, &timing
+             ]() mutable {
+                 try {
+                     constexpr uint64_t kSliceNs = 100000000;
+@@ -817,8 +828,10 @@
+                             slice = spent >= timeout ? 0 : (std::min)(slice, timeout - spent);
+                         }
+                         first = false;
+-                        result = vkWaitForFences(device, static_cast<uint32_t>(fences.size()),
+-                                                 fences.data(), wait_all, slice);
++                        result = timing.measure(remoting::FencePhase::WorkerWait, [&] {
++                            return vkWaitForFences(device, static_cast<uint32_t>(fences.size()),
++                                                   fences.data(), wait_all, slice);
++                        });
+                         if (result != VK_TIMEOUT) break;
+                     }
+                     reply_wait(result);
+diff --git a/server/session.hpp b/server/session.hpp
+--- a/server/session.hpp
++++ b/server/session.hpp
+@@ -98,7 +98,8 @@
+     // resize or close on one client's window must never affect another
+     // client's swapchain.
+     bool poll_window_resized(VkSurfaceKHR surface);
+-    bool poll_window_closed(VkSurfaceKHR surface);
++    bool poll_acquire_window_closed(VkSurfaceKHR surface);
++    bool window_input_empty(VkSurfaceKHR surface);
+     std::vector<OwnWindow::InputEvent> poll_window_events(VkSurfaceKHR surface,
+                                                           uint32_t max_events,
+                                                           bool* overflowed);
+@@ -156,10 +157,12 @@
+     bool close_connection = false;
+     WaitCompletions* completions = nullptr;
+ 
++    bool capture_reply = false;
++
+     void reply() {
+         if (replied) return;
+         replied = true;
+-        if (request_id == 0) return;
++        if (request_id == 0 || capture_reply) return;
+         if (reply_mutex) {
+             std::lock_guard<std::mutex> lock(*reply_mutex);
+             send_message(fd, static_cast<uint32_t>(opcode), writer.data(), request_id);
+diff --git a/common/acquire.hpp b/common/acquire.hpp
+new file mode 100644
+--- /dev/null
++++ b/common/acquire.hpp
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include "remoting_commands.inl"
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <vulkan/vulkan.h>
++#include <vector>
++
++namespace remoting {
++// Ordinary acquire payload plus one surface ID to check. The extra reply word
++// is 1 only for an observed empty input queue on this swapchain's own surface.
++constexpr Opcode kAcquireWindowState = static_cast<Opcode>(0x45565281);
++
++inline bool acquire_option(const char* name) {
++    const char* flag = std::getenv(name);
++    return flag && std::strcmp(flag, "1") == 0;
++}
++
++inline uint64_t acquire_now_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++struct AcquireReply {
++    VkResult result = VK_ERROR_DEVICE_LOST;
++    uint32_t index = 0;
++    bool empty_input = false;
++    bool has_image() const { return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR; }
++};
++
++// Recheck the current surface set after the acquire. Any change to a second
++// surface preserves the entire existing polling sequence in its original order.
++template <class Windows>
++std::vector<uint64_t> acquire_poll_surfaces(const Windows& windows, uint64_t watched, bool empty) {
++    if (empty && windows.size() == 1 && windows.begin()->first == watched) return {};
++    std::vector<uint64_t> ids;
++    for (const auto& item : windows) ids.push_back(item.first);
++    return ids;
++}
++
++// A confirmed zero-timeout miss acquired no image and signaled no semaphore
++// or fence. Every other result, including transport failure, is terminal.
++template <class Call, class Clock>
++AcquireReply acquire_with_budget(uint64_t timeout, bool probe, Call call, Clock clock) {
++    if (!probe) return call(timeout, false);
++    const bool finite = timeout && timeout != UINT64_MAX;
++    const uint64_t begin = finite ? clock() : 0;
++    AcquireReply reply = call(0, true);
++    if (!timeout || (reply.result != VK_NOT_READY && reply.result != VK_TIMEOUT)) return reply;
++    if (finite) {
++        const uint64_t elapsed = clock() - begin;
++        if (elapsed >= timeout) {
++            reply.result = VK_TIMEOUT;
++            return reply;
++        }
++        timeout -= elapsed;
++    }
++    return call(timeout, false);
++}
++}
+diff --git a/common/fence_timing.hpp b/common/fence_timing.hpp
+new file mode 100644
+--- /dev/null
++++ b/common/fence_timing.hpp
+@@ -0,0 +1,54 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vulkan/vulkan.h>
++
++namespace remoting {
++enum class FencePhase { GuestWait, GuestReset, InlineProbe, TcpProbe, WorkerWait,
++                        NativeReset, AfterGpu, Count };
++
++inline bool fence_flag(const char* name) {
++    const char* value = std::getenv(name);
++    return value && !std::strcmp(value, "1");
++}
++
++class FenceTimings {
++    struct Metric {
++        std::atomic<uint64_t> calls{0}, success{0}, timeout{0}, ns{0};
++    };
++    Metric metrics[static_cast<size_t>(FencePhase::Count)];
++    const bool enabled = fence_flag("VK_REMOTING_FENCE_TIMINGS");
++public:
++    template<class Operation>
++    VkResult measure(FencePhase phase, Operation&& operation) {
++        if (!enabled) return operation();
++        using Clock = std::chrono::steady_clock;
++        const auto start = Clock::now();
++        const VkResult result = operation();
++        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            Clock::now() - start).count();
++        auto& m = metrics[static_cast<size_t>(phase)];
++        m.ns.fetch_add(elapsed, std::memory_order_relaxed);
++        m.calls.fetch_add(1, std::memory_order_relaxed);
++        if (result == VK_SUCCESS) m.success.fetch_add(1, std::memory_order_relaxed);
++        if (result == VK_TIMEOUT) m.timeout.fetch_add(1, std::memory_order_relaxed);
++        return result;
++    }
++    ~FenceTimings() {
++        if (!enabled) return;
++        constexpr const char* names[] = {"guest_wait", "guest_reset", "inline_probe",
++            "tcp_probe", "worker_wait", "native_reset", "after_gpu"};
++        for (size_t i = 0; i < static_cast<size_t>(FencePhase::Count); ++i) {
++            const auto& m = metrics[i];
++            if (m.calls.load())
++                std::fprintf(stderr, "fence-timing phase=%s calls=%" PRIu64 " success=%" PRIu64
++                    " timeout=%" PRIu64 " ns=%" PRIu64 "\n",
++                    names[i], m.calls.load(), m.success.load(), m.timeout.load(), m.ns.load());
++        }
++    }
++};
++}
+diff --git a/common/inline_result.hpp b/common/inline_result.hpp
+new file mode 100644
+--- /dev/null
++++ b/common/inline_result.hpp
+@@ -0,0 +1,47 @@
++#pragma once
++#include "remoting_commands.inl"
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace remoting {
++// One exclusively leased primary BAR. Header, readback, and recording ring
++// occupy disjoint intervals. Only the renderer writes this reply cache line.
++inline constexpr Opcode kOpenInlineResult = static_cast<Opcode>(0x45565300);
++inline constexpr Opcode kRunInlineResult = static_cast<Opcode>(0x45565301);
++inline constexpr uint32_t kInlineOffset = 4u << 20;
++inline constexpr uint32_t kInlineBytes = 64;
++inline constexpr uint32_t kInlineMaxReply = kInlineBytes - 12;
++// The sole caller owns this slot until it has copied the reply. The renderer
++// writes opcode, byte count and payload, then release-publishes the sequence.
++inline constexpr Opcode kInlineOps[] = {
++    static_cast<Opcode>(0x45565212), Opcode::vkResetFences,
++    static_cast<Opcode>(0x45565222), Opcode::vkAcquireNextImageKHR,
++    static_cast<Opcode>(0x45565281)
++};
++inline constexpr unsigned kInlineCount = sizeof(kInlineOps)/sizeof(kInlineOps[0]);
++inline unsigned inline_index(Opcode op) {
++    for (unsigned i=0; i<kInlineCount; ++i) if (op == kInlineOps[i]) return i;
++    return kInlineCount;
++}
++inline bool inline_shape(unsigned index, const char* data, size_t size) {
++    if (index == 0) return size == 20;
++    if (index == 1) {
++        if (size != 20) return false;
++        uint32_t count;
++        std::memcpy(&count,data+8,4);
++        return count == 1;
++    }
++    if (index == 2) return size == 16;
++    if ((index == 3 && size == 40) || (index == 4 && size == 48)) {
++        uint64_t timeout;
++        std::memcpy(&timeout,data+16,8);
++        return timeout == 0;
++    }
++    return false;
++}
++inline bool inline_stats_requested() {
++    const char* v = std::getenv("VK_REMOTING_INLINE_STATS");
++    return v && !std::strcmp(v,"1");
++}
++}
+diff --git a/common/shared_readback.hpp b/common/shared_readback.hpp
+--- a/common/shared_readback.hpp
++++ b/common/shared_readback.hpp
+@@ -13,6 +13,10 @@
+ constexpr Opcode kWaitSharedReadback = static_cast<Opcode>(0x45565104);
+ constexpr Opcode kProbeWaitCompletion = static_cast<Opcode>(0x45565220);
+ constexpr Opcode kWaitCompletion = static_cast<Opcode>(0x45565221);
++// Zero-timeout native wait for one fence. Its fixed-size reply can use the
++// optional synchronous reply mailbox. A positive timeout is handled by the
++// ordinary worker-backed wait only after an explicit VK_TIMEOUT reply.
++constexpr Opcode kProbeFenceReady = static_cast<Opcode>(0x45565222);
+ constexpr uint32_t kReadbackOffset = 1u << 20;
+ constexpr uint32_t kReadbackSize = 1u << 20;
+ constexpr uint32_t kBarMaxMapping = 8u << 20;
+diff --git a/tests/test_acquire_budget.cpp b/tests/test_acquire_budget.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_acquire_budget.cpp
+@@ -0,0 +1,47 @@
++#include "acquire.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++using namespace remoting;
++#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
++
++void run(uint64_t timeout, bool fast, uint64_t elapsed, std::vector<VkResult> results,
++         std::vector<uint64_t> budgets, VkResult expected) {
++    size_t calls = 0;
++    uint64_t time = 0;
++    auto invoke = [&](uint64_t budget, bool shared) {
++        CHECK(calls < results.size() && calls < budgets.size());
++        CHECK(budget == budgets[calls]);
++        CHECK(shared == (fast && calls == 0));
++        time += elapsed;
++        return AcquireReply{results[calls++], 7, true};
++    };
++    auto reply = acquire_with_budget(timeout, fast, invoke, [&] { return time; });
++    CHECK(calls == results.size() && reply.result == expected);
++    CHECK(reply.has_image() == (expected == VK_SUCCESS || expected == VK_SUBOPTIMAL_KHR));
++    if (reply.has_image()) CHECK(reply.index == 7);
++}
++
++int main() {
++    using Windows = std::vector<std::pair<uint64_t, uintptr_t>>;
++    const Windows one = {{3, 10}};
++    CHECK(acquire_poll_surfaces(one, 3, true).empty());
++    CHECK(acquire_poll_surfaces(one, 3, false) == std::vector<uint64_t>{3});
++    CHECK(acquire_poll_surfaces(one, 2, true) == std::vector<uint64_t>{3});
++    const Windows multiple = {{42, 1}, {3, 2}, {13, 3}};
++    const std::vector<uint64_t> ordered = {42, 3, 13};
++    CHECK(acquire_poll_surfaces(multiple, 0, false) == ordered);
++    CHECK(acquire_poll_surfaces(multiple, 3, true) == ordered);
++    CHECK(acquire_poll_surfaces(Windows{}, 3, true).empty());
++    run(20, false, 8, {VK_SUCCESS}, {20}, VK_SUCCESS);
++    run(20, true, 8, {VK_SUCCESS}, {0}, VK_SUCCESS);
++    run(20, true, 8, {VK_NOT_READY, VK_SUBOPTIMAL_KHR}, {0, 12}, VK_SUBOPTIMAL_KHR);
++    run(20, true, 20, {VK_NOT_READY}, {0}, VK_TIMEOUT);
++    run(UINT64_MAX, true, 8, {VK_TIMEOUT, VK_SUCCESS}, {0, UINT64_MAX}, VK_SUCCESS);
++    run(0, true, 8, {VK_NOT_READY}, {0}, VK_NOT_READY);
++    run(0, true, 8, {VK_TIMEOUT}, {0}, VK_TIMEOUT);
++    run(20, true, 8, {VK_ERROR_OUT_OF_DATE_KHR}, {0}, VK_ERROR_OUT_OF_DATE_KHR);
++    run(20, true, 8, {VK_ERROR_SURFACE_LOST_KHR}, {0}, VK_ERROR_SURFACE_LOST_KHR);
++    run(20, true, 8, {VK_ERROR_DEVICE_LOST}, {0}, VK_ERROR_DEVICE_LOST);
++}
+diff --git a/tests/test_capabilities.py b/tests/test_capabilities.py
+--- a/tests/test_capabilities.py
++++ b/tests/test_capabilities.py
+@@ -49,6 +49,7 @@
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--icd", required=True)
+     parser.add_argument("--source-dir", required=True)
++    parser.add_argument("--vulkan-include-dir", default="/usr/include")
+     args = parser.parse_args()
+     library = ctypes.CDLL(os.path.abspath(args.icd))
+ 
+@@ -88,7 +89,7 @@
+     contract_macros = re.findall(r"\{(VK_KHR_[A-Z0-9_]+_EXTENSION_NAME),", contract_source)
+     macro_to_name = {}
+     for header in ("vulkan_core.h", "vulkan.h"):
+-        header_path = os.path.join("/usr/include/vulkan", header)
++        header_path = os.path.join(args.vulkan_include_dir, "vulkan", header)
+         if os.path.exists(header_path):
+             with open(header_path, encoding="utf-8") as handle:
+                 for macro, value in re.findall(
+diff --git a/tests/test_inline_fence_client.cpp b/tests/test_inline_fence_client.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_inline_fence_client.cpp
+@@ -0,0 +1,126 @@
++#undef NDEBUG
++#include <cassert>
++#include <array>
++#include <future>
++#include <sys/socket.h>
++#include <unistd.h>
++#include "../client/remote_objects.hpp"
++
++using namespace remoting;
++
++int main() {
++    setenv("VK_REMOTING_INLINE_FENCES", "1", 1);
++    int fds[2];
++    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
++    RemoteInstance instance;
++    RemoteDevice device;
++    device.instance = &instance;
++    device.remote_id = 7;
++    auto& conn = instance.connection;
++    conn.fd = fds[0];
++    assert(conn.start_receiver());
++    alignas(64) char slot[kInlineBytes]{};
++    conn.inline_results.slot = slot;
++    conn.inline_results.mask = 6;
++    const auto handle = reinterpret_cast<VkDevice>(&device);
++    const VkFence fence = handle_from_id<VkFence>(11);
++    size_t count;
++    const auto* entries = get_device_entries(&count);
++    PFN_vkWaitForFences wait_fn = nullptr;
++    PFN_vkResetFences reset_fn = nullptr;
++    for (size_t i = 0; i < count; ++i) {
++        if (!strcmp(entries[i].name, "vkWaitForFences"))
++            wait_fn = reinterpret_cast<PFN_vkWaitForFences>(entries[i].function);
++        if (!strcmp(entries[i].name, "vkResetFences"))
++            reset_fn = reinterpret_cast<PFN_vkResetFences>(entries[i].function);
++    }
++    assert(wait_fn && reset_fn);
++    auto wait = [&](uint64_t timeout) {
++        return std::async(std::launch::async, [&, timeout] { return wait_fn(handle, 1, &fence, false, timeout); });
++    };
++    auto reset = [&] {
++        return std::async(std::launch::async, [&] { return reset_fn(handle, 1, &fence); });
++    };
++    MessageHeader header{};
++    std::vector<char> body;
++    auto receive = [&](Opcode op) {
++        assert(recv_message(fds[1], &header, &body));
++        assert(header.opcode == uint32_t(op));
++        return Reader(body.data(), body.size());
++    };
++    auto doorbell = [&](Opcode op) {
++        auto r = receive(kRunInlineResult);
++        assert(header.request_id == 0);
++        uint32_t sequence = r.u32();
++        assert(r.u32() == uint32_t(op));
++        const char* bytes = nullptr;
++        uint32_t size = 0;
++        assert(r.byte_view(&bytes, &size, 64) && r.ok() && !r.remaining());
++        Reader q(bytes, size);
++        assert(q.handle() == 7);
++        if (op == Opcode::vkResetFences) assert(q.u32() == 1);
++        assert(q.handle() == 11 && q.ok() && !q.remaining());
++        return sequence;
++    };
++    auto finish = [&](Opcode op, uint32_t sequence, VkResult result) {
++        Writer ack;
++        ack.u32(uint32_t(op));
++        ack.u32(8);
++        ack.u32(uint32_t(Status::Ok));
++        ack.i32(result);
++        memcpy(slot + 4, ack.data().data(), ack.data().size());
++        ring_store(slot, sequence);
++    };
++
++    std::array<char,16> shadow{};
++    MappedRange map;
++    map.memory_id = 9;
++    map.size = shadow.size();
++    map.shadow = shadow.data();
++    map.emulated_coherent = true;
++    map.baseline.resize(map.size);
++    device.mapped.push_back(std::move(map));
++    device.fence_writes[11] = {1,2,{9}};
++    shadow[3] = 'C';
++    auto waits = wait(UINT64_MAX);
++    finish(kProbeFenceReady, doorbell(kProbeFenceReady), VK_SUCCESS);
++    auto download = receive(Opcode::DownloadMappedMemory);
++    assert(download.handle() == 7 && download.handle() == 9 && download.u64() == 0 &&
++           download.u64() == shadow.size() && download.ok() && !download.remaining());
++    std::array<char,16> gpu{};
++    gpu.fill('G');
++    Writer data;
++    data.u32(uint32_t(Status::Ok)); data.i32(VK_SUCCESS); data.bytes(gpu.data(),gpu.size());
++    assert(send_message(fds[1], header.opcode, data.data(), header.request_id));
++    assert(waits.get() == VK_SUCCESS && device.fence_writes.empty());
++    assert(shadow[0]=='G' && shadow[3]=='C' && device.mapped[0].baseline[3]=='G');
++
++    device.fence_writes[11] = {1,3,{}};
++    for (VkResult result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS}) {
++        auto resets = reset();
++        finish(Opcode::vkResetFences, doorbell(Opcode::vkResetFences), result);
++        assert(resets.get() == result);
++        assert(bool(device.fence_writes.count(11)) == (result != VK_SUCCESS));
++    }
++    for (uint64_t timeout : {uint64_t(0), uint64_t(1), UINT64_C(1000000000), UINT64_MAX}) {
++        waits = wait(timeout);
++        finish(kProbeFenceReady, doorbell(kProbeFenceReady), VK_TIMEOUT);
++        if (timeout > 1) {
++            auto r = receive(Opcode::vkWaitForFences);
++            assert(r.handle()==7 && !r.u32() && r.u32()==1 && r.handle()==11);
++            const uint64_t remaining = r.u64();
++            assert(r.ok() && !r.remaining());
++            assert(timeout == UINT64_MAX ? remaining == timeout : (remaining > 0 && remaining < timeout));
++            Writer response;
++            response.u32(uint32_t(Status::Ok)); response.i32(VK_TIMEOUT);
++            assert(send_message(fds[1], header.opcode, response.data(), header.request_id));
++        }
++        assert(waits.get() == VK_TIMEOUT);
++    }
++    auto lost = reset();
++    doorbell(Opcode::vkResetFences);
++    shutdown(fds[1], SHUT_RDWR);
++    assert(lost.get() == VK_ERROR_DEVICE_LOST);
++    conn.shutdown();
++    close(fds[1]);
++}
+diff --git a/tests/test_inline_fence_handlers.py b/tests/test_inline_fence_handlers.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_inline_fence_handlers.py
+@@ -0,0 +1,54 @@
++"""Check the bounded fence operations, including a normal wait after a missed probe."""
++import argparse
++import os
++from pathlib import Path
++import re
++import struct
++
++import test_wire as wire
++from test_fused_readback import BAD, OK, call, connect, create_objects, pack
++
++PROBE_READY = 0x45565222
++
++
++def check(build):
++    os.environ.update(VK_REMOTING_EXPERIMENTAL_COHERENT="1", VK_REMOTING_READY_WAIT="1",
++                      VK_REMOTING_FENCE_TIMINGS="1")
++    with wire.Server(str(build/"vulkan_remoting_server"), wire.free_port()) as server:
++        with connect(server, build) as peer:
++            peer.settimeout(5)
++            device, ready, busy, foreign, _, _ = create_objects(peer, build)
++            op = lambda name: wire.read_opcode(build, name)
++            success, timeout = pack("Ii", OK, 0), pack("Ii", OK, 2)
++            for invalid in (pack("Q", device), pack("QQ", device, foreign),
++                            pack("QQ", 0, ready), pack("QQ", device, 0),
++                            pack("QQ", device, ready) + b"x"):
++                assert call(peer, PROBE_READY, invalid) == pack("I", BAD)
++            assert call(peer, PROBE_READY, pack("QQ", device, ready)) == success
++            reset = op("vkResetFences")
++            assert call(peer, reset, pack("QIQ", device, 1, foreign)) == pack("I", BAD)
++            assert call(peer, reset, pack("QIQ", device, 1, ready)) == success
++            assert call(peer, PROBE_READY, pack("QQ", device, ready)) == timeout
++            assert call(peer, PROBE_READY, pack("QQ", device, busy)) == timeout
++            status, queue = struct.unpack("<IQ", call(peer, op("vkGetDeviceQueue"), pack("QII", device, 0, 0)))
++            assert status == OK and queue
++            wait = op("vkWaitForFences")
++            submit = op("vkQueueSubmit")
++            wire.send_message(peer, wait, pack("QIIQQ", device, 1, 1, busy, (1 << 64)-1), 2001)
++            assert call(peer, op("Ping")) == pack("I", OK)
++            wire.send_message(peer, submit, pack("QQI", queue, busy, 0), 2002)
++            replies = [wire.recv_message_with_id(peer) for _ in range(2)]
++            assert (wait, 2001, success) in replies
++            assert (submit, 2002, pack("IiI", OK, 0, 0)) in replies
++        log = server.stop()
++        print(log, end="")
++        for phase, calls, okay, miss in (("inline_probe", 3, 1, 2), ("native_reset", 1, 1, 0),
++                                         ("tcp_probe", 1, 0, 1), ("after_gpu", 2, 2, 0)):
++            assert re.search(rf"phase={phase} calls={calls} success={okay} timeout={miss} ns=[0-9]+", log)
++        assert re.search(r"phase=worker_wait calls=[1-9][0-9]* success=1", log)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--build-dir", type=Path, required=True)
++    check(parser.parse_args().build_dir.resolve())
+diff --git a/tests/test_inline_result.py b/tests/test_inline_result.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_inline_result.py
+@@ -0,0 +1,62 @@
++"""Verify ordered BAR replies against a real Vulkan dispatch and an exclusive mapping."""
++import argparse
++import mmap
++import os
++from pathlib import Path
++import struct
++import tempfile
++import time
++import test_wire as wire
++from test_fused_readback import call, connect, create_objects, pack, OPEN, OK, BAD, UNSUPPORTED
++
++OPEN_REPLY = 0x45565300
++RUN = 0x45565301
++DIRECT = 0x45565212
++SLOT = 4 << 20
++
++
++def check(build):
++    with tempfile.NamedTemporaryFile() as bar:
++        cookie = os.urandom(16)
++        bar.write(b'EVQBAR01' + cookie)
++        bar.truncate(8 << 20)
++        bar.flush()
++        os.environ.update(VK_REMOTING_IVSHMEM_FILE=bar.name, VK_REMOTING_EXPERIMENTAL_COHERENT='1')
++        with mmap.mmap(bar.fileno(), 0) as pages, wire.Server(str(build/'vulkan_remoting_server'),wire.free_port()) as server:
++            with connect(server,build) as peer:
++                assert call(peer,OPEN_REPLY,pack('I',3)) == pack('I',UNSUPPORTED)
++                assert call(peer,OPEN,cookie) == pack('III',OK,1<<20,1<<20)
++                pages[SLOT-1:SLOT+65] = bytes([0x9a])*66
++                assert call(peer,OPEN_REPLY,pack('I',3)) == pack('IIII',OK,3,SLOT,64)
++                assert pages[SLOT:SLOT+4] == bytes(4)
++                dev, ready, *_ = create_objects(peer,build)
++                reset = wire.read_opcode(build,'vkResetFences')
++                fence_status = wire.read_opcode(build,'vkGetFenceStatus')
++                def send(seq,op,body):
++                    wire.send_message(peer,RUN,pack('II',seq,op)+wire.pack_blob(body),request_id=0)
++                def wait(seq,op):
++                    limit = time.monotonic()+2
++                    while struct.unpack_from('<I',pages,SLOT)[0] != seq:
++                        assert time.monotonic()<limit
++                        time.sleep(.0001)
++                    code, size = struct.unpack_from('<II',pages,SLOT+4)
++                    assert code == op and 4 <= size <= 52
++                    return pages[SLOT+12:SLOT+12+size]
++                assert call(peer,fence_status,pack('QQ',dev,ready)) == pack('Ii',OK,0)
++                send(1,reset,pack('QIQ',dev,1,ready))
++                assert wait(1,reset) == pack('Ii',OK,0)
++                assert call(peer,fence_status,pack('QQ',dev,ready)) == pack('Ii',OK,1)
++                # Invalid cache requests must never publish a positive result.
++                send(2,DIRECT,pack('QQI',dev,0,0))
++                assert wait(2,DIRECT) == pack('I',BAD)
++                assert pages[SLOT-1] == pages[SLOT+64] == 0x9a
++                send(2,reset,pack('QIQ',dev,1,ready))  # cannot replay this sequence
++                peer.settimeout(2)
++                assert peer.recv(1) == b''
++    print('PASS: lease, positive native result+fence transition, rejected cache handoff, bounds, replay disconnect')
++
++
++if __name__ == '__main__':
++    p = argparse.ArgumentParser()
++    p.add_argument('--build-dir', type=Path, required=True)
++    check(p.parse_args().build_dir)
+diff --git a/tests/test_inline_result_client.cpp b/tests/test_inline_result_client.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_inline_result_client.cpp
+@@ -0,0 +1,134 @@
++// Exercise the real sender, receiver and heartbeat against an ordered peer.
++#undef NDEBUG
++#include <array>
++#include <cassert>
++#include <future>
++#include <cstdio>
++#include <sys/socket.h>
++#include <unistd.h>
++#include "../client/remote_objects.hpp"
++
++using namespace remoting;
++
++static void test_negotiation() {
++    char path[] = "/tmp/evq-inline-XXXXXX";
++    int file = mkstemp(path);
++    assert(file >= 0 && ftruncate(file,8<<20)==0);
++    const char cookie[24] = "EVQBAR01-nonce-test";
++    assert(pwrite(file,cookie,sizeof(cookie),0)==sizeof(cookie));
++    close(file);
++    setenv("VK_REMOTING_IVSHMEM_FILE",path,1);
++    setenv("VK_REMOTING_IVSHMEM","1",1);
++    setenv("VK_REMOTING_INLINE_MASK","1",1);
++    int fd[2];
++    assert(socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0);
++    RemoteInstance instance;
++    auto& conn=instance.connection;
++    conn.fd=fd[0];
++    assert(conn.start_receiver());
++    MessageHeader h{};
++    std::vector<char> payload;
++    auto open=std::async(std::launch::async,[&]{instance.readback.negotiate(conn);});
++    assert(recv_message(fd[1],&h,&payload) && h.opcode==uint32_t(kOpenReadback));
++    Writer bar;
++    bar.u32(uint32_t(Status::Ok)); bar.u32(kReadbackOffset); bar.u32(kReadbackSize);
++    assert(send_message(fd[1],h.opcode,bar.data(),h.request_id));
++    open.get();
++    assert(instance.readback.data);
++    for (unsigned kind=0;kind<3;++kind) {
++        auto probe=std::async(std::launch::async,[&]{return conn.negotiate_inline(instance.readback);});
++        assert(recv_message(fd[1],&h,&payload) && h.opcode==uint32_t(kOpenInlineResult));
++        Writer ack;
++        ack.u32(uint32_t(kind==0 ? Status::UnsupportedCommand : Status::Ok));
++        if (kind) {
++            ack.u32(kind==1 ? 3 : 1);
++            ack.u32(kInlineOffset); ack.u32(kInlineBytes);
++        }
++        assert(send_message(fd[1],h.opcode,ack.data(),h.request_id));
++        assert(probe.get()==(kind!=1));
++        assert(conn.inline_supported(kDirectCpuAccess)==(kind==2));
++        if (!kind) {
++            Writer req;
++            req.u64(4); req.u64(5); req.u32(0);
++            std::vector<char> result;
++            auto legacy=std::async(std::launch::async,[&]{return conn.inline_round_trip(kDirectCpuAccess,req,&result);});
++            assert(recv_message(fd[1],&h,&payload) && h.opcode==uint32_t(kDirectCpuAccess));
++            Writer reply;
++            reply.u32(uint32_t(Status::Ok)); reply.i32(VK_SUCCESS);
++            assert(send_message(fd[1],h.opcode,reply.data(),h.request_id));
++            assert(legacy.get() && result==reply.data());
++        }
++    }
++    // A silent peer cannot strand the mailbox, even with heartbeat disabled.
++    conn.inline_results.timeout=std::chrono::milliseconds(30);
++    RemoteDevice device; device.instance=&instance; device.remote_id=7;
++    auto silent=std::async(std::launch::async,[&]{return device.direct_cpu_access(8,false);});
++    assert(recv_message(fd[1],&h,&payload) && h.opcode==uint32_t(kRunInlineResult));
++    assert(silent.get()==VK_ERROR_DEVICE_LOST && conn.failed);
++    char byte;
++    assert(recv(fd[1],&byte,1,0)==0);
++    conn.shutdown();
++    close(fd[1]);
++    unlink(path);
++}
++
++int main() {
++    test_negotiation();
++    setenv("VK_REMOTING_HEARTBEAT_INTERVAL_MS","10",1);
++    int fd[2];
++    assert(socketpair(AF_UNIX,SOCK_STREAM,0,fd) == 0);
++    RemoteInstance instance;
++    auto& conn = instance.connection;
++    conn.fd = fd[0];
++    assert(conn.start_receiver());
++    alignas(64) std::array<char,kInlineBytes> slot{};
++    conn.inline_results.slot = slot.data();
++    conn.inline_results.mask = 1;
++    RemoteDevice device;
++    device.remote_id = 7;
++    device.instance = &instance;
++    MessageHeader header{};
++    std::vector<char> payload;
++    auto cache = [&](uint64_t allocation) {
++        return std::async(std::launch::async,[&,allocation] { return device.direct_cpu_access(allocation,false); });
++    };
++    auto receive = [&](Opcode op) {
++        assert(recv_message(fd[1],&header,&payload));
++        assert(header.opcode == uint32_t(op));
++        return header.request_id;
++    };
++    auto begin = [&](unsigned seq,uint64_t allocation) {
++        assert(receive(kRunInlineResult)==0);
++        Reader r(payload.data(),payload.size());
++        assert(r.u32()==seq && r.u32()==uint32_t(kDirectCpuAccess));
++        assert(r.u32()==20 && r.u64()==7 && r.u64()==allocation && r.u32()==0);
++        assert(r.ok() && !r.remaining());
++    };
++    Writer okay;
++    okay.u32(uint32_t(Status::Ok));
++    auto one=cache(8);
++    begin(1,8);
++    auto two=cache(9); // Same slot still busy: a normal request with its own reply.
++    auto id=receive(kDirectCpuAccess);
++    assert(id);
++    Writer response=okay;
++    response.i32(VK_SUCCESS);
++    assert(send_message(fd[1],uint32_t(kDirectCpuAccess),response.data(),id));
++    assert(two.get()==VK_SUCCESS);
++    conn.enable_heartbeat();
++    auto heartbeat=receive(Opcode::Ping);
++    assert(heartbeat && send_message(fd[1],uint32_t(Opcode::Ping),okay.data(),heartbeat));
++    Writer error;
++    error.u32(uint32_t(kDirectCpuAccess));
++    error.u32(8);
++    error.u32(uint32_t(Status::Ok));
++    error.i32(VK_ERROR_DEVICE_LOST);
++    std::memcpy(slot.data()+4,error.data().data(),error.data().size());
++    ring_store(slot.data(),1);
++    assert(one.get()==VK_ERROR_DEVICE_LOST && !conn.failed); // Real host failure is preserved.
++    auto lost=cache(10);
++    begin(2,10);
++    close(fd[1]);
++    assert(lost.get()==VK_ERROR_DEVICE_LOST && conn.failed);
++    conn.shutdown();
++}
+diff --git a/tests/test_own_window.cpp b/tests/test_own_window.cpp
+--- a/tests/test_own_window.cpp
++++ b/tests/test_own_window.cpp
+@@ -105,9 +105,11 @@
+ int main() {
+     {
+         OwnWindow window;
++        check(window.input_queue_empty(), "new input queue empty");
+         for (int i = 0; i < 1100; ++i) {
+             window.record_input(OwnWindow::InputType::Key, i, 1);
+         }
++        check(!window.input_queue_empty(), "overflow requests a real poll");
+         bool overflowed = false;
+         auto events = window.take_input_events(2048, &overflowed);
+         if (!overflowed || !events.empty()) {
+@@ -116,7 +118,10 @@
+         }
+         window.record_input(OwnWindow::InputType::Motion, 1, 2);
+         window.record_input(OwnWindow::InputType::Motion, 3, 4);
++        check(!window.input_queue_empty(), "pending motion requests a real poll");
++        check(!window.input_queue_empty(), "checking twice preserves input");
+         events = window.take_input_events(8, &overflowed);
++        check(window.input_queue_empty(), "empty after dequeue");
+         if (events.size() != 1 || events[0].a != 3 || events[0].b != 4) {
+             fprintf(stderr, "pointer motion was not coalesced\n");
+             return 1;
