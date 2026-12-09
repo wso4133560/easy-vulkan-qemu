@@ -1,0 +1,235 @@
+--- a/client/memory.cpp
++++ b/client/memory.cpp
+@@ -69,7 +69,7 @@
+     if (!pAllocateInfo || !pMemory) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+     Writer request;
+     request.handle(device->remote_id);
+-    write_MemoryAllocateInfo(request, *pAllocateInfo);
++    if (!write_MemoryAllocateInfo(request, *pAllocateInfo)) return VK_ERROR_FEATURE_NOT_PRESENT;
+     std::vector<char> reply;
+     const bool negotiated = device->instance->direct.active();
+     const auto opcode = negotiated ? kAllocateDirectMap : Opcode::vkAllocateMemory;
+--- a/common/marshal.hpp
++++ b/common/marshal.hpp
+@@ -65,6 +65,8 @@
+ // already special-cased id 0 as VK_NULL_HANDLE.
+ struct HandleResolver {
+     virtual ~HandleResolver() = default;
++    // Device-scoped lookup for resources referenced by an allocation.
++    virtual bool owns_allocation_target(VkDevice, uint64_t, uint64_t) const { return false; }
+     virtual VkBuffer buffer(uint64_t id) const = 0;
+     virtual VkImage image(uint64_t id) const = 0;
+     virtual VkImageView image_view(uint64_t id) const = 0;
+@@ -125,7 +127,8 @@
+ bool write_pnext_chain(Writer& w, PNextContext context, const void* head,
+                        uint32_t depth = 0);
+ bool read_pnext_chain(Reader& r, Arena& arena, const HandleResolver& hr,
+-                      PNextContext context, const void** out_head, uint32_t depth = 0);
++                      PNextContext context, const void** out_head, uint32_t depth = 0,
++                      VkDevice device = VK_NULL_HANDLE);
+ 
+ // Output chains remain caller-owned. The request carries only their topology;
+ // the reply carries field values. Applying a reply fills matching nodes in
+@@ -268,9 +271,9 @@
+ bool read_ImageCreateInfo(Reader& r, Arena& arena, const HandleResolver& hr,
+                            VkImageCreateInfo* out);
+ 
+-void write_MemoryAllocateInfo(Writer& w, const VkMemoryAllocateInfo& s);
++bool write_MemoryAllocateInfo(Writer& w, const VkMemoryAllocateInfo& s);
+ bool read_MemoryAllocateInfo(Reader& r, Arena& arena, const HandleResolver& hr,
+-                              VkMemoryAllocateInfo* out);
++                              VkDevice device, VkMemoryAllocateInfo* out);
+ 
+ void write_SamplerCreateInfo(Writer& w, const VkSamplerCreateInfo& s);
+ bool read_SamplerCreateInfo(Reader& r, Arena& arena, const HandleResolver& hr,
+--- a/common/marshal.cpp
++++ b/common/marshal.cpp
+@@ -331,7 +331,8 @@
+         case PNextContext::BufferCreate:
+             return type == VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO;
+         case PNextContext::MemoryAllocate:
+-            return type == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
++            return type == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO ||
++                   type == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+         case PNextContext::ShaderModule:
+             return false;
+     }
+@@ -426,6 +427,8 @@
+             return sizeof(VkTimelineSemaphoreSubmitInfo);
+         case VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO:
+             return sizeof(VkBufferOpaqueCaptureAddressCreateInfo);
++        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
++            return sizeof(VkMemoryDedicatedAllocateInfo);
+         case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
+             return sizeof(VkMemoryAllocateFlagsInfo);
+         default:
+@@ -634,6 +637,13 @@
+         case VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO:{const auto&x=*reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(base);w.i32(x.semaphoreType);w.u64(x.initialValue);return true;}
+         case VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO:{const auto&x=*reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(base);if(!valid_count(x.waitSemaphoreValueCount,sizeof(uint64_t))||!valid_count(x.signalSemaphoreValueCount,sizeof(uint64_t))||(x.waitSemaphoreValueCount&&!x.pWaitSemaphoreValues)||(x.signalSemaphoreValueCount&&!x.pSignalSemaphoreValues))return false;w.u32(x.waitSemaphoreValueCount);for(uint32_t i=0;i<x.waitSemaphoreValueCount;++i)w.u64(x.pWaitSemaphoreValues[i]);w.u32(x.signalSemaphoreValueCount);for(uint32_t i=0;i<x.signalSemaphoreValueCount;++i)w.u64(x.pSignalSemaphoreValues[i]);return true;}
+         case VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO:w.u64(reinterpret_cast<const VkBufferOpaqueCaptureAddressCreateInfo*>(base)->opaqueCaptureAddress);return true;
++        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: {
++            const auto& info = *reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(base);
++            if (info.image && info.buffer) return false;
++            w.handle(id_of(info.image));
++            w.handle(id_of(info.buffer));
++            return true;
++        }
+         case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:{const auto&x=*reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(base);if((x.flags&~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)!=0||x.deviceMask!=0)return false;w.u32(x.flags);w.u32(x.deviceMask);return true;}
+         case VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO: {
+             const auto& s = *reinterpret_cast<const VkRenderPassAttachmentBeginInfo*>(base);
+@@ -645,7 +655,7 @@
+ }
+ 
+ bool read_node_fields(Reader& r, Arena& arena, const HandleResolver& hr,
+-                      VkStructureType type, void* storage, uint32_t depth) {
++                      VkStructureType type, void* storage, uint32_t depth, VkDevice device = VK_NULL_HANDLE) {
+     switch (type) {
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+             if (!read_PhysicalDeviceFeatures(
+@@ -748,6 +758,16 @@
+         case VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO:{auto&x=*static_cast<VkSemaphoreTypeCreateInfo*>(storage);x.semaphoreType=static_cast<VkSemaphoreType>(r.i32());x.initialValue=r.u64();break;}
+         case VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO:{auto&x=*static_cast<VkTimelineSemaphoreSubmitInfo*>(storage);x.waitSemaphoreValueCount=r.u32();if(!r.ok()||!valid_count(x.waitSemaphoreValueCount,sizeof(uint64_t)))return false;auto*w=x.waitSemaphoreValueCount?arena.array<uint64_t>(x.waitSemaphoreValueCount):nullptr;for(uint32_t i=0;i<x.waitSemaphoreValueCount;++i)w[i]=r.u64();x.pWaitSemaphoreValues=w;x.signalSemaphoreValueCount=r.u32();if(!r.ok()||!valid_count(x.signalSemaphoreValueCount,sizeof(uint64_t)))return false;auto*v=x.signalSemaphoreValueCount?arena.array<uint64_t>(x.signalSemaphoreValueCount):nullptr;for(uint32_t i=0;i<x.signalSemaphoreValueCount;++i)v[i]=r.u64();x.pSignalSemaphoreValues=v;break;}
+         case VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO:static_cast<VkBufferOpaqueCaptureAddressCreateInfo*>(storage)->opaqueCaptureAddress=r.u64();break;
++        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: {
++            const uint64_t image = r.handle();
++            const uint64_t buffer = r.handle();
++            if (!r.ok() || (image && buffer) || !hr.owns_allocation_target(device, image, buffer))
++                return false;
++            auto& info = *static_cast<VkMemoryDedicatedAllocateInfo*>(storage);
++            info.image = image ? hr.image(image) : VK_NULL_HANDLE;
++            info.buffer = buffer ? hr.buffer(buffer) : VK_NULL_HANDLE;
++            break;
++        }
+         case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:{auto&x=*static_cast<VkMemoryAllocateFlagsInfo*>(storage);x.flags=r.u32();x.deviceMask=r.u32();if((x.flags&~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)!=0||x.deviceMask!=0)return false;break;}
+         case VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO: {
+             auto& s=*static_cast<VkRenderPassAttachmentBeginInfo*>(storage);s.attachmentCount=r.u32();if(!r.ok()||!valid_count(s.attachmentCount,sizeof(VkImageView)))return false;VkImageView* p=nullptr;if(!read_handle_array(r,arena,s.attachmentCount,[&](uint64_t id){return hr.image_view(id);},&p))return false;s.pAttachments=p;break;
+@@ -777,7 +797,7 @@
+ }
+ 
+ bool read_pnext_chain(Reader& r, Arena& arena, const HandleResolver& hr,
+-                      PNextContext context, const void** out_head, uint32_t depth) {
++                      PNextContext context, const void** out_head, uint32_t depth, VkDevice device) {
+     if (!out_head || depth > kMaxPNextDepth) return false;
+     *out_head = nullptr;
+     const uint32_t count = r.u32();
+@@ -797,7 +817,7 @@
+         std::memset(storage, 0, size);
+         auto* node = static_cast<VkBaseOutStructure*>(storage);
+         node->sType = type;
+-        if (!read_node_fields(r, arena, hr, type, storage, depth)) return false;
++        if (!read_node_fields(r, arena, hr, type, storage, depth, device)) return false;
+         if (previous) previous->pNext = node; else first = node;
+         previous = node;
+     }
+@@ -2097,17 +2117,18 @@
+                            const_cast<uint32_t**>(&out->pQueueFamilyIndices));
+ }
+ 
+-void write_MemoryAllocateInfo(Writer& w, const VkMemoryAllocateInfo& s) {
++bool write_MemoryAllocateInfo(Writer& w, const VkMemoryAllocateInfo& s) {
+     Writer encoded; VkMemoryAllocateInfo tmp = s; tmp.pNext = nullptr;
+     encoded.bytes(&tmp, sizeof(tmp));
+-    if (!write_pnext_chain(encoded, PNextContext::MemoryAllocate, s.pNext)) return;
++    if (!write_pnext_chain(encoded, PNextContext::MemoryAllocate, s.pNext)) return false;
+     w.append(encoded);
++    return true;
+ }
+ 
+ bool read_MemoryAllocateInfo(Reader& r, Arena& arena, const HandleResolver& hr,
+-                              VkMemoryAllocateInfo* out) {
++                              VkDevice device, VkMemoryAllocateInfo* out) {
+     return read_raw(r, out) && read_pnext_chain(r, arena, hr, PNextContext::MemoryAllocate,
+-                                                &out->pNext);
++                                                &out->pNext, 0, device);
+ }
+ 
+ void write_SamplerCreateInfo(Writer& w, const VkSamplerCreateInfo& s) {
+--- a/server/objects.hpp
++++ b/server/objects.hpp
+@@ -164,6 +164,10 @@
+     // call's ids instead of growing the table pointlessly.
+     std::unordered_map<uint64_t, std::vector<uint64_t>> swapchain_image_ids;
+ 
++    bool owns_allocation_target(VkDevice device, uint64_t image_id, uint64_t buffer_id) const override {
++        return (!image_id || images.owned_by(image_id, device)) &&
++               (!buffer_id || buffers.owned_by(buffer_id, device));
++    }
+     VkBuffer buffer(uint64_t id) const override { return buffers.get(id); }
+     VkImage image(uint64_t id) const override { return images.get(id); }
+     VkImageView image_view(uint64_t id) const override { return image_views.get(id); }
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -140,7 +140,7 @@
+     Arena arena;
+     VkMemoryAllocateInfo info{};
+     if (!c.reader.ok() || device == VK_NULL_HANDLE ||
+-        !remoting::read_MemoryAllocateInfo(c.reader, arena, c.tables, &info)) {
++        !remoting::read_MemoryAllocateInfo(c.reader, arena, c.tables, device, &info) || c.reader.remaining()) {
+         c.reply_status(Status::DecodeError);
+         return;
+     }
+--- a/tests/test_pnext.cpp
++++ b/tests/test_pnext.cpp
+@@ -54,6 +54,54 @@
+ #undef NULL_HANDLE
+ };
+ 
++void test_dedicated_allocation() {
++    struct Resolver : NullResolver {
++        remoting::Table<VkBuffer> buffers;
++        remoting::Table<VkImage> images;
++        VkBuffer buffer(uint64_t id) const override { return buffers.get(id); }
++        VkImage image(uint64_t id) const override { return images.get(id); }
++        bool owns_allocation_target(VkDevice device, uint64_t image, uint64_t buffer) const override {
++            return (!image || images.owned_by(image, device)) && (!buffer || buffers.owned_by(buffer, device));
++        }
++    } tables;
++    VkDevice owner = reinterpret_cast<VkDevice>(uintptr_t{41});
++    VkDevice other = reinterpret_cast<VkDevice>(uintptr_t{42});
++    VkImage image = reinterpret_cast<VkImage>(uintptr_t{51});
++    VkBuffer buffer = reinterpret_cast<VkBuffer>(uintptr_t{61});
++    auto image_id = tables.images.add(image, owner);
++    auto buffer_id = tables.buffers.add(buffer, owner);
++    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &dedicated};
++    VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, 4096, 1};
++    auto round_trip = [&](VkDevice device, bool valid, VkImage expected_image, VkBuffer expected_buffer) {
++        remoting::Writer writer;
++        CHECK(remoting::write_MemoryAllocateInfo(writer, info));
++        remoting::Reader reader(writer.data().data(), writer.data().size());
++        remoting::Arena arena;
++        VkMemoryAllocateInfo decoded{};
++        CHECK(remoting::read_MemoryAllocateInfo(reader, arena, tables, device, &decoded) == valid);
++        if (valid) {
++            const auto* f = static_cast<const VkMemoryAllocateFlagsInfo*>(decoded.pNext);
++            const auto* d = static_cast<const VkMemoryDedicatedAllocateInfo*>(f->pNext);
++            CHECK(d->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++            CHECK(d->image == expected_image && d->buffer == expected_buffer && !reader.remaining());
++        }
++    };
++    round_trip(owner, true, VK_NULL_HANDLE, VK_NULL_HANDLE);
++    dedicated.image = reinterpret_cast<VkImage>(image_id);
++    round_trip(owner, true, image, VK_NULL_HANDLE);
++    round_trip(other, false, VK_NULL_HANDLE, VK_NULL_HANDLE);
++    dedicated.image = VK_NULL_HANDLE;
++    dedicated.buffer = reinterpret_cast<VkBuffer>(buffer_id);
++    round_trip(owner, true, VK_NULL_HANDLE, buffer);
++    tables.buffers.take(buffer_id);
++    round_trip(owner, false, VK_NULL_HANDLE, VK_NULL_HANDLE);
++    dedicated.image = reinterpret_cast<VkImage>(image_id);
++    remoting::Writer writer;
++    CHECK(!remoting::write_MemoryAllocateInfo(writer, info));
++    CHECK(writer.data().empty());
++}
++
+ void test_unknown_node_is_rejected_transactionally() {
+     VkApplicationInfo unknown{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+     remoting::Writer writer;
+@@ -775,6 +823,7 @@
+ }  // namespace
+ 
+ int main() {
++    test_dedicated_allocation();
+     test_unknown_node_is_rejected_transactionally();
+     test_duplicate_node_is_rejected_transactionally();
+     test_truncated_node_is_rejected();

@@ -1,6 +1,9 @@
 #include "vm_session.h"
+#include "runtime_check.h"
 
 #include <QFile>
+#include <QJsonDocument>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -19,6 +22,54 @@ private slots:
         QVERIFY(!session.isActive());
         QCOMPARE(session.pid(), 0);
         QVERIFY(!session.lastError().isEmpty());
+    }
+
+    void realVenusBackendBootsFirmware()
+    {
+        const QString path = qEnvironmentVariable("EASY_VULKAN_QEMU_TEST_VENUS_PROFILE");
+        if (path.isEmpty())
+            QSKIP("Set EASY_VULKAN_QEMU_TEST_VENUS_PROFILE to probe the local Venus runtime.");
+        QString error;
+        const auto profiles = VmProfileStore(path).load(&error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(profiles.size(), 1);
+        auto profile = profiles.first();
+        QVERIFY(profile.venusEnabled);
+        const QTemporaryDir directory(QFileInfo(path).dir().filePath(QStringLiteral("venus-test-XXXXXX")));
+        QVERIFY(directory.isValid());
+        profile.baseImage.clear();
+        profile.isoImage.clear();
+        profile.seedImage.clear();
+        profile.networkEnabled = false;
+        profile.hostSshPort = 0;
+        profile.diskImage = directory.filePath(QStringLiteral("scratch.qcow2"));
+        const auto vars = directory.filePath(QStringLiteral("scratch-vars.fd"));
+        QVERIFY(QFile::copy(profile.uefiVars, vars));
+        QVERIFY(QFile::setPermissions(vars, QFile::ReadOwner | QFile::WriteOwner));
+        profile.uefiVars = vars;
+        QCOMPARE(QProcess::execute(vmImageTool(profile),
+                                   {"create", "-f", "qcow2", profile.diskImage, "1G"}), 0);
+        RuntimeCheck runtime;
+        QSignalSpy done(&runtime, &RuntimeCheck::finished);
+        runtime.start(profile);
+        QVERIFY(done.wait(20000));
+        const auto result = done.first().first().toJsonObject();
+        QVERIFY2(result.value("ok").toBool(), qPrintable(QString::fromUtf8(QJsonDocument(result).toJson())));
+        VmSession vm;
+        vm.start(profile);
+        QTRY_VERIFY_WITH_TIMEOUT(vm.canExecute(QStringLiteral("stop")) || vm.state() == VmSession::State::Error, 20000);
+        QVERIFY2(vm.canExecute(QStringLiteral("stop")), qPrintable(vm.log()));
+        QTRY_VERIFY(vm.consolePort() != 0);
+        auto other = profile;
+        other.diskImage = directory.filePath(QStringLiteral("second.qcow2"));
+        QCOMPARE(QProcess::execute(vmImageTool(other), {"create", "-f", "qcow2", other.diskImage, "1G"}), 0);
+        VmSession collision;
+        collision.start(other);
+        QVERIFY(collision.lastError().contains(QStringLiteral("VARS")));
+        vm.setPaused(true);
+        QTRY_COMPARE(vm.state(), VmSession::State::Paused);
+        vm.forceStop();
+        QTRY_COMPARE(vm.state(), VmSession::State::Stopped);
     }
 
     void realQemuMaintainsIndependentSessions()

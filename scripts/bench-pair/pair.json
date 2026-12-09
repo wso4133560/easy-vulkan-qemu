@@ -1,0 +1,1 @@
+{"file_format_version":"1.2.0","layer":{"name":"VK_LAYER_LOCAL_pair_present","type":"GLOBAL","library_path":".\\present-timing.dll","api_version":"1.1.0","implementation_version":"1","description":"vkQuake matched present timing"}}

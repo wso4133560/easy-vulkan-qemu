@@ -197,6 +197,7 @@ void VmSession::finish(State state)
         QFile::remove(m_newDiskPath);
         m_newDiskPath.clear();
     }
+    m_varsLock.reset();
     m_diskLock.reset();
     m_finishing = false;
     setState(state);
@@ -257,6 +258,16 @@ void VmSession::startMediaPreparation()
         reportError(QStringLiteral("磁盘正在被其他虚拟机使用，或目录无法写入。"));
         finish(State::Error);
         return;
+    }
+    if (m_profile.venusEnabled) {
+        const QString vars = QFileInfo(m_profile.uefiVars).canonicalFilePath();
+        m_varsLock = std::make_unique<QLockFile>(vars + QStringLiteral(".vm-lock"));
+        m_varsLock->setStaleLockTime(0);
+        if (vars.isEmpty() || !m_varsLock->tryLock()) {
+            reportError(QStringLiteral("UEFI VARS 正被使用，或其目录无法写入。"));
+            finish(State::Error);
+            return;
+        }
     }
     QStringList arguments;
     if (info.exists()) {

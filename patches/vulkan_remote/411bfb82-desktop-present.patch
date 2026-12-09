@@ -1,0 +1,1303 @@
+diff --git a/client/desktop_present.cpp b/client/desktop_present.cpp
+new file mode 100644
+--- /dev/null
++++ b/client/desktop_present.cpp
+@@ -0,0 +1,175 @@
++#include "desktop_present.hpp"
++#include <windows.h>
++#include <cstdio>
++#include <cinttypes>
++
++namespace remoting {
++bool DesktopClient::open(RemoteInstance* instance) {
++    const uint32_t local = desktop_slot_bytes(instance->readback.size());
++    if (local <= kDesktopHeader) {
++        fprintf(stderr, "desktop: primary IVSHMEM mapping unavailable or too small\n");
++        return false;
++    }
++    Writer w;
++    w.u32(kDesktopVersion);
++    w.u32(local);
++    std::vector<char> reply;
++    if (!instance->connection.round_trip(kOpenDesktop, w, &reply)) return false;
++    Reader r(reply.data(), reply.size());
++    r.u32();
++    slot_bytes = r.u32();
++    if (!r.ok() || r.remaining() || slot_bytes > local || slot_bytes <= kDesktopHeader) return false;
++    region = instance->readback.region(kDesktopOffset, slot_bytes * kDesktopSlots);
++    if (!region) return false;
++    worker = std::thread(&DesktopClient::run, this);
++    fprintf(stderr, "desktop: primary BAR slots=%u bytes_per_slot=%u\n", kDesktopSlots, slot_bytes);
++    return true;
++}
++DesktopClient::~DesktopClient() {
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        stopping = true;
++        cv.notify_one();
++    }
++    if (worker.joinable()) worker.join();
++    for (const auto& [id, s] : surfaces) {
++        HWND hwnd = reinterpret_cast<HWND>(s.hwnd);
++        if (GetPropW(hwnd, s.property.c_str()) == this) RemovePropW(hwnd, s.property.c_str());
++    }
++}
++bool DesktopClient::bind(uint64_t id, uintptr_t window) {
++    std::lock_guard<std::mutex> lock(mutex);
++    HWND hwnd = reinterpret_cast<HWND>(window);
++    DWORD owner = 0;
++    GetWindowThreadProcessId(hwnd, &owner);
++    if (owner != GetCurrentProcessId()) return false;
++    const auto property = L"EasyVulkan.Surface." + std::to_wstring(reinterpret_cast<uintptr_t>(this)) +
++                          L"." + std::to_wstring(id);
++    if (!SetPropW(hwnd, property.c_str(), this)) return false;
++    surfaces.emplace(id, Surface{window, property});
++    return true;
++}
++bool DesktopClient::current(uint64_t id) {
++    // Caller holds mutex. A same-process recycled HWND has no matching marker.
++    auto it = surfaces.find(id);
++    return it != surfaces.end() &&
++           GetPropW(reinterpret_cast<HWND>(it->second.hwnd), it->second.property.c_str()) == this;
++}
++void DesktopClient::add(uint64_t chain, uint64_t surface, uintptr_t hwnd, VkExtent2D extent) {
++    std::lock_guard<std::mutex> paint(paint_mutex);
++    std::lock_guard<std::mutex> lock(mutex);
++    // Keep retired swapchains until DestroySwapchain: they may still present.
++    targets[chain] = {surface, hwnd, extent};
++}
++void DesktopClient::remove(uint64_t chain) {
++    std::lock_guard<std::mutex> paint(paint_mutex);
++    std::lock_guard<std::mutex> lock(mutex);
++    targets.erase(chain);
++}
++void DesktopClient::remove_surface(uint64_t surface) {
++    std::lock_guard<std::mutex> paint(paint_mutex);
++    std::lock_guard<std::mutex> lock(mutex);
++    auto binding = surfaces.find(surface);
++    if (binding != surfaces.end()) {
++        if (current(surface)) RemovePropW(reinterpret_cast<HWND>(binding->second.hwnd), binding->second.property.c_str());
++        surfaces.erase(binding);
++    }
++    for (auto it = targets.begin(); it != targets.end(); ) {
++        if (it->second.surface == surface) it = targets.erase(it);
++        else ++it;
++    }
++}
++void DesktopClient::notify() {
++    std::lock_guard<std::mutex> lock(mutex);
++    pending = true;
++    cv.notify_one();
++}
++VkResult DesktopClient::window_state(uint64_t chain) {
++    std::lock_guard<std::mutex> lock(mutex);
++    const auto it = targets.find(chain);
++    if (it == targets.end()) return VK_SUCCESS;
++    RECT rect{};
++    HWND hwnd = reinterpret_cast<HWND>(it->second.hwnd);
++    if (!current(it->second.surface) || !GetClientRect(hwnd, &rect)) return VK_ERROR_SURFACE_LOST_KHR;
++    return uint32_t(rect.right) == it->second.extent.width &&
++           uint32_t(rect.bottom) == it->second.extent.height ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
++}
++void DesktopClient::run() {
++    for (;;) {
++        {
++            std::unique_lock<std::mutex> lock(mutex);
++            if (targets.empty()) cv.wait(lock, [this] { return stopping || pending; });
++            else cv.wait_for(lock, std::chrono::milliseconds(2), [this] { return stopping || pending; });
++            if (stopping) return;
++            pending = false;
++        }
++        struct Held { char* slot{}; DesktopFrame frame{}; };
++        Held held[kDesktopSlots]{};
++        for (unsigned i = 0; i < kDesktopSlots; ++i) {
++            char* p = region + i * slot_bytes;
++            if (desktop_cas(p, DesktopReady, DesktopReading)) {
++                held[i].slot = p;
++                memcpy(&held[i].frame, p + 8, sizeof(DesktopFrame));
++            }
++        }
++        if (held[0].slot && held[1].slot && held[0].frame.swapchain == held[1].frame.swapchain) {
++            auto& older = held[held[0].frame.sequence > held[1].frame.sequence ? 1 : 0];
++            ring_store(older.slot, DesktopFree);
++            older.slot = nullptr;
++        }
++        for (const auto& h : held) {
++            if (!h.slot) continue;
++            draw(h.frame, h.slot + kDesktopHeader);
++            ring_store(h.slot, DesktopFree);
++        }
++    }
++}
++void DesktopClient::draw(const DesktopFrame& f, const char* pixels) {
++    if (!desktop_fits(f.width, f.height, slot_bytes) || f.stride != f.width * 4 ||
++        !desktop_format(VkFormat(f.format))) return;
++    std::lock_guard<std::mutex> paint(paint_mutex);
++    HWND hwnd;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        auto it = targets.find(f.swapchain);
++        if (it == targets.end() || !current(it->second.surface) || f.sequence <= surfaces.at(it->second.surface).last ||
++            it->second.extent.width != f.width || it->second.extent.height != f.height) return;
++        surfaces.at(it->second.surface).last = f.sequence;
++        hwnd = reinterpret_cast<HWND>(it->second.hwnd);
++    }
++    DWORD owner = 0;
++    GetWindowThreadProcessId(hwnd, &owner);
++    RECT rect{};
++    if (owner != GetCurrentProcessId() || !GetClientRect(hwnd, &rect) ||
++        rect.right <= 0 || rect.bottom <= 0 || IsIconic(hwnd)) return;
++    if (!desktop_bgra(VkFormat(f.format))) {
++        const size_t size = size_t(f.stride) * f.height;
++        converted.resize(size);
++        for (size_t i = 0; i < size; i += 4) {
++            uint32_t source;
++            memcpy(&source, pixels + i, sizeof(source));
++            const auto dib = desktop_dib_pixel(source, VkFormat(f.format));
++            memcpy(converted.data() + i, &dib, sizeof(dib));
++        }
++        pixels = converted.data();
++    }
++    BITMAPINFO bitmap{};
++    bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++    bitmap.bmiHeader.biWidth = LONG(f.width);
++    bitmap.bmiHeader.biHeight = -LONG(f.height);
++    bitmap.bmiHeader.biPlanes = 1;
++    bitmap.bmiHeader.biBitCount = 32;
++    bitmap.bmiHeader.biCompression = BI_RGB;
++    HDC dc = GetDC(hwnd);
++    if (!dc) return;
++    int lines = StretchDIBits(dc, 0, 0, rect.right, rect.bottom, 0, 0, f.width, f.height,
++                              pixels, &bitmap, DIB_RGB_COLORS, SRCCOPY);
++    GdiFlush();
++    ReleaseDC(hwnd, dc);
++    if (lines && lines != GDI_ERROR) {
++        static bool stats = std::getenv("VK_REMOTING_DESKTOP_STATS") != nullptr;
++        if (stats) fprintf(stderr, "DESKTOP_BLIT seq=%" PRIu64 " chain=%" PRIu64 " width=%u height=%u\n",
++                           f.sequence, f.swapchain, f.width, f.height);
++    }
++}
++} // namespace remoting
+diff --git a/client/desktop_present.hpp b/client/desktop_present.hpp
+new file mode 100644
+--- /dev/null
++++ b/client/desktop_present.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++#include "remote_objects.hpp"
++#include "../common/desktop_present.hpp"
++
++namespace remoting {
++class DesktopClient {
++    struct Target { uint64_t surface; uintptr_t hwnd; VkExtent2D extent; };
++    // Window destruction/reuse waits for a current blit. Presentation and
++    // frame notifications only take the short-lived state lock.
++    std::mutex paint_mutex;
++    std::mutex mutex;
++    std::condition_variable cv;
++    std::thread worker;
++    bool stopping = false, pending = false;
++    char* region = nullptr;
++    uint32_t slot_bytes = 0;
++    std::unordered_map<uint64_t, Target> targets;
++    struct Surface { uintptr_t hwnd; std::wstring property; uint64_t last = 0; };
++    std::unordered_map<uint64_t, Surface> surfaces;
++    std::vector<char> converted;
++    void run();
++    void draw(const DesktopFrame& frame, const char* pixels);
++public:
++    bool open(RemoteInstance* instance);
++    ~DesktopClient();
++    bool bind(uint64_t surface, uintptr_t hwnd);
++    bool current(uint64_t surface);
++    void add(uint64_t chain, uint64_t surface, uintptr_t hwnd, VkExtent2D extent);
++    void remove(uint64_t chain);
++    void remove_surface(uint64_t surface);
++    void notify();
++    VkResult window_state(uint64_t chain);
++};
++} // namespace remoting
+diff --git a/client/icd.cpp b/client/icd.cpp
+--- a/client/icd.cpp
++++ b/client/icd.cpp
+@@ -35,6 +35,9 @@
+ #include <vulkan/vk_layer.h>
+ #include <vulkan/vulkan.h>
+ 
++#if defined(_WIN32)
++#include "desktop_present.hpp"
++#endif
+ #include "entry_table.hpp"
+ #include "extension_contract.hpp"
+ #include "marshal.hpp"
+@@ -268,6 +271,17 @@
+         }
+     }
+ 
++#if defined(_WIN32)
++    if (const char* mode = std::getenv("VK_REMOTING_DESKTOP_PRESENT"); mode && !strcmp(mode, "1")) {
++        instance->desktop = std::make_shared<remoting::DesktopClient>();
++        if (!instance->desktop->open(instance)) {
++            fprintf(stderr, "desktop: selected guest desktop path is unavailable\n");
++            instance->connection.shutdown();
++            delete instance;
++            return VK_ERROR_INITIALIZATION_FAILED;
++        }
++    }
++#endif
+     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+         instance->enabled_extensions.insert(pCreateInfo->ppEnabledExtensionNames[i]);
+     }
+@@ -278,6 +292,9 @@
+ VKAPI_ATTR void VKAPI_CALL DestroyInstance(VkInstance handle, const VkAllocationCallbacks*) {
+     if (handle == VK_NULL_HANDLE) return;
+     RemoteInstance* instance = to_instance(handle);
++#if defined(_WIN32)
++    instance->desktop.reset();
++#endif
+     instance->connection.shutdown();
+     for (auto* device : instance->physical_devices) delete device;
+     delete instance;
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -128,6 +128,7 @@
+     uint32_t negotiated_api_version = VK_API_VERSION_1_0;
+     uint32_t capabilities = 0;
+ #if defined(_WIN32)
++    std::shared_ptr<class DesktopClient> desktop;
+     std::mutex surface_input_mutex;
+     std::unordered_map<uint64_t, uintptr_t> surface_windows;
+     std::unordered_map<uint64_t, uint32_t> surface_mouse_buttons;
+diff --git a/client/shared_readback.cpp b/client/shared_readback.cpp
+--- a/client/shared_readback.cpp
++++ b/client/shared_readback.cpp
+@@ -91,7 +91,7 @@
+         return value && std::strcmp(value, "1") == 0;
+     };
+     if (!enabled("VK_REMOTING_IVSHMEM") && !enabled("VK_REMOTING_COMMAND_RING") &&
+-        !enabled("VK_REMOTING_DIRECT_MAP")) return;
++        !enabled("VK_REMOTING_DIRECT_MAP") && !enabled("VK_REMOTING_DESKTOP_PRESENT")) return;
+ #if defined(_WIN32)
+     const GUID guid = {0xdf576976,0x569d,0x4672,{0x95,0xa0,0xf5,0x7e,0x4e,0xa0,0xb2,0x10}};
+     HDEVINFO set = SetupDiGetClassDevsA(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+diff --git a/client/shared_readback.hpp b/client/shared_readback.hpp
+--- a/client/shared_readback.hpp
++++ b/client/shared_readback.hpp
+@@ -14,6 +14,7 @@
+     void negotiate(Connection& connection);
+     bool negotiate_fused(Connection& connection);
+     bool completion = false;
++    size_t size() const { return mapped_length; }
+     char* region(uint32_t offset, uint32_t length) const {
+         if (!mapped_base || offset > mapped_length || length > mapped_length - offset)
+             return nullptr;
+diff --git a/client/wsi.cpp b/client/wsi.cpp
+--- a/client/wsi.cpp
++++ b/client/wsi.cpp
+@@ -38,6 +38,9 @@
+ 
+ #include "acquire.hpp"
+ #include <cinttypes>
++#if defined(_WIN32)
++#include "desktop_present.hpp"
++#endif
+ #include "entry_table.hpp"
+ #include "marshal.hpp"
+ #include "remote_objects.hpp"
+@@ -265,6 +268,7 @@
+ }
+ 
+ void poll_window_events(RemoteInstance* instance, uint64_t surface_id) {
++    if (instance->desktop) return;
+     uintptr_t hwnd_value = 0;
+     {
+         std::lock_guard<std::mutex> lock(instance->surface_input_mutex);
+@@ -395,7 +399,15 @@
+     *pSurface = handle_from_id<VkSurfaceKHR>(id);
+     {
+         std::lock_guard<std::mutex> lock(instance->surface_input_mutex);
+-        instance->surface_windows[id] = reinterpret_cast<uintptr_t>(pCreateInfo->hwnd);
++        const auto window = reinterpret_cast<uintptr_t>(pCreateInfo->hwnd);
++        if (instance->desktop && !instance->desktop->bind(id, window)) {
++            Writer destroy;
++            destroy.handle(id);
++            instance->connection.send_oneway(Opcode::vkDestroySurfaceKHR, destroy);
++            *pSurface = VK_NULL_HANDLE;
++            return VK_ERROR_SURFACE_LOST_KHR;
++        }
++        instance->surface_windows[id] = window;
+     }
+     return VK_SUCCESS;
+ }
+@@ -425,6 +437,7 @@
+ #if defined(_WIN32)
+     {
+         std::lock_guard<std::mutex> lock(instance->surface_input_mutex);
++        if (instance->desktop) instance->desktop->remove_surface(id);
+         instance->surface_windows.erase(id);
+         instance->surface_mouse_buttons.erase(id);
+         instance->surface_mouse_positions.erase(id);
+@@ -497,6 +510,17 @@
+     std::vector<char> raw;
+     if (!reader.bytes(&raw) || raw.size() != sizeof(*pCapabilities)) return VK_ERROR_SURFACE_LOST_KHR;
+     memcpy(pCapabilities, raw.data(), sizeof(*pCapabilities));
++#if defined(_WIN32)
++    if (result == VK_SUCCESS && device->instance->desktop) {
++        std::lock_guard<std::mutex> lock(device->instance->surface_input_mutex);
++        auto it = device->instance->surface_windows.find(id_from_handle(surface));
++        RECT rect{};
++        if (it == device->instance->surface_windows.end() ||
++            !GetClientRect(reinterpret_cast<HWND>(it->second), &rect)) return VK_ERROR_SURFACE_LOST_KHR;
++        pCapabilities->currentExtent = {uint32_t(rect.right), uint32_t(rect.bottom)};
++        pCapabilities->maxImageArrayLayers = 1;
++    }
++#endif
+     return result;
+ }
+ 
+@@ -599,6 +623,16 @@
+     if (!r.ok()) return VK_ERROR_DEVICE_LOST;
+     if (result == VK_SUCCESS) {
+         *pSwapchain = handle_from_id<VkSwapchainKHR>(id);
++#if defined(_WIN32)
++        if (device->instance->desktop) {
++            const auto sid = id_from_handle(pCreateInfo->surface);
++            std::lock_guard<std::mutex> lock(device->instance->surface_input_mutex);
++            const auto window = device->instance->surface_windows.find(sid);
++            if (window != device->instance->surface_windows.end())
++                device->instance->desktop->add(id,
++                    sid, window->second, pCreateInfo->imageExtent);
++        }
++#endif
+     }
+     return result;
+ }
+@@ -608,6 +642,9 @@
+     if (swapchain == VK_NULL_HANDLE) return;
+     RemoteDevice* device = to_device(handle);
+     const uint64_t id = id_from_handle(swapchain);
++#if defined(_WIN32)
++    if (device->instance->desktop) device->instance->desktop->remove(id);
++#endif
+     Writer request;
+     request.handle(device->remote_id);
+     request.handle(id);
+@@ -774,11 +811,26 @@
+     Reader r = payload_reader(reply);
+     const VkResult result = static_cast<VkResult>(r.i32());
+     const uint32_t count = r.u32();
++    if (count != pPresentInfo->swapchainCount || count > r.remaining() / sizeof(int32_t))
++        return VK_ERROR_DEVICE_LOST;
++    VkResult presented = result;
+     for (uint32_t i = 0; i < count; ++i) {
+-        const VkResult per_swapchain = static_cast<VkResult>(r.i32());
++        VkResult per_swapchain = static_cast<VkResult>(r.i32());
++#if defined(_WIN32)
++        if (device->instance->desktop && per_swapchain == VK_SUCCESS) {
++            per_swapchain = device->instance->desktop->window_state(id_from_handle(pPresentInfo->pSwapchains[i]));
++            if (presented == VK_SUCCESS || (presented == VK_SUBOPTIMAL_KHR && per_swapchain < 0) ||
++                (presented == VK_ERROR_OUT_OF_DATE_KHR && per_swapchain == VK_ERROR_SURFACE_LOST_KHR))
++                presented = per_swapchain;
++        }
++#endif
+         if (pPresentInfo->pResults) pPresentInfo->pResults[i] = per_swapchain;
+     }
+ #if defined(_WIN32)
++    if (device->instance->desktop) {
++        device->instance->desktop->notify();
++        return r.ok() ? presented : VK_ERROR_DEVICE_LOST;
++    }
+     std::vector<uint64_t> surfaces;
+     {
+         std::lock_guard<std::mutex> lock(device->instance->surface_input_mutex);
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,6 +20,9 @@
+ endif()
+ 
+ enable_testing()
++add_executable(vulkan_remoting_test_desktop_slots tests/test_desktop_slots.cpp)
++target_link_libraries(vulkan_remoting_test_desktop_slots PRIVATE vulkan_remoting_wire Vulkan::Headers Threads::Threads)
++add_test(NAME desktop_slots COMMAND vulkan_remoting_test_desktop_slots)
+ 
+ find_package(Vulkan REQUIRED)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+@@ -95,6 +98,7 @@
+     server/handlers_command.cpp
+     server/inline_result.cpp
+     server/command_ring.cpp
++    server/desktop_present.cpp
+     server/handlers_wsi.cpp
+     server/own_window_input.cpp
+     $<IF:$<BOOL:${WIN32}>,server/own_window_win32.cpp,server/own_window.cpp>
+@@ -139,7 +143,8 @@
+     # The client speaks Winsock instead of BSD sockets on Windows (see
+     # common/wire.cpp); ws2_32 is where WSAStartup/getaddrinfo/socket/etc.
+     # live there.
+-    target_link_libraries(vulkan_remoting_icd PRIVATE ws2_32 setupapi)
++    target_sources(vulkan_remoting_icd PRIVATE client/desktop_present.cpp)
++    target_link_libraries(vulkan_remoting_icd PRIVATE ws2_32 setupapi gdi32 user32)
+     # VK_USE_PLATFORM_WIN32_KHR itself is not defined here: client/icd.cpp and
+     # client/wsi.cpp already define it themselves under #if defined(_WIN32),
+     # the same way they define VK_USE_PLATFORM_WAYLAND_KHR for a Linux build,
+diff --git a/common/desktop_present.hpp b/common/desktop_present.hpp
+new file mode 100644
+--- /dev/null
++++ b/common/desktop_present.hpp
+@@ -0,0 +1,67 @@
++#pragma once
++#include "command_ring.hpp"
++#include <vulkan/vulkan.h>
++#include <cstdint>
++#include <initializer_list>
++#include <cstring>
++
++namespace remoting {
++constexpr Opcode kOpenDesktop = static_cast<Opcode>(0x45565410);
++constexpr uint32_t kDesktopVersion = 1;
++constexpr uint32_t kDesktopOffset = (4u << 20) + (64u << 10);
++constexpr unsigned kDesktopSlots = 2;
++constexpr uint32_t kDesktopHeader = 64;
++enum DesktopSlotState : uint32_t { DesktopFree, DesktopWriting, DesktopReady, DesktopReading };
++struct DesktopFrame {
++    uint64_t sequence, swapchain;
++    uint32_t width, height, stride, format;
++};
++static_assert(sizeof(DesktopFrame) <= kDesktopHeader - 8);
++inline uint32_t desktop_slot_bytes(size_t mapped) {
++    if (mapped <= kDesktopOffset) return 0;
++    return uint32_t((mapped - kDesktopOffset) / kDesktopSlots) & ~63u;
++}
++inline bool desktop_cas(char* p, uint32_t old, uint32_t value) {
++#if defined(_MSC_VER)
++    return uint32_t(_InterlockedCompareExchange(reinterpret_cast<volatile long*>(p), value, old)) == old;
++#else
++    return __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(p), &old, value, false,
++                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++#endif
++}
++inline bool desktop_bgra(VkFormat f) {
++    return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
++}
++inline bool desktop_packed10(VkFormat f) {
++    return f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
++}
++inline bool desktop_format(VkFormat f) {
++    return desktop_bgra(f) || desktop_packed10(f) || f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB;
++}
++// Input is a packed little-endian swapchain texel. Output is the byte order
++// of a BI_RGB 32-bit top-down DIB. Round normalized 10-bit channels to 8-bit.
++inline uint32_t desktop_dib_pixel(uint32_t x, VkFormat format) {
++    if (desktop_bgra(format)) return x;
++    if (desktop_packed10(format)) {
++        auto to8 = [](uint32_t n) { return ((n & 1023u) * 255u + 511u) / 1023u; };
++        const uint32_t low = to8(x), green = to8(x >> 10), high = to8(x >> 20);
++        const bool red_low = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++        return 0xff000000u | (red_low ? low : high) << 16 | green << 8 | (red_low ? high : low);
++    }
++    return (x & 0xff00ff00u) | (x & 255u) << 16 | (x >> 16 & 255u);
++}
++inline bool desktop_fits(uint32_t width, uint32_t height, uint32_t slot) {
++    return width && height && slot > kDesktopHeader &&
++           width <= ((slot - kDesktopHeader) / 4u) / height;
++}
++inline char* desktop_claim(char* region, uint32_t slot_bytes, uint64_t seq) {
++    // Prefer a free slot. If the client falls behind, overwrite the older
++    // published slot. The reader's CAS excludes overwrite during a GDI blit.
++    for (uint32_t state : {uint32_t(DesktopFree), uint32_t(DesktopReady)})
++        for (unsigned i = 0; i < kDesktopSlots; ++i) {
++            char* p = region + ((seq + i) % kDesktopSlots) * slot_bytes;
++            if (desktop_cas(p, state, DesktopWriting)) return p;
++        }
++    return nullptr;
++}
++} // namespace remoting
+diff --git a/common/shared_readback.hpp b/common/shared_readback.hpp
+--- a/common/shared_readback.hpp
++++ b/common/shared_readback.hpp
+@@ -19,6 +19,6 @@
+ constexpr Opcode kProbeFenceReady = static_cast<Opcode>(0x45565222);
+ constexpr uint32_t kReadbackOffset = 1u << 20;
+ constexpr uint32_t kReadbackSize = 1u << 20;
+-constexpr uint32_t kBarMaxMapping = 8u << 20;
++constexpr uint32_t kBarMaxMapping = 128u << 20;
+ constexpr char kReadbackMagic[] = "EVQBAR01";
+ }
+diff --git a/server/desktop_present.cpp b/server/desktop_present.cpp
+new file mode 100644
+--- /dev/null
++++ b/server/desktop_present.cpp
+@@ -0,0 +1,230 @@
++#include "desktop_present.hpp"
++#include <algorithm>
++#include <system_error>
++
++namespace remoting {
++std::vector<uint32_t> desktop_transfer_families(VkPhysicalDevice physical) {
++    uint32_t count = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
++    std::vector<VkQueueFamilyProperties> families(count);
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
++    std::vector<uint32_t> result;
++    for (uint32_t i = 0; i < count; ++i)
++        if (families[i].queueCount && families[i].queueFlags &
++            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT))
++            result.push_back(i);
++    return result;
++}
++DesktopCapture::~DesktopCapture() {
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        stopping = true;
++        cv.notify_one();
++    }
++    if (worker.joinable()) worker.join();
++    for (auto sem : present_ready) if (sem) vkDestroySemaphore(device, sem, nullptr);
++    if (pool) vkDestroyCommandPool(device, pool, nullptr);
++    if (fence) vkDestroyFence(device, fence, nullptr);
++    if (mapped) vkUnmapMemory(device, memory);
++    if (buffer) vkDestroyBuffer(device, buffer, nullptr);
++    if (memory) vkFreeMemory(device, memory, nullptr);
++}
++
++VkResult DesktopCapture::init(VkDevice d, VkPhysicalDevice pd, VkSwapchainKHR chain,
++                              const VkSwapchainCreateInfoKHR& info) {
++    device = d;
++    physical = pd;
++    extent = info.imageExtent;
++    format = info.imageFormat;
++    uint32_t count = 0;
++    VkResult r = vkGetSwapchainImagesKHR(d, chain, &count, nullptr);
++    if (r != VK_SUCCESS) return r;
++    images.resize(count);
++    r = vkGetSwapchainImagesKHR(d, chain, &count, images.data());
++    if (r != VK_SUCCESS) return r;
++
++    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++    bi.size = VkDeviceSize(extent.width) * extent.height * 4;
++    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++    const auto families = desktop_transfer_families(pd);
++    if (families.size() > 1) {
++        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
++        bi.queueFamilyIndexCount = uint32_t(families.size());
++        bi.pQueueFamilyIndices = families.data();
++    }
++    r = vkCreateBuffer(d, &bi, nullptr, &buffer);
++    if (r != VK_SUCCESS) return r;
++    VkMemoryRequirements requirements{};
++    vkGetBufferMemoryRequirements(d, buffer, &requirements);
++    VkPhysicalDeviceMemoryProperties props{};
++    vkGetPhysicalDeviceMemoryProperties(pd, &props);
++    int best = -1;
++    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    ai.allocationSize = requirements.size;
++    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
++        const auto flags = props.memoryTypes[i].propertyFlags;
++        if (!(requirements.memoryTypeBits & (1u << i)) || !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
++        int score = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? 2 : 0) +
++                    (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ? 1 : 0);
++        if (score > best) {
++            best = score;
++            ai.memoryTypeIndex = i;
++            coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
++        }
++    }
++    if (best < 0) return VK_ERROR_FEATURE_NOT_PRESENT;
++    r = vkAllocateMemory(d, &ai, nullptr, &memory);
++    if (r != VK_SUCCESS) return r;
++    r = vkBindBufferMemory(d, buffer, memory, 0);
++    if (r != VK_SUCCESS) return r;
++    r = vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
++    if (r != VK_SUCCESS) return r;
++    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    r = vkCreateFence(d, &fi, nullptr, &fence);
++    if (r != VK_SUCCESS) return r;
++    present_ready.resize(images.size());
++    VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++    for (auto& sem : present_ready) {
++        r = vkCreateSemaphore(d, &si, nullptr, &sem);
++        if (r != VK_SUCCESS) return r;
++    }
++    try { worker = std::thread(&DesktopCapture::run, this); }
++    catch (const std::system_error&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
++    return VK_SUCCESS;
++}
++
++VkResult DesktopCapture::copy(VkQueue queue, uint32_t queue_family, uint32_t index,
++                              uint32_t wait_count, const VkSemaphore* waits) {
++    if (busy.load(std::memory_order_acquire)) return VK_NOT_READY;
++    if (index >= images.size()) return VK_ERROR_OUT_OF_DATE_KHR;
++    VkResult r;
++    if (family != queue_family) {
++        const auto families = desktop_transfer_families(physical);
++        if (std::find(families.begin(), families.end(), queue_family) == families.end())
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++        // The previous capture fence was waited before the call returned.
++        if (pool) vkDestroyCommandPool(device, pool, nullptr);
++        pool = VK_NULL_HANDLE;
++        command = VK_NULL_HANDLE;
++        family = UINT32_MAX;
++        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++        pi.queueFamilyIndex = queue_family;
++        r = vkCreateCommandPool(device, &pi, nullptr, &pool);
++        if (r != VK_SUCCESS) return r;
++        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++        ai.commandPool = pool;
++        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        ai.commandBufferCount = 1;
++        r = vkAllocateCommandBuffers(device, &ai, &command);
++        if (r != VK_SUCCESS) return r;
++        family = queue_family;
++    }
++    r = vkResetCommandPool(device, pool, 0);
++    if (r != VK_SUCCESS) return r;
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    r = vkBeginCommandBuffer(command, &begin);
++    if (r != VK_SUCCESS) return r;
++    VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    image.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    image.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    image.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    image.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    image.srcQueueFamilyIndex = image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    image.image = images[index];
++    image.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &image);
++    VkBufferImageCopy copy{};
++    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    copy.imageExtent = {extent.width, extent.height, 1};
++    vkCmdCopyImageToBuffer(command, image.image, image.newLayout, buffer, 1, &copy);
++    std::swap(image.oldLayout, image.newLayout);
++    image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    image.dstAccessMask = 0;
++    VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
++    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    host.buffer = buffer;
++    host.size = VK_WHOLE_SIZE;
++    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++        0, 0, nullptr, 1, &host, 1, &image);
++    r = vkEndCommandBuffer(command);
++    if (r != VK_SUCCESS) return r;
++    r = vkResetFences(device, 1, &fence);
++    if (r != VK_SUCCESS) return r;
++    std::vector<VkPipelineStageFlags> stages(wait_count, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++    submit.waitSemaphoreCount = wait_count;
++    submit.pWaitSemaphores = waits;
++    submit.pWaitDstStageMask = stages.data();
++    submit.commandBufferCount = 1;
++    submit.pCommandBuffers = &command;
++    submit.signalSemaphoreCount = 1;
++    submit.pSignalSemaphores = &present_ready[index];
++    r = vkQueueSubmit(queue, 1, &submit, fence);
++    if (r == VK_SUCCESS) busy.store(true, std::memory_order_release);
++    return r;
++}
++
++void DesktopCapture::finish(char* dest, DesktopFrame completed, bool display) {
++    std::lock_guard<std::mutex> lock(mutex);
++    slot = dest;
++    frame = completed;
++    publish = display;
++    cv.notify_one();
++}
++void DesktopCapture::run() {
++    std::unique_lock<std::mutex> lock(mutex);
++    for (;;) {
++        cv.wait(lock, [&]{ return stopping || slot; });
++        if (!slot) return;
++        char* dest = slot;
++        const auto captured = frame;
++        const bool display = publish;
++        lock.unlock();
++        // The RPC dispatcher remains available for concurrent host semaphore
++        // signals. No staging reuse or shared publication precedes the fence.
++        VkResult r = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
++        if (r == VK_SUCCESS && display && !coherent) {
++            VkMappedMemoryRange invalidate{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
++            invalidate.memory = memory;
++            invalidate.size = VK_WHOLE_SIZE;
++            r = vkInvalidateMappedMemoryRanges(device, 1, &invalidate);
++        }
++        if (r == VK_SUCCESS && display) {
++            memcpy(dest + 8, &captured, sizeof(captured));
++            memcpy(dest + kDesktopHeader, mapped, size_t(captured.stride) * captured.height);
++        }
++        ring_store(dest, r == VK_SUCCESS && display ? DesktopReady : DesktopFree);
++        lock.lock();
++        slot = nullptr;
++        busy.store(false, std::memory_order_release);
++    }
++}
++
++void ServerDesktop::retire(VkDevice device, std::vector<VkSemaphore> handles) {
++    std::lock_guard<std::mutex> lock(retirement_mutex);
++    retired[device].push_back({++epoch, std::move(handles)});
++}
++uint64_t ServerDesktop::retirement_epoch() {
++    std::lock_guard<std::mutex> lock(retirement_mutex);
++    return epoch;
++}
++size_t ServerDesktop::collect(VkDevice device, uint64_t through) {
++    std::lock_guard<std::mutex> lock(retirement_mutex);
++    const auto it = retired.find(device);
++    if (it == retired.end()) return 0;
++    size_t count = 0;
++    auto& batches = it->second;
++    while (!batches.empty() && batches.front().epoch <= through) {
++        for (auto sem : batches.front().semaphores) vkDestroySemaphore(device, sem, nullptr);
++        count += batches.front().semaphores.size();
++        batches.pop_front();
++    }
++    if (batches.empty()) retired.erase(it);
++    return count;
++}
++} // namespace remoting
+diff --git a/server/desktop_present.hpp b/server/desktop_present.hpp
+new file mode 100644
+--- /dev/null
++++ b/server/desktop_present.hpp
+@@ -0,0 +1,59 @@
++#pragma once
++#include "../common/desktop_present.hpp"
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <deque>
++#include <condition_variable>
++#include <atomic>
++#include <unordered_map>
++#include <vector>
++
++namespace remoting {
++std::vector<uint32_t> desktop_transfer_families(VkPhysicalDevice physical);
++struct DesktopCapture {
++    VkDevice device{};
++    VkPhysicalDevice physical{};
++    VkExtent2D extent{};
++    VkFormat format{};
++    std::vector<VkImage> images;
++    VkBuffer buffer{};
++    VkDeviceMemory memory{};
++    void* mapped = nullptr;
++    bool coherent = false;
++    VkFence fence{};
++    VkCommandPool pool{};
++    VkCommandBuffer command{};
++    uint32_t family = UINT32_MAX;
++    std::vector<VkSemaphore> present_ready;
++    std::atomic<bool> busy{false};
++    std::thread worker;
++    std::mutex mutex;
++    std::condition_variable cv;
++    DesktopFrame frame{};
++    char* slot = nullptr;
++    bool publish = false, stopping = false;
++    void finish(char* slot, DesktopFrame frame, bool publish);
++    void run();
++    ~DesktopCapture();
++    VkResult init(VkDevice d, VkPhysicalDevice pd, VkSwapchainKHR chain,
++                  const VkSwapchainCreateInfoKHR& info);
++    VkResult copy(VkQueue queue, uint32_t queue_family, uint32_t index,
++                  uint32_t wait_count, const VkSemaphore* waits);
++};
++struct ServerDesktop {
++    char* region = nullptr;
++    uint32_t slot_bytes = 0;
++    uint64_t sequence = 0, batches = 0;
++    struct Retired { uint64_t epoch; std::vector<VkSemaphore> semaphores; };
++    std::mutex retirement_mutex;
++    uint64_t epoch = 0;
++    std::unordered_map<VkDevice, std::deque<Retired>> retired;
++    void retire(VkDevice device, std::vector<VkSemaphore> handles);
++    uint64_t retirement_epoch();
++    size_t collect(VkDevice device, uint64_t through = UINT64_MAX);
++    std::unordered_map<VkQueue, uint32_t> families;
++    std::unordered_map<uint64_t, std::shared_ptr<DesktopCapture>> chains;
++
++};
++} // namespace remoting
+diff --git a/server/handlers_device.cpp b/server/handlers_device.cpp
+--- a/server/handlers_device.cpp
++++ b/server/handlers_device.cpp
+@@ -85,12 +85,13 @@
+     }
+     VkQueue queue = VK_NULL_HANDLE;
+     vkGetDeviceQueue(device, family, index, &queue);
++    if (queue && c.tables.desktop.region) c.tables.desktop.families[queue] = family;
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.handle(c.tables.queues.add_unique(queue, device));
+     c.reply();
+ }
+ 
+-void handle_GetDeviceQueue2(Session& c){VkDevice d=c.tables.devices.get(c.reader.handle());VkDeviceQueueInfo2 info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2};info.flags=c.reader.u32();info.queueFamilyIndex=c.reader.u32();info.queueIndex=c.reader.u32();if(!c.reader.ok()||!d){c.reply_status(Status::DecodeError);return;}auto fn=reinterpret_cast<PFN_vkGetDeviceQueue2>(vkGetDeviceProcAddr(d,"vkGetDeviceQueue2"));if(!fn){c.reply_status(Status::UnsupportedCommand);return;}VkQueue q=VK_NULL_HANDLE;fn(d,&info,&q);c.writer.u32(static_cast<uint32_t>(Status::Ok));c.writer.handle(q?c.tables.queues.add_unique(q, d):0);c.reply();}
++void handle_GetDeviceQueue2(Session& c){VkDevice d=c.tables.devices.get(c.reader.handle());VkDeviceQueueInfo2 info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2};info.flags=c.reader.u32();info.queueFamilyIndex=c.reader.u32();info.queueIndex=c.reader.u32();if(!c.reader.ok()||!d){c.reply_status(Status::DecodeError);return;}auto fn=reinterpret_cast<PFN_vkGetDeviceQueue2>(vkGetDeviceProcAddr(d,"vkGetDeviceQueue2"));if(!fn){c.reply_status(Status::UnsupportedCommand);return;}VkQueue q=VK_NULL_HANDLE;fn(d,&info,&q);if(q && !info.flags && c.tables.desktop.region) c.tables.desktop.families[q] = info.queueFamilyIndex;c.writer.u32(static_cast<uint32_t>(Status::Ok));c.writer.handle(q?c.tables.queues.add_unique(q, d):0);c.reply();}
+ void handle_GetDeviceGroupPeerMemoryFeatures(Session& c){VkDevice d=c.tables.devices.get(c.reader.handle());uint32_t heap=c.reader.u32(),local=c.reader.u32(),remote=c.reader.u32();if(!c.reader.ok()||!d){c.reply_status(Status::DecodeError);return;}auto fn=reinterpret_cast<PFN_vkGetDeviceGroupPeerMemoryFeatures>(vkGetDeviceProcAddr(d,"vkGetDeviceGroupPeerMemoryFeatures"));if(!fn){c.reply_status(Status::UnsupportedCommand);return;}VkPeerMemoryFeatureFlags flags=0;fn(d,heap,local,remote,&flags);c.writer.u32(static_cast<uint32_t>(Status::Ok));c.writer.u32(flags);c.reply();}
+ 
+ void handle_GetSemaphoreCounterValue(Session& c){VkDevice d=c.tables.devices.get(c.reader.handle());VkSemaphore sem=c.tables.semaphore(c.reader.handle());if(!c.reader.ok()||!d||!sem){c.reply_status(Status::DecodeError);return;}auto fn=reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(vkGetDeviceProcAddr(d,"vkGetSemaphoreCounterValue"));if(!fn){c.reply_status(Status::UnsupportedCommand);return;}uint64_t value=0;VkResult result=c.tables.direct.after_gpu(c.tables.direct.sync_fd(),fn(d,sem,&value));c.writer.u32(static_cast<uint32_t>(Status::Ok));c.writer.i32(result);c.writer.u64(value);c.reply();}
+@@ -221,7 +222,8 @@
+         return it->second.handle;
+     };
+     Arena arena;for(uint32_t i=0;i<n&&ok;++i){auto&x=infos[i];x.sType=VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;ok=remoting::read_pnext_chain(c.reader,arena,c.tables,remoting::PNextContext::Submit,&x.pNext);uint32_t wn=c.reader.u32();if(wn>remoting::kMaxArrayElements||!count_fits(c.reader,wn,8)){ok=false;break;}waits[i].resize(wn);for(auto&v:waits[i])v=c.tables.semaphore(c.reader.handle());x.waitSemaphoreCount=wn;x.pWaitSemaphores=waits[i].data();uint32_t bn=c.reader.u32();if(bn>remoting::kMaxArrayElements||!count_fits(c.reader,bn,12)){ok=false;break;}buffers[i].resize(bn);buffer_binds[i].resize(bn);for(uint32_t j=0;j<bn;++j){auto&bi=buffers[i][j];bi.buffer=c.tables.buffer(c.reader.handle());uint32_t kcount=c.reader.u32();if(kcount>remoting::kMaxArrayElements||!count_fits(c.reader,kcount,36)){ok=false;break;}buffer_binds[i][j].resize(kcount);for(auto&b:buffer_binds[i][j]){b.resourceOffset=c.reader.u64();b.size=c.reader.u64();b.memory=sparse_memory(c.reader.handle());b.memoryOffset=c.reader.u64();b.flags=c.reader.u32();}bi.bindCount=kcount;bi.pBinds=buffer_binds[i][j].data();}x.bufferBindCount=bn;x.pBufferBinds=buffers[i].data();uint32_t on=c.reader.u32();if(on>remoting::kMaxArrayElements||!count_fits(c.reader,on,12)){ok=false;break;}opaques[i].resize(on);opaque_binds[i].resize(on);for(uint32_t j=0;j<on;++j){auto&bi=opaques[i][j];bi.image=c.tables.image(c.reader.handle());uint32_t kcount=c.reader.u32();if(kcount>remoting::kMaxArrayElements||!count_fits(c.reader,kcount,36)){ok=false;break;}opaque_binds[i][j].resize(kcount);for(auto&b:opaque_binds[i][j]){b.resourceOffset=c.reader.u64();b.size=c.reader.u64();b.memory=sparse_memory(c.reader.handle());b.memoryOffset=c.reader.u64();b.flags=c.reader.u32();}bi.bindCount=kcount;bi.pBinds=opaque_binds[i][j].data();}x.imageOpaqueBindCount=on;x.pImageOpaqueBinds=opaques[i].data();uint32_t in=c.reader.u32();if(in>remoting::kMaxArrayElements||!count_fits(c.reader,in,12)){ok=false;break;}images[i].resize(in);image_binds[i].resize(in);for(uint32_t j=0;j<in;++j){auto&bi=images[i][j];bi.image=c.tables.image(c.reader.handle());uint32_t kcount=c.reader.u32();if(kcount>remoting::kMaxArrayElements||!count_fits(c.reader,kcount,56)){ok=false;break;}image_binds[i][j].resize(kcount);for(auto&b:image_binds[i][j]){b.subresource.aspectMask=c.reader.u32();b.subresource.mipLevel=c.reader.u32();b.subresource.arrayLayer=c.reader.u32();b.offset.x=c.reader.i32();b.offset.y=c.reader.i32();b.offset.z=c.reader.i32();b.extent.width=c.reader.u32();b.extent.height=c.reader.u32();b.extent.depth=c.reader.u32();b.memory=sparse_memory(c.reader.handle());b.memoryOffset=c.reader.u64();b.flags=c.reader.u32();}bi.bindCount=kcount;bi.pBinds=image_binds[i][j].data();}x.imageBindCount=in;x.pImageBinds=images[i].data();uint32_t sn=c.reader.u32();if(sn>remoting::kMaxArrayElements||!count_fits(c.reader,sn,8)){ok=false;break;}signals[i].resize(sn);for(auto&v:signals[i])v=c.tables.semaphore(c.reader.handle());x.signalSemaphoreCount=sn;x.pSignalSemaphores=signals[i].data();ok=ok&&c.reader.ok();}
+-    if(!ok){c.reply_status(Status::DecodeError);return;}VkResult result=c.tables.direct.cache_access(c.tables.direct.sync_fd(),false) ? vkQueueBindSparse(queue,n,infos.data(),fence) : VK_ERROR_DEVICE_LOST;c.writer.u32(static_cast<uint32_t>(Status::Ok));c.writer.i32(result);c.writer.u32(c.oneway_errors);c.oneway_errors=0;c.reply();
++    if(!ok){c.reply_status(Status::DecodeError);return;}VkResult result=c.tables.direct.cache_access(c.tables.direct.sync_fd(),false) ? vkQueueBindSparse(queue,n,infos.data(),fence) : VK_ERROR_DEVICE_LOST;
++    c.writer.u32(static_cast<uint32_t>(Status::Ok));c.writer.i32(result);c.writer.u32(c.oneway_errors);c.oneway_errors=0;c.reply();
+ }
+ 
+ void handle_QueueWaitIdle(Session& c) {
+@@ -245,6 +247,7 @@
+         return;
+     }
+     const VkResult result = vkDeviceWaitIdle(device);
++    if (result == VK_SUCCESS) c.tables.desktop.collect(device);
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
+     c.writer.u32(c.oneway_errors);
+diff --git a/server/handlers_wsi.cpp b/server/handlers_wsi.cpp
+--- a/server/handlers_wsi.cpp
++++ b/server/handlers_wsi.cpp
+@@ -164,6 +164,30 @@
+ #endif
+ }
+ 
++void handle_OpenDesktop(Session& c) {
++    const auto version = c.reader.u32();
++    const auto offered = c.reader.u32();
++    auto& desktop = c.tables.desktop;
++    const auto bytes = std::min(offered, remoting::desktop_slot_bytes(c.tables.readback.size()));
++    if (!c.request_id || !c.reader.ok() || c.reader.remaining() || version != remoting::kDesktopVersion ||
++        bytes <= remoting::kDesktopHeader || bytes % 64 || desktop.region) {
++        c.reply_status(Status::UnsupportedCommand);
++        return;
++    }
++    desktop.region = c.tables.readback.region(remoting::kDesktopOffset, bytes * remoting::kDesktopSlots);
++    if (!desktop.region) {
++        c.reply_status(Status::UnsupportedCommand);
++        return;
++    }
++    desktop.slot_bytes = bytes;
++    for (unsigned i = 0; i < remoting::kDesktopSlots; ++i)
++        remoting::ring_store(desktop.region + i * bytes, remoting::DesktopFree);
++    c.writer.u32(static_cast<uint32_t>(Status::Ok));
++    c.writer.u32(bytes);
++    c.reply();
++}
++const remoting::HandlerRegistrar open_desktop(remoting::kOpenDesktop, handle_OpenDesktop);
++
+ void handle_CreateWin32SurfaceKHR(Session& c) {
+     const uint64_t hinstance = c.reader.u64();
+     const uint64_t hwnd = c.reader.u64();
+@@ -290,6 +314,10 @@
+     c.reply();
+ }
+ 
++bool desktop_supports_family(VkPhysicalDevice pd, uint32_t family) {
++    auto families = remoting::desktop_transfer_families(pd);
++    return std::find(families.begin(), families.end(), family) != families.end();
++}
+ void handle_GetPhysicalDeviceWin32PresentationSupportKHR(Session& c) {
+     const uint64_t pd_id = c.reader.handle();
+     VkPhysicalDevice physdev = c.server.physical_device_from_id(pd_id);
+@@ -313,6 +341,7 @@
+         wl_display_disconnect(display);
+     }
+ #endif
++    if (supported && c.tables.desktop.region && !desktop_supports_family(physdev, family)) supported = VK_FALSE;
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.u32(supported ? 1 : 0);
+     c.reply();
+@@ -330,6 +359,7 @@
+     }
+     VkBool32 supported = VK_FALSE;
+     const VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(physdev, family, surface, &supported);
++    if (supported && c.tables.desktop.region && !desktop_supports_family(physdev, family)) supported = VK_FALSE;
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
+     c.writer.u32(supported ? 1 : 0);
+@@ -366,6 +396,11 @@
+ 
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
++    if (c.tables.desktop.region) {
++        caps.supportedTransforms &= VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++        caps.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++        caps.supportedCompositeAlpha &= VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++    }
+     remoting::write_SurfaceCapabilitiesKHR(c.writer, caps);
+     c.reply();
+ }
+@@ -387,6 +422,13 @@
+     }
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
++    if (c.tables.desktop.region) {
++        formats.resize(count);
++        formats.erase(std::remove_if(formats.begin(), formats.end(), [](VkSurfaceFormatKHR f) {
++            return !remoting::desktop_format(f.format) || f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++        }), formats.end());
++        count = uint32_t(formats.size());
++    }
+     c.writer.u32(count);
+     for (uint32_t i = 0; i < count; ++i) remoting::write_SurfaceFormatKHR(c.writer, formats[i]);
+     c.reply();
+@@ -423,6 +465,30 @@
+         !remoting::read_SwapchainCreateInfoKHR(c.reader, arena, c.tables, &info)) {
+         c.reply_status(Status::DecodeError);
+         return;
++    }
++    if (c.tables.desktop.region) {
++        auto pd = c.tables.device_physical_devices.at(device);
++        VkSurfaceCapabilitiesKHR caps{};
++        VkResult status = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, info.surface, &caps);
++        if (status == VK_SUCCESS &&
++            (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || info.imageArrayLayers != 1 ||
++             !remoting::desktop_format(info.imageFormat) || info.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
++             info.preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
++             info.compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
++             (info.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))) status = VK_ERROR_FEATURE_NOT_PRESENT;
++        if (status == VK_SUCCESS && !remoting::desktop_fits(info.imageExtent.width, info.imageExtent.height,
++                                                           c.tables.desktop.slot_bytes))
++            status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++        if (status != VK_SUCCESS) {
++            fprintf(stderr, "desktop: unsupported swapchain size=%ux%u format=%d slot=%u result=%d\n",
++                info.imageExtent.width, info.imageExtent.height, int(info.imageFormat), c.tables.desktop.slot_bytes, int(status));
++            c.writer.u32(static_cast<uint32_t>(Status::Ok));
++            c.writer.i32(status);
++            c.writer.handle(0);
++            c.reply();
++            return;
++        }
++        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+     }
+     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+@@ -445,7 +511,21 @@
+     if (result != VK_SUCCESS) {
+         result = vkCreateSwapchainKHR(device, &info, nullptr, &swapchain);
+     }
++    uint64_t chain_id = 0;
++    std::shared_ptr<remoting::DesktopCapture> capture;
++    if (result == VK_SUCCESS && c.tables.desktop.region) {
++        capture = std::make_shared<remoting::DesktopCapture>();
++        result = capture->init(device, c.tables.device_physical_devices.at(device), swapchain, info);
++        if (result != VK_SUCCESS) vkDestroySwapchainKHR(device, swapchain, nullptr);
++    }
+     if (result == VK_SUCCESS) {
++        chain_id = c.tables.swapchains.add(swapchain, device);
++        if (capture) {
++            fprintf(stderr, "desktop: chain=%" PRIu64 " size=%ux%u format=%d stride=%u slot=%u\n",
++                    chain_id, info.imageExtent.width, info.imageExtent.height, int(info.imageFormat),
++                    info.imageExtent.width * 4, c.tables.desktop.slot_bytes);
++            c.tables.desktop.chains.emplace(chain_id, std::move(capture));
++        }
+         c.tables.swapchain_devices[swapchain] = device;
+         c.tables.swapchain_surfaces[swapchain] = info.surface;
+         // Creating against the current surface extent consumes any configure
+@@ -455,7 +535,7 @@
+     }
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
+-    c.writer.handle(result == VK_SUCCESS ? c.tables.swapchains.add(swapchain, device) : 0);
++    c.writer.handle(chain_id);
+     c.reply();
+ }
+ 
+@@ -469,6 +549,13 @@
+         owner == c.tables.swapchain_devices.end() || owner->second != device) {
+         mark_oneway_error(c);
+         return;
++    }
++    auto captured = c.tables.desktop.chains.find(swp_id);
++    if (captured != c.tables.desktop.chains.end()) {
++        // WSI may still own a wait on an image's semaphore after its transfer
++        // fence signals. Keep retired semaphores until device idle/teardown.
++        c.tables.desktop.retire(device, std::move(captured->second->present_ready));
++        c.tables.desktop.chains.erase(captured);
+     }
+     vkDestroySwapchainKHR(device, swapchain, nullptr);
+     c.tables.swapchain_devices.erase(owner);
+@@ -602,10 +689,12 @@
+         c.reply_status(Status::DecodeError);
+         return;
+     }
++    std::vector<uint64_t> chain_ids(swp_count);
+     std::vector<VkSwapchainKHR> swapchains(swp_count);
+     std::vector<uint32_t> indices(swp_count);
+     for (uint32_t i = 0; i < swp_count; ++i) {
+         const uint64_t id = c.reader.handle();
++        chain_ids[i] = id;
+         swapchains[i] = c.tables.swapchain(id);
+         handles_valid = handles_valid && id != 0 && swapchains[i] != VK_NULL_HANDLE;
+         indices[i] = c.reader.u32();
+@@ -625,6 +714,101 @@
+     info.pImageIndices = swp_count ? indices.data() : nullptr;
+     info.pResults = swp_count ? per_swapchain.data() : nullptr;
+ 
++    auto& desktop = c.tables.desktop;
++    if (desktop.region) {
++        // Reserve a worker request ID before consuming application waits.
++        // The connection reader is the only producer of RequestWorkers jobs.
++        if (!c.defer_present) {
++            c.reply_status(Status::DecodeError);
++            return;
++        }
++        std::vector<std::shared_ptr<remoting::DesktopCapture>> captures;
++        captures.reserve(swp_count);
++        for (uint32_t i = 0; i < swp_count; ++i) {
++            const auto it = desktop.chains.find(chain_ids[i]);
++            if (it == desktop.chains.end() || it->second->device != c.tables.queues.owner(queue_id) ||
++                indices[i] >= it->second->images.size()) {
++                c.reply_status(Status::DecodeError);
++                return;
++            }
++            captures.push_back(it->second);
++        }
++        struct Pending {
++            char* slot = nullptr;
++            remoting::DesktopFrame frame{};
++            VkResult captured = VK_SUCCESS;
++        };
++        std::vector<Pending> pending(swp_count);
++        const auto found = desktop.families.find(queue);
++        const auto family = found == desktop.families.end() ? UINT32_MAX : found->second;
++        const auto first = swp_count ? uint32_t(desktop.batches++ % swp_count) : 0;
++        const auto first_sequence = desktop.sequence + 1;
++        desktop.sequence += swp_count;
++        // Both the copy submission and native WSI can block inside a real
++        // driver. Keep them on the queue lane; the control reader remains
++        // available to signals and work on independent queues.
++        const bool scheduled = c.defer_present(reinterpret_cast<uintptr_t>(queue),
++            [queue, family, first, first_sequence, swp_count, region = desktop.region,
++             slot_bytes = desktop.slot_bytes, ids = std::move(chain_ids),
++             swaps = std::move(swapchains), images = std::move(indices), wait = std::move(waits),
++             pending = std::move(pending), captures = std::move(captures), per = std::move(per_swapchain),
++             fd = c.fd, request = c.request_id, reply_mutex = c.reply_mutex]() mutable {
++                for (uint32_t step = 0; step < swp_count; ++step) {
++                    const auto i = uint32_t((uint64_t(first) + step) % swp_count);
++                    auto& source = *captures[i];
++                    if (family == UINT32_MAX) {
++                        pending[i].captured = VK_ERROR_FEATURE_NOT_PRESENT;
++                        continue;
++                    }
++                    if (source.busy.load(std::memory_order_acquire)) continue;
++                    const auto sequence = first_sequence + step;
++                    char* slot = remoting::desktop_claim(region, slot_bytes, sequence);
++                    if (!slot) continue;
++                    const auto copied = source.copy(queue, family, images[i], uint32_t(wait.size()), wait.data());
++                    if (copied != VK_SUCCESS) {
++                        if (copied != VK_NOT_READY) pending[i].captured = copied;
++                        remoting::ring_store(slot, remoting::DesktopFree);
++                        continue;
++                    }
++                    wait.assign(1, source.present_ready[images[i]]);
++                    pending[i].slot = slot;
++                    pending[i].frame = {sequence, ids[i], source.extent.width, source.extent.height,
++                                        source.extent.width * 4, uint32_t(source.format)};
++                }
++                VkPresentInfoKHR native{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
++                native.waitSemaphoreCount = uint32_t(wait.size());
++                native.pWaitSemaphores = wait.data();
++                native.swapchainCount = uint32_t(swaps.size());
++                native.pSwapchains = swaps.data();
++                native.pImageIndices = images.data();
++                native.pResults = per.data();
++                VkResult result = vkQueuePresentKHR(queue, &native);
++                const bool native_presented = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
++                    result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR;
++                for (size_t i = 0; i < pending.size(); ++i) {
++                    if (pending[i].captured != VK_SUCCESS &&
++                        (per[i] == VK_SUCCESS || per[i] == VK_SUBOPTIMAL_KHR)) {
++                        per[i] = pending[i].captured;
++                        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) result = per[i];
++                    }
++                    if (pending[i].slot) {
++                        bool publish = native_presented && (per[i] == VK_SUCCESS || per[i] == VK_SUBOPTIMAL_KHR);
++                        captures[i]->finish(pending[i].slot, pending[i].frame, publish);
++                    }
++                }
++                // The client may destroy the device as soon as it receives this reply.
++                captures.clear();
++                remoting::Writer reply;
++                reply.u32(uint32_t(Status::Ok));
++                reply.i32(result);
++                reply.u32(uint32_t(per.size()));
++                for (auto r : per) reply.i32(r);
++                std::lock_guard<std::mutex> lock(*reply_mutex);
++                remoting::send_message(fd, uint32_t(remoting::Opcode::vkQueuePresentKHR), reply.data(), request);
++            });
++        if (!scheduled) c.reply_status(Status::DecodeError);
++        return;
++    }
+     const VkResult result = vkQueuePresentKHR(queue, &info);
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);
+diff --git a/server/objects.hpp b/server/objects.hpp
+--- a/server/objects.hpp
++++ b/server/objects.hpp
+@@ -25,6 +25,7 @@
+ #include "command_ring.hpp"
+ #include "inline_result.hpp"
+ #include "direct_map.hpp"
++#include "desktop_present.hpp"
+ #include "fence_timing.hpp"
+ 
+ namespace remoting {
+@@ -114,6 +115,7 @@
+     ServerInlineResult inline_results;
+     ServerCommandRing command_ring;
+     DirectArena direct;
++    ServerDesktop desktop;
+     uint32_t capabilities = 0;
+     Table<VkDevice> devices;
+     Table<VkQueue> queues;
+diff --git a/server/session.cpp b/server/session.cpp
+--- a/server/session.cpp
++++ b/server/session.cpp
+@@ -84,6 +84,13 @@
+ bool destroy_device_objects(ObjectTables& t, VkDevice device) {
+     if (device == VK_NULL_HANDLE) return false;
+     vkDeviceWaitIdle(device);
++    t.desktop.collect(device);
++    for (auto it = t.desktop.chains.begin(); it != t.desktop.chains.end(); ) {
++        if (it->second->device == device) it = t.desktop.chains.erase(it);
++        else ++it;
++    }
++    for (uint64_t id = 1; id <= t.queues.size(); ++id)
++        if (t.queues.owned_by(id, device)) t.desktop.families.erase(t.queues.get(id));
+ 
+ #define DESTROY_OWNED(table, destroy_fn)                                      \
+     do {                                                                       \
+@@ -717,13 +724,21 @@
+             if (opcode == remoting::Opcode::vkDeviceWaitIdle) oneway_errors = 0;
+             const uint64_t lane = queue != VK_NULL_HANDLE
+                 ? reinterpret_cast<uintptr_t>(queue) : 0;
++            // A later destruction can retire another batch while this worker
++            // waits. Collect only batches present before this idle request.
++            const auto epoch = device && tables.desktop.region ? tables.desktop.retirement_epoch() : 0;
+             const bool submitted = workers.submit(header.request_id, [
+                 fd, opcode, request_id = header.request_id, queue, device, errors, direct_fd=tables.direct.sync_fd(),
+-                &reply_mutex, &closing
++                &reply_mutex, &closing, &desktop = tables.desktop, epoch
+             ] {
+                 try {
+                     const VkResult result = queue != VK_NULL_HANDLE
+                         ? vkQueueWaitIdle(queue) : vkDeviceWaitIdle(device);
++                    if (epoch && result == VK_SUCCESS) {
++                        const auto reclaimed = desktop.collect(device, epoch);
++                        if (reclaimed && std::getenv("VK_REMOTING_DESKTOP_STATS"))
++                            fprintf(stderr, "DESKTOP_IDLE reclaimed=%zu\n", reclaimed);
++                    }
+                     remoting::Writer writer;
+                     writer.u32(static_cast<uint32_t>(remoting::Status::Ok));
+                     writer.i32(remoting::DirectArena::after_gpu(direct_fd,result));
+@@ -958,6 +973,11 @@
+         remoting::Session session{fd, *this, reader, writer, tables, oneway_errors, opcode,
+                                   header.request_id, &reply_mutex, &closing};
+         session.completions = &completions;
++        if (opcode == remoting::Opcode::vkQueuePresentKHR && tables.desktop.region &&
++            header.request_id && workers.can_reply_inline(header.request_id))
++            session.defer_present = [&](uint64_t lane, std::function<void()> job) {
++                return workers.submit(header.request_id, std::move(job), lane);
++            };
+         watchdog.enter(opcode);
+         handler(session);
+         watchdog.leave();
+diff --git a/server/session.hpp b/server/session.hpp
+--- a/server/session.hpp
++++ b/server/session.hpp
+@@ -27,6 +27,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <functional>
+ #include <cstdio>
+ #include <memory>
+ #include <mutex>
+@@ -158,6 +159,7 @@
+     WaitCompletions* completions = nullptr;
+ 
+     bool capture_reply = false;
++    std::function<bool(uint64_t, std::function<void()>)> defer_present;
+ 
+     void reply() {
+         if (replied) return;
+diff --git a/server/shared_readback.hpp b/server/shared_readback.hpp
+--- a/server/shared_readback.hpp
++++ b/server/shared_readback.hpp
+@@ -58,6 +58,7 @@
+         return false;
+ #endif
+     }
++    size_t size() const { return mapped_length; }
+     char* region(uint32_t offset, uint32_t length) const {
+         if (!base || offset > mapped_length || length > mapped_length - offset) return nullptr;
+         return base + offset;
+diff --git a/tests/test_desktop_slots.cpp b/tests/test_desktop_slots.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_desktop_slots.cpp
+@@ -0,0 +1,57 @@
++#include "../common/desktop_present.hpp"
++#include <atomic>
++#include <cstdio>
++#include <thread>
++
++using namespace remoting;
++
++int main() {
++    if (!desktop_fits(640, 480, desktop_slot_bytes(8u << 20)) ||
++        desktop_fits(1920, 1080, desktop_slot_bytes(8u << 20)) ||
++        !desktop_fits(1920, 1080, desktop_slot_bytes(32u << 20)) ||
++        desktop_fits(UINT32_MAX, UINT32_MAX, UINT32_MAX) ||
++        desktop_fits(0, 1, UINT32_MAX)) return 1;
++    if (desktop_dib_pixel(0xfe332211, VK_FORMAT_R8G8B8A8_SRGB) != 0xfe112233 ||
++        desktop_dib_pixel(0xfe332211, VK_FORMAT_B8G8R8A8_UNORM) != 0xfe332211 ||
++        desktop_dib_pixel(1023u | 512u << 10, VK_FORMAT_A2B10G10R10_UNORM_PACK32) != 0xffff8000 ||
++        desktop_dib_pixel(1023u | 512u << 10, VK_FORMAT_A2R10G10B10_UNORM_PACK32) != 0xff0080ff) return 2;
++    constexpr uint32_t bytes = 1024;
++    alignas(64) char region[bytes * kDesktopSlots]{};
++    for (unsigned i = 0; i < kDesktopSlots; ++i) ring_store(region + i * bytes, DesktopReading);
++    if (desktop_claim(region, bytes, 10)) return 3;
++    for (unsigned i = 0; i < kDesktopSlots; ++i) ring_store(region + i * bytes, DesktopFree);
++    std::atomic<bool> finished{false};
++    unsigned accepted = 0;
++    bool torn = false;
++    std::thread reader([&] {
++        do {
++            for (unsigned i = 0; i < kDesktopSlots; ++i) {
++                char* slot = region + i * bytes;
++                if (!desktop_cas(slot, DesktopReady, DesktopReading)) continue;
++                uint32_t frame;
++                memcpy(&frame, slot + 8, 4);
++                for (unsigned j = kDesktopHeader; j < bytes; j += 4) {
++                    uint32_t actual;
++                    memcpy(&actual, slot + j, 4);
++                    if (actual != (frame ^ j)) torn = true;
++                }
++                ++accepted;
++                ring_store(slot, DesktopFree);
++            }
++        } while (!finished.load() || ring_load(region) == DesktopReady || ring_load(region + bytes) == DesktopReady);
++    });
++    for (uint32_t seq = 1; seq <= 100000; ++seq) {
++        char* slot = desktop_claim(region, bytes, seq);
++        if (!slot) continue;
++        memcpy(slot + 8, &seq, 4);
++        for (uint32_t j = kDesktopHeader; j < bytes; j += 4) {
++            const uint32_t sample = seq ^ j;
++            memcpy(slot + j, &sample, 4);
++        }
++        ring_store(slot, DesktopReady);
++    }
++    finished = true;
++    reader.join();
++    std::printf("two-slot stress consumed=%u torn=%u\n", accepted, unsigned(torn));
++    return accepted && !torn ? 0 : 4;
++}

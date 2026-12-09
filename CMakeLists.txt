@@ -57,8 +57,23 @@ install(TARGETS qemu-vulkan-launcher RUNTIME DESTINATION .)
 install(FILES guest/vulkan-probe/vk-readback.c guest/vulkan-probe/vk-readback.comp
         DESTINATION guest/vulkan-probe)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    install(PROGRAMS scripts/vgpu3d/workbench-vgpu3d.py scripts/vgpu3d/run-in-runtime
+            DESTINATION scripts/vgpu3d)
+    install(PROGRAMS scripts/vgpu3d/runtime-bin/qemu-system-x86_64 scripts/vgpu3d/runtime-bin/qemu-img
+            DESTINATION scripts/vgpu3d/runtime-bin)
+    install(DIRECTORY guest/vgpu3d/ DESTINATION guest/vgpu3d)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME vgpu3d_backend_cli COMMAND Python3::Interpreter -B
+                     ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vgpu3d/test_workbench_vgpu3d.py)
+        endif()
+    endif()
     add_executable(qemu-vm-profile-tests tests/vm_profile_tests.cpp)
     target_link_libraries(qemu-vm-profile-tests PRIVATE qemu-manager-core Qt6::Test)
     add_test(NAME qemu-vm-profile-tests COMMAND qemu-vm-profile-tests)

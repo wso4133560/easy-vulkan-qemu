@@ -30,6 +30,10 @@ private:
     QLineEdit *m_name = nullptr;
     QLineEdit *m_qemu = nullptr;
     QLineEdit *m_firmware = nullptr;
+    QLineEdit *m_renderNode = nullptr;
+    QLineEdit *m_uefiCode = nullptr;
+    QLineEdit *m_uefiVars = nullptr;
+    QCheckBox *m_venusInstallDisplay = nullptr;
     QLineEdit *m_disk = nullptr;
     QLineEdit *m_backing = nullptr;
     QLineEdit *m_iso = nullptr;

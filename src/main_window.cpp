@@ -717,7 +717,7 @@ QWidget *MainWindow::buildOverview(QWidget *parent)
     addDetail(grid, 0, QStringLiteral("平台与网络"), m_hardwareValue);
     addDetail(grid, 1, QStringLiteral("可写磁盘"), m_storageValue);
     addDetail(grid, 2, QStringLiteral("QMP 控制"), m_controlValue);
-    addDetail(grid, 3, QStringLiteral("gfxstream 初始化"), m_backendValue);
+    addDetail(grid, 3, QStringLiteral("图形后端状态"), m_backendValue);
     addDetail(grid, 4, QStringLiteral("Vulkan 执行证据"), m_guestEvidence);
     detailsLayout->addLayout(grid);
     layout->addWidget(details);
@@ -1009,7 +1009,9 @@ void MainWindow::refreshSelected()
         return;
     }
 
-    const QString graphics = profile->vulkanEnabled ? QStringLiteral("Vulkan / gfxstream") : QStringLiteral("标准 VGA");
+    const QString graphics = profile->venusEnabled && profile->venusInstallDisplay ? QStringLiteral("标准 VGA · 安装模式") :
+                             profile->venusEnabled ? QStringLiteral("vgpu3d / Venus") :
+                             profile->vulkanEnabled ? QStringLiteral("Vulkan / gfxstream") : QStringLiteral("标准 VGA");
     const QString accelerator = profile->accelerator.toUpper();
     m_title->setText(profile->name);
     m_title->setToolTip(profile->name.toHtmlEscaped());
@@ -1059,17 +1061,25 @@ void MainWindow::refreshSelected()
     m_controlValue->setText(session->isControlReady()
                                 ? QStringLiteral("已连接")
                                 : (active ? QStringLiteral("尚未连接，电源控制暂不可用") : QStringLiteral("未连接")));
-    m_backendValue->setText(!profile->vulkanEnabled
-                                ? QStringLiteral("未启用")
-                                : (session->backendReady() ? QStringLiteral("已检测到宿主初始化")
-                                                           : (active ? QStringLiteral("等待初始化日志") : QStringLiteral("未初始化"))));
-    const auto &run = session->diagnostics().vulkan();
-    auto evidence = run.value("summary").toString(profile->vulkanEnabled ?
-                      QStringLiteral("可在诊断页验证客户机计算和宿主 GPU 活动") : QStringLiteral("未启用"));
-    if (!active && !run.isEmpty()) {
-        evidence = QStringLiteral("上次会话 · %1").arg(evidence);
+    if (profile->venusEnabled && profile->venusInstallDisplay) {
+        m_backendValue->setText(QStringLiteral("标准 VGA"));
+        m_guestEvidence->setText(QStringLiteral("关机并切回 Venus 后验证"));
+    } else if (profile->venusEnabled) {
+        m_backendValue->setText(QStringLiteral("已配置 Venus · %1").arg(profile->renderNode));
+        m_guestEvidence->setText(QStringLiteral("待在 Windows 来宾验证 WDDM 和 GPU 负载"));
+    } else {
+        m_backendValue->setText(!profile->vulkanEnabled
+                                    ? QStringLiteral("未启用")
+                                    : (session->backendReady() ? QStringLiteral("已检测到宿主初始化")
+                                                               : (active ? QStringLiteral("等待初始化日志") : QStringLiteral("未初始化"))));
+        const auto &run = session->diagnostics().vulkan();
+        auto evidence = run.value("summary").toString(profile->vulkanEnabled ?
+                          QStringLiteral("可在诊断页验证客户机计算和宿主 GPU 活动") : QStringLiteral("未启用"));
+        if (!active && !run.isEmpty()) {
+            evidence = QStringLiteral("上次会话 · %1").arg(evidence);
+        }
+        m_guestEvidence->setText(evidence);
     }
-    m_guestEvidence->setText(evidence);
     m_diagnosticsPage->display(*profile, session);
     const auto error = session->lastError();
     m_sessionError->setText(error);
@@ -1316,6 +1326,7 @@ void MainWindow::duplicateProfile()
     copy.id = makeVmProfile({}).id;
     copy.name = uniqueName(QStringLiteral("%1（副本）").arg(source->name));
     copy.diskImage = newDiskPath(copy.id);
+    copy.uefiVars.clear();
     copy.hostSshPort = 0;
     editAndSave(copy, QStringLiteral("复制虚拟机设置"), QStringLiteral("创建副本"));
 }

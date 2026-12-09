@@ -78,7 +78,7 @@ DiagnosticsPage::DiagnosticsPage(QWidget *parent) : QWidget(parent)
     layout->setSpacing(10);
     m_check = new QPushButton(QStringLiteral("检查运行环境"), this);
     m_check->setObjectName(QStringLiteral("runtimeCheckButton"));
-    auto *runtime = addCard(layout, QStringLiteral("Windows 运行环境"), m_check);
+    auto *runtime = addCard(layout, QStringLiteral("宿主运行环境"), m_check);
     m_runtimeStatus = statusLabel(this, QStringLiteral("runtimeCheckStatus"));
     runtime->addWidget(m_runtimeStatus);
     m_runtimeDetails = new QPlainTextEdit(this);
@@ -135,6 +135,25 @@ void DiagnosticsPage::display(const VmProfile &profile, VmSession *session)
         m_runtimeDetails->setPlainText(checkText);
     }
     m_runtimeDetails->setVisible(!checks.isEmpty());
+    m_verify->setVisible(!profile.venusEnabled);
+    const bool verifying = diagnostics.verifyingVulkan();
+    m_export->setEnabled(!diagnostics.checkingRuntime() && !verifying
+                         && (!env.isEmpty() || !diagnostics.backend().isEmpty() || !run.isEmpty()));
+    if (profile.venusEnabled) {
+        m_verify->setEnabled(false);
+        m_vulkanDetails->show();
+        if (profile.venusInstallDisplay) {
+            m_vulkanStatus->setText(QStringLiteral("安装模式 · 标准 VGA"));
+            m_vulkanDetails->setText(QStringLiteral("在 Windows 内运行驱动光盘的 Stage.cmd，关机后取消安装显示选项。启动 Venus 单卡，运行 Install.cmd 并验证 WDDM。"));
+            return;
+        }
+        m_vulkanStatus->setText(QStringLiteral("vgpu3d / Venus · 待在 Windows 来宾验证"));
+        m_vulkanDetails->setText(QStringLiteral(
+            "在 Windows 设备管理器的“显示适配器”中确认 vgpu VirtIO GPU 3D (WDDM) 正常工作。\n"
+            "运行 vulkaninfo --summary 核对 Venus 设备，然后用该设备运行 Vulkan 测试，记录渲染或计算回读结果。"
+            "在同一时间段采集 Linux 宿主上的 QEMU 进程 GPU 活动，以确认硬件执行。"));
+        return;
+    }
     QStringList requirements;
     if (!profile.vulkanEnabled) {
         requirements << QStringLiteral("在虚拟机设置中启用 Vulkan 图形设备后可验证硬件执行。");
@@ -143,7 +162,6 @@ void DiagnosticsPage::display(const VmProfile &profile, VmSession *session)
     } else {
         requirements = vulkanGuestConfigurationIssues(profile);
     }
-    const bool verifying = diagnostics.verifyingVulkan();
     m_verify->setEnabled(verifying || (requirements.isEmpty() && session->pid() > 0));
     m_verify->setText(verifying ? QStringLiteral("取消验证") : QStringLiteral("验证 Vulkan"));
     const QString initial = diagnostics.backend().isEmpty() ? QStringLiteral("尚无验证结果")
@@ -155,8 +173,6 @@ void DiagnosticsPage::display(const VmProfile &profile, VmSession *session)
     }
     m_vulkanDetails->setText(details.join(QLatin1Char('\n')));
     m_vulkanDetails->setVisible(!details.isEmpty());
-    m_export->setEnabled(!diagnostics.checkingRuntime() && !verifying
-                         && (!env.isEmpty() || !diagnostics.backend().isEmpty() || !run.isEmpty()));
 }
 
 void DiagnosticsPage::exportReport()

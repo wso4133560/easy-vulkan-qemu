@@ -140,7 +140,7 @@ bool overlayReuseDoesNotDeleteFile(QTextStream &out)
     return ok;
 }
 
-bool controllerRunsCommand(const QStringList &arguments, int expectedExitCode, QTextStream &out)
+bool controllerRunsCommand(int expectedExitCode, QTextStream &out)
 {
     QemuProcessController controller;
     QEventLoop loop;
@@ -157,11 +157,8 @@ bool controllerRunsCommand(const QStringList &arguments, int expectedExitCode, Q
                          loop.quit();
                      });
     QTimer::singleShot(5000, &loop, &QEventLoop::quit);
-    QString commandShell = qEnvironmentVariable("ComSpec");
-    if (!QFileInfo(commandShell).isFile()) {
-        commandShell = QStringLiteral("C:/Windows/System32/cmd.exe");
-    }
-    controller.start(commandShell, arguments);
+    controller.start(QCoreApplication::applicationFilePath(),
+                     {QStringLiteral("--return-test-code"), QString::number(expectedExitCode)});
     loop.exec();
     if (controller.isRunning()) {
         controller.stop();
@@ -176,8 +173,8 @@ bool controllerRunsCommand(const QStringList &arguments, int expectedExitCode, Q
 
 bool controllerHandlesExitCodes(QTextStream &out)
 {
-    bool ok = controllerRunsCommand({QStringLiteral("/c"), QStringLiteral("exit 0")}, 0, out);
-    ok = controllerRunsCommand({QStringLiteral("/c"), QStringLiteral("exit 7")}, 7, out) && ok;
+    bool ok = controllerRunsCommand(0, out);
+    ok = controllerRunsCommand(7, out) && ok;
     return ok;
 }
 
@@ -186,7 +183,9 @@ bool controllerHandlesExitCodes(QTextStream &out)
 int main(int argc, char **argv)
 {
     QCoreApplication application(argc, argv);
-    Q_UNUSED(application);
+    const auto arguments = application.arguments();
+    if (arguments.size() == 3 && arguments[1] == QStringLiteral("--return-test-code"))
+        return arguments[2].toInt();
     QTextStream out(stdout);
     int failures = 0;
     failures += !validConfigPasses(out);

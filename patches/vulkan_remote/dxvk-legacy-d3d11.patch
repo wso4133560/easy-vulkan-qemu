@@ -1,0 +1,250 @@
+diff --git a/client/commands.cpp b/client/commands.cpp
+index a83b49f..5e71d4a 100644
+--- a/client/commands.cpp
++++ b/client/commands.cpp
+@@ -405,13 +405,11 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer handle, uint32_t index
+     cb->device->instance->connection.send_oneway(Opcode::vkCmdDrawIndexed, request);
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
+-    VkCommandBuffer handle, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+-    VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount,
+-    const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount,
+-    const VkBufferMemoryBarrier* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount,
+-    const VkImageMemoryBarrier* pImageMemoryBarriers) {
+-    RemoteCommandBuffer* cb = to_cmd(handle);
++void send_pipeline_barrier(RemoteCommandBuffer* cb,
++    VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags,
++    uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers,
++    uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
++    uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
+     Writer request;
+     request.handle(cb->remote_id);
+     request.u32(srcStageMask);
+@@ -427,6 +425,16 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
+     for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+         write_ImageMemoryBarrier(request, pImageMemoryBarriers[i]);
+     }
++    cb->device->instance->connection.send_oneway(Opcode::vkCmdPipelineBarrier, request);
++}
++
++VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
++    VkCommandBuffer handle, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
++    VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount,
++    const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount,
++    const VkBufferMemoryBarrier* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount,
++    const VkImageMemoryBarrier* pImageMemoryBarriers) {
++    RemoteCommandBuffer* cb = to_cmd(handle);
+     if (dstStageMask & VK_PIPELINE_STAGE_HOST_BIT) {
+         const VkAccessFlags host = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
+         for (uint32_t i = 0; i < memoryBarrierCount; ++i) {
+@@ -487,7 +495,9 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
+             }
+         }
+     }
+-    cb->device->instance->connection.send_oneway(Opcode::vkCmdPipelineBarrier, request);
++    send_pipeline_barrier(cb, srcStageMask, dstStageMask, dependencyFlags,
++                          memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount,
++                          pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL CmdCopyBuffer(VkCommandBuffer handle, VkBuffer src, VkBuffer dst,
+@@ -563,13 +573,33 @@ VKAPI_ATTR void VKAPI_CALL CmdCopyImage(VkCommandBuffer handle, VkImage src,
+     request.i32(static_cast<int32_t>(dstImageLayout));
+     request.u32(regionCount);
+     for (uint32_t i = 0; i < regionCount; ++i) write_ImageCopy(request, pRegions[i]);
++    uint64_t staging_memory = 0;
+     {
+         std::lock_guard<std::mutex> lock(cb->device->metadata_mutex);
+-        const auto binding = cb->device->image_bindings.find(id_from_handle(dst));
+-        if (binding != cb->device->image_bindings.end())
+-            cb->pending_writes.insert(binding->second.memory_id);
++        const uint64_t image = id_from_handle(dst);
++        const auto binding = cb->device->image_bindings.find(image);
++        if (binding != cb->device->image_bindings.end()) {
++            const uint64_t memory = binding->second.memory_id;
++            cb->pending_writes.insert(memory);
++            if (cb->device->linear_transfer_images.count(image)) staging_memory = memory;
++        }
+     }
+     cb->device->instance->connection.send_oneway(Opcode::vkCmdCopyImage, request);
++    if (!staging_memory) return;
++    {
++        std::lock_guard<std::mutex> lock(cb->device->mapped_mutex);
++        const auto allocation = cb->device->memories.find(staging_memory);
++        if (allocation == cb->device->memories.end() ||
++            !(allocation->second.property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) return;
++    }
++    // DXVK 1.5 stages reads through a persistently mapped linear image. Fence
++    // completion alone does not make transfer writes visible to the host.
++    VkMemoryBarrier to_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    send_pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                          0, 1, &to_host, 0, nullptr, 0, nullptr);
++    cb->host_visible_writes.insert(staging_memory);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL CmdBlitImage(VkCommandBuffer handle, VkImage src,
+diff --git a/client/device.cpp b/client/device.cpp
+index e14641d..27e2aaa 100644
+--- a/client/device.cpp
++++ b/client/device.cpp
+@@ -174,7 +174,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice handle,
+         return false;
+     };
+     for(auto* node=static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);node;node=node->pNext){
+-        if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES){const auto&s=*reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(node);if(s.storageBuffer16BitAccess||s.uniformAndStorageBuffer16BitAccess||s.storagePushConstant16||s.storageInputOutput16||s.variablePointersStorageBuffer||s.variablePointers||s.protectedMemory||s.shaderDrawParameters)return VK_ERROR_FEATURE_NOT_PRESENT;}
++        if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES){const auto&s=*reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(node);if(s.storageBuffer16BitAccess||s.uniformAndStorageBuffer16BitAccess||s.storagePushConstant16||s.storageInputOutput16||s.variablePointersStorageBuffer||s.variablePointers||s.protectedMemory)return VK_ERROR_FEATURE_NOT_PRESENT;}
+         if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES&&reinterpret_cast<const VkPhysicalDeviceProtectedMemoryFeatures*>(node)->protectedMemory)return VK_ERROR_FEATURE_NOT_PRESENT;
+         if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES&&!remoting::vulkan12_requested_features_supported(*reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(node)))return VK_ERROR_FEATURE_NOT_PRESENT;
+         if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES){const auto&f=*reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(node);if(f.bufferDeviceAddressCaptureReplay||f.bufferDeviceAddressMultiDevice)return VK_ERROR_FEATURE_NOT_PRESENT;}
+@@ -1104,8 +1104,33 @@ VKAPI_ATTR uint64_t VKAPI_CALL GetDeviceMemoryOpaqueCaptureAddress(VkDevice,VkDe
+ SIMPLE_CREATE(CreateBuffer, VkBuffer, VkBufferCreateInfo, write_BufferCreateInfo, vkCreateBuffer)
+ VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice handle,VkBuffer buffer,const VkAllocationCallbacks*){if(buffer==VK_NULL_HANDLE)return;RemoteDevice*device=to_device(handle);const uint64_t id=id_from_handle(buffer);{std::lock_guard<std::mutex>lock(device->metadata_mutex);device->buffer_bindings.erase(id);}Writer request;request.handle(device->remote_id);request.handle(id);device->instance->connection.send_oneway(Opcode::vkDestroyBuffer,request);}
+ 
+-SIMPLE_CREATE(CreateImage, VkImage, VkImageCreateInfo, write_ImageCreateInfo, vkCreateImage)
+-VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice handle,VkImage image,const VkAllocationCallbacks*){if(image==VK_NULL_HANDLE)return;RemoteDevice*device=to_device(handle);const uint64_t id=id_from_handle(image);{std::lock_guard<std::mutex>lock(device->metadata_mutex);device->image_bindings.erase(id);}Writer request;request.handle(device->remote_id);request.handle(id);device->instance->connection.send_oneway(Opcode::vkDestroyImage,request);}
++SIMPLE_CREATE(create_remote_image, VkImage, VkImageCreateInfo, write_ImageCreateInfo, vkCreateImage)
++VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice handle, const VkImageCreateInfo* info,
++                                           const VkAllocationCallbacks* allocator, VkImage* image) {
++    const VkResult result = create_remote_image(handle, info, allocator, image);
++    if (result == VK_SUCCESS && info->tiling == VK_IMAGE_TILING_LINEAR &&
++        (info->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
++        RemoteDevice* device = to_device(handle);
++        std::lock_guard<std::mutex> lock(device->metadata_mutex);
++        device->linear_transfer_images.insert(id_from_handle(*image));
++    }
++    return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice handle, VkImage image, const VkAllocationCallbacks*) {
++    if (image == VK_NULL_HANDLE) return;
++    RemoteDevice* device = to_device(handle);
++    const uint64_t id = id_from_handle(image);
++    {
++        std::lock_guard<std::mutex> lock(device->metadata_mutex);
++        device->image_bindings.erase(id);
++        device->linear_transfer_images.erase(id);
++    }
++    Writer request;
++    request.handle(device->remote_id);
++    request.handle(id);
++    device->instance->connection.send_oneway(Opcode::vkDestroyImage, request);
++}
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL CreateBufferView(VkDevice handle,const VkBufferViewCreateInfo*info,const VkAllocationCallbacks*,VkBufferView*out){if(!info||!out)return VK_ERROR_INITIALIZATION_FAILED;RemoteDevice*device=to_device(handle);Writer request;request.handle(device->remote_id);write_BufferViewCreateInfo(request,*info);std::vector<char>reply;if(!device->instance->connection.round_trip(Opcode::vkCreateBufferView,request,&reply))return VK_ERROR_INITIALIZATION_FAILED;Reader r=payload_reader(reply);VkResult result=static_cast<VkResult>(r.i32());uint64_t id=r.handle();if(result==VK_SUCCESS&&r.ok()){*out=handle_from_id<VkBufferView>(id);std::lock_guard<std::mutex>lock(device->metadata_mutex);device->buffer_view_buffers[id]=id_from_handle(info->buffer);}return r.ok()?result:VK_ERROR_INITIALIZATION_FAILED;}
+ VKAPI_ATTR void VKAPI_CALL DestroyBufferView(VkDevice handle,VkBufferView view,const VkAllocationCallbacks*){if(view==VK_NULL_HANDLE)return;RemoteDevice*device=to_device(handle);uint64_t id=id_from_handle(view);{std::lock_guard<std::mutex>lock(device->metadata_mutex);device->buffer_view_buffers.erase(id);}Writer request;request.handle(device->remote_id);request.handle(id);device->instance->connection.send_oneway(Opcode::vkDestroyBufferView,request);}
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+index 55734e9..0420985 100644
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -227,6 +227,7 @@ struct RemoteDevice {
+     std::unordered_map<uint64_t, MemoryAllocation> memories;
+     std::unordered_map<uint64_t, ResourceBinding> buffer_bindings;
+     std::unordered_map<uint64_t, ResourceBinding> image_bindings;
++    std::unordered_set<uint64_t> linear_transfer_images;
+     std::unordered_map<uint64_t, std::vector<DescriptorBindingMetadata>> descriptor_layouts;
+     std::unordered_map<uint64_t, std::vector<DescriptorBindingMetadata>> descriptor_set_layouts;
+     std::unordered_map<uint64_t, uint64_t> descriptor_set_pools;
+diff --git a/common/marshal.cpp b/common/marshal.cpp
+index 038cdf2..a798ac8 100644
+--- a/common/marshal.cpp
++++ b/common/marshal.cpp
+@@ -257,6 +257,7 @@ bool pnext_allowed(PNextContext context, VkStructureType type) {
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES ||
++                   type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES ||
+@@ -287,6 +288,7 @@ bool pnext_allowed(PNextContext context, VkStructureType type) {
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES ||
++                   type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES ||
+                    type == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES ||
+@@ -350,6 +352,8 @@ size_t pnext_node_size(VkStructureType type) {
+             return sizeof(VkPhysicalDeviceVulkan12Features);
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES:
+             return sizeof(VkPhysicalDeviceVulkan12Properties);
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
++            return sizeof(VkPhysicalDeviceShaderDrawParametersFeatures);
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
+             return sizeof(VkPhysicalDeviceHostQueryResetFeatures);
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+@@ -494,10 +498,11 @@ bool write_node_fields(Writer& w, PNextContext context, const VkBaseInStructure*
+             const auto&s=*reinterpret_cast<const VkPhysicalDeviceVulkan11Features*>(base);
+             w.u32(VK_FALSE);w.u32(VK_FALSE);w.u32(VK_FALSE);w.u32(VK_FALSE);
+             w.u32(s.multiview);w.u32(s.multiviewGeometryShader);w.u32(s.multiviewTessellationShader);
+-            w.u32(VK_FALSE);w.u32(VK_FALSE);w.u32(VK_FALSE);w.u32(s.samplerYcbcrConversion);w.u32(VK_FALSE);return true;
++            w.u32(VK_FALSE);w.u32(VK_FALSE);w.u32(VK_FALSE);w.u32(s.samplerYcbcrConversion);w.u32(s.shaderDrawParameters);return true;
+         }
+ 
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:{auto f=*reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(base);remoting::apply_vulkan12_feature_policy(&f);const auto*v=reinterpret_cast<const VkBool32*>(&f.samplerMirrorClampToEdge);constexpr size_t n=(sizeof(f)-offsetof(VkPhysicalDeviceVulkan12Features,samplerMirrorClampToEdge))/sizeof(VkBool32);for(size_t i=0;i<n;++i)w.u32(v[i]);return true;}
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:w.u32(reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(base)->shaderDrawParameters);return true;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:w.u32(reinterpret_cast<const VkPhysicalDeviceHostQueryResetFeatures*>(base)->hostQueryReset);return true;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:w.u32(reinterpret_cast<const VkPhysicalDeviceTimelineSemaphoreFeatures*>(base)->timelineSemaphore);return true;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:w.u32(reinterpret_cast<const VkPhysicalDeviceSynchronization2Features*>(base)->synchronization2);return true;
+@@ -655,6 +660,7 @@ bool read_node_fields(Reader& r, Arena& arena, const HandleResolver& hr,
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:{auto&s=*static_cast<VkPhysicalDeviceVulkan11Features*>(storage);s.storageBuffer16BitAccess=r.u32();s.uniformAndStorageBuffer16BitAccess=r.u32();s.storagePushConstant16=r.u32();s.storageInputOutput16=r.u32();s.multiview=r.u32();s.multiviewGeometryShader=r.u32();s.multiviewTessellationShader=r.u32();s.variablePointersStorageBuffer=r.u32();s.variablePointers=r.u32();s.protectedMemory=r.u32();s.samplerYcbcrConversion=r.u32();s.shaderDrawParameters=r.u32();break;}
+ 
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:{auto&f=*static_cast<VkPhysicalDeviceVulkan12Features*>(storage);auto*v=reinterpret_cast<VkBool32*>(&f.samplerMirrorClampToEdge);constexpr size_t n=(sizeof(f)-offsetof(VkPhysicalDeviceVulkan12Features,samplerMirrorClampToEdge))/sizeof(VkBool32);for(size_t i=0;i<n;++i)v[i]=r.u32();break;}
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:static_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(storage)->shaderDrawParameters=r.u32();break;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:static_cast<VkPhysicalDeviceHostQueryResetFeatures*>(storage)->hostQueryReset=r.u32();break;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:static_cast<VkPhysicalDeviceTimelineSemaphoreFeatures*>(storage)->timelineSemaphore=r.u32();break;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:static_cast<VkPhysicalDeviceSynchronization2Features*>(storage)->synchronization2=r.u32();break;
+@@ -861,6 +867,7 @@ bool apply_pnext_output_values(Reader& r, PNextContext context, void* caller_hea
+             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR:COPY_OUTPUT(VkPhysicalDeviceFragmentShadingRateFeaturesKHR);break;
+             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:COPY_OUTPUT(VkPhysicalDeviceVulkan11Features);break;
+             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:COPY_OUTPUT(VkPhysicalDeviceVulkan12Features);break;
++            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:COPY_OUTPUT(VkPhysicalDeviceShaderDrawParametersFeatures);break;
+             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:COPY_OUTPUT(VkPhysicalDeviceHostQueryResetFeatures);break;
+             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:COPY_OUTPUT(VkPhysicalDeviceTimelineSemaphoreFeatures);break;
+             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:COPY_OUTPUT(VkPhysicalDeviceSynchronization2Features);break;
+diff --git a/tests/test_pnext.cpp b/tests/test_pnext.cpp
+index 8603283..83ebda4 100644
+--- a/tests/test_pnext.cpp
++++ b/tests/test_pnext.cpp
+@@ -137,6 +137,30 @@ void test_output_chain_round_trip_preserves_topology() {
+     CHECK(multiview.multiview == VK_TRUE);
+ }
+ 
++void test_shader_draw_parameters_round_trip() {
++    for (VkBool32 enabled : {VK_FALSE, VK_TRUE}) {
++        VkPhysicalDeviceShaderDrawParametersFeatures shader{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES, nullptr, enabled};
++        remoting::Writer writer;
++        CHECK(remoting::write_pnext_chain(writer, remoting::PNextContext::DeviceCreate, &shader));
++        remoting::Reader reader(writer.data().data(), writer.data().size());
++        remoting::Arena arena;
++        NullResolver resolver;
++        const void* chain = nullptr;
++        CHECK(remoting::read_pnext_chain(reader, arena, resolver, remoting::PNextContext::DeviceCreate, &chain));
++        CHECK(static_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(chain)->shaderDrawParameters == enabled);
++
++        VkPhysicalDeviceVulkan11Features core{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
++        core.shaderDrawParameters = enabled;
++        remoting::Writer values;
++        CHECK(remoting::write_pnext_output_values(values, remoting::PNextContext::QueryFeaturesOutput, &core));
++        remoting::Reader output(values.data().data(), values.data().size());
++        core.shaderDrawParameters = !enabled;
++        CHECK(remoting::apply_pnext_output_values(output, remoting::PNextContext::QueryFeaturesOutput, &core));
++        CHECK(core.shaderDrawParameters == enabled);
++    }
++}
++
+ void test_device_features2_chain_round_trip() {
+     VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr{
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+@@ -781,6 +805,7 @@ int main() {
+     test_excessive_node_count_is_rejected_before_allocation();
+     test_output_chain_round_trip_preserves_topology();
+     test_device_features2_chain_round_trip();
++    test_shader_draw_parameters_round_trip();
+     test_renderpass2_graph_round_trip();
+     test_renderpass2_rejects_hostile_nested_count();
+     test_image_view_and_framebuffer_chains();

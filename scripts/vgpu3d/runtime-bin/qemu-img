@@ -1,0 +1,5 @@
+#!/bin/sh
+if [ -n "${VGPU3D_HOST_QEMU_IMG:-}" ]; then
+    exec "$VGPU3D_HOST_QEMU_IMG" "$@"
+fi
+exec "$(dirname "$0")/../run-in-runtime" qemu-img "$@"

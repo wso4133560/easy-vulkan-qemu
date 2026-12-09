@@ -1,0 +1,69 @@
+--- a/client/cl_main.c
++++ b/client/cl_main.c
+@@ -60,6 +60,50 @@
+ cvar_t	*cl_paused;
+ cvar_t	*cl_timedemo;
+ 
++#include <windows.h>
++
++// Test-only instrumentation of the demo's completed screen updates.
++static LARGE_INTEGER benchTicks[4096];
++static int benchServerFrame[4096];
++static int benchSamples;
++
++static void BenchRecord(void)
++{
++    if (!cl_timedemo->value || !cl.timedemo_frames || cls.state != ca_active || !cl.refresh_prepped)
++        return;
++    if (benchSamples >= sizeof(benchTicks) / sizeof(benchTicks[0]))
++        return;
++    QueryPerformanceCounter(&benchTicks[benchSamples]);
++    benchServerFrame[benchSamples++] = cl.frame.serverframe;
++    if (benchSamples == 120 && getenv("Q2_BENCH_CAPTURE")) {
++        FILE *marker = fopen("capture.ready", "w");
++        if (marker) {
++            fprintf(marker, "%d,%d\n", benchSamples, cl.frame.serverframe);
++            fclose(marker);
++            Sleep(8000);  // Hold the presented image only in the separate capture run.
++        }
++    }
++}
++
++static void BenchSave(void)
++{
++    LARGE_INTEGER frequency;
++    FILE *fp;
++    if (!benchSamples)
++        return;
++    QueryPerformanceFrequency(&frequency);
++    fp = fopen("timedemo.csv", "w");
++    if (fp) {
++        fprintf(fp, "sample,server_frame,qpc,frequency\n");
++        for (int i = 0; i < benchSamples; i++)
++            fprintf(fp, "%d,%d,%lld,%lld\n", i + 1, benchServerFrame[i],
++                    benchTicks[i].QuadPart, frequency.QuadPart);
++        fclose(fp);
++    }
++    benchSamples = 0;
++}
++
++
+ cvar_t	*lookspring;
+ cvar_t	*lookstrafe;
+ cvar_t	*sensitivity;
+@@ -627,6 +671,7 @@
+ 		int	time;
+ 		
+ 		time = Sys_Milliseconds () - cl.timedemo_start;
++		BenchSave();
+ 		if (time > 0)
+ 			Com_Printf ("%i frames, %3.1f seconds: %3.1f fps\n", cl.timedemo_frames,
+ 			time/1000.0, cl.timedemo_frames*1000.0 / time);
+@@ -1735,6 +1780,7 @@
+ 	if (host_speeds->value)
+ 		time_before_ref = Sys_Milliseconds ();
+ 	SCR_UpdateScreen ();
++	BenchRecord();
+ 	if (host_speeds->value)
+ 		time_after_ref = Sys_Milliseconds ();
+ 

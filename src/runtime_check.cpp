@@ -10,6 +10,7 @@
 #include <QProcess>
 #include <QPromise>
 #include <QRegularExpression>
+#include <QSet>
 #include <QThreadPool>
 
 #if defined(Q_OS_WIN) && (defined(Q_PROCESSOR_X86_64) || defined(Q_PROCESSOR_ARM_64))
@@ -29,7 +30,8 @@ struct Check {
     QString detail;
 };
 
-Check query(const QString &program, const QStringList &arguments, const QPromise<QJsonObject> &job)
+Check query(const QString &program, const QStringList &arguments, const QPromise<QJsonObject> &job,
+            int alternateSuccessCode = 0)
 {
     if (job.isCanceled()) {
         return {};
@@ -71,7 +73,8 @@ Check query(const QString &program, const QStringList &arguments, const QPromise
         return {false, QStringLiteral("%1 无法启动。请检查程序及其依赖。%2").arg(command, process.errorString())};
     }
     const QString output = QString::fromLocal8Bit(process.readAll()).trimmed();
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+    if (process.exitStatus() != QProcess::NormalExit ||
+        (process.exitCode() != 0 && process.exitCode() != alternateSuccessCode)) {
         return {false, QStringLiteral("%1 返回退出码 %2。%3").arg(command).arg(process.exitCode())
                        .arg(output.left(500))};
     }
@@ -116,7 +119,7 @@ Check pairedVersions(const VmProfile &profile, const QPromise<QJsonObject> &job)
         return {false, errors.join(QLatin1Char('\n'))};
     }
     if (emulator.detail == image.detail) {
-        return {true, QStringLiteral("qemu-system-x86_64.exe 和 qemu-img.exe 均报告 %1。").arg(image.detail)};
+        return {true, QStringLiteral("QEMU 模拟器和镜像工具均报告 %1。").arg(image.detail)};
     }
     return {false, QStringLiteral("模拟器版本为 %1，qemu-img 版本为 %2。请选择同一构建中配套的两个工具。")
                    .arg(emulator.detail, image.detail)};
@@ -159,6 +162,48 @@ Check vulkanDevice(const VmProfile &profile, const QPromise<QJsonObject> &job)
         }
     }
     return {false, QStringLiteral("virtio-gpu-rutabaga-pci 未列出 gfxstream-vulkan。") + guidance};
+}
+
+Check venusDevice(const VmProfile &profile, const QPromise<QJsonObject> &job)
+{
+    const auto device = QStringLiteral("virtio-vga-gl");
+    const auto response = query(vmQemuBinary(profile), {QStringLiteral("-device"),
+                                device + QStringLiteral(",help")}, job);
+    if (!response.ok) return response;
+    bool inDevice = false;
+    QSet<QString> found;
+    static const QRegularExpression property(QStringLiteral(R"(^(blob|venus|hostmem)\s*=\s*<(bool|size)>(?:\s|$))"));
+    for (const auto &line : response.detail.split(QLatin1Char('\n'))) {
+        const auto text = line.trimmed();
+        if (text.endsWith(QStringLiteral(" options:"))) {
+            inDevice = text == device + QStringLiteral(" options:");
+        } else if (inDevice) {
+            const auto match = property.match(text);
+            if (match.hasMatch()) found.insert(match.captured(1));
+        }
+    }
+    if (found.size() != 3) return {false, QStringLiteral("%1 需要 blob、venus 和 hostmem 属性。").arg(device)};
+    const auto displays = query(vmQemuBinary(profile), {QStringLiteral("-display"), QStringLiteral("help")}, job);
+    if (!displays.ok) return displays;
+    const auto names = displays.detail.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+    if (!names.contains(QStringLiteral("egl-headless"))) return {false, QStringLiteral("QEMU 缺少 egl-headless 显示后端。")};
+    return {true, QStringLiteral("QEMU 提供 %1、Venus、hostmem 和 egl-headless。").arg(device)};
+}
+
+Check installDisplay(const VmProfile &profile, const QPromise<QJsonObject> &job)
+{
+    const auto binary = vmQemuBinary(profile);
+    const auto vga = query(binary, {QStringLiteral("-device"), QStringLiteral("VGA,help")}, job);
+    if (!vga.ok || !vga.detail.contains(QStringLiteral("VGA options:"))) {
+        return {false, QStringLiteral("QEMU 未提供标准 VGA 设备。\n") + vga.detail};
+    }
+    // QEMU 11.1 prints its VNC options and exits with status 1 for this help request.
+    const auto vnc = query(binary, {QStringLiteral("-vnc"), QStringLiteral("help")}, job, 1);
+    if (!vnc.ok || !vnc.detail.startsWith(QStringLiteral("vnc options:")) ||
+        !vnc.detail.contains(QStringLiteral("vnc=<str>"))) {
+        return {false, QStringLiteral("QEMU 未提供 VNC 显示。\n") + vnc.detail};
+    }
+    return {true, QStringLiteral("标准 VGA 和 VNC 可用于 Windows 安装。")};
 }
 
 Check windowsHypervisor()
@@ -214,7 +259,11 @@ QJsonObject checkRuntime(const VmProfile &profile, const QPromise<QJsonObject> &
         add(QStringLiteral("QEMU 工具版本"), pairedVersions(profile, job));
         if (!job.isCanceled() && QFileInfo(vmQemuBinary(profile)).isFile()) {
             add(QStringLiteral("QEMU 加速器"), accelerator(profile, job));
-            if (profile.vulkanEnabled && !job.isCanceled()) {
+            if (profile.venusEnabled && profile.venusInstallDisplay && !job.isCanceled()) {
+                add(QStringLiteral("安装显示器"), installDisplay(profile, job));
+            } else if (profile.venusEnabled && !job.isCanceled()) {
+                add(QStringLiteral("Venus 显示设备"), venusDevice(profile, job));
+            } else if (profile.vulkanEnabled && !job.isCanceled()) {
                 add(QStringLiteral("Vulkan 设备选项"), vulkanDevice(profile, job));
             }
         }

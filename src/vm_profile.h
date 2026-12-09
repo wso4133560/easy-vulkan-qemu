@@ -20,6 +20,11 @@ struct VmProfile {
     int diskGiB = 32;
     int hostSshPort = 0;
     bool vulkanEnabled = false;
+    bool venusEnabled = false;
+    bool venusInstallDisplay = false;
+    QString renderNode = QStringLiteral("/dev/dri/renderD128");
+    QString uefiCode;
+    QString uefiVars;
     bool networkEnabled = true;
     QString accelerator = QStringLiteral("whpx");
     QString diskBus = QStringLiteral("virtio");

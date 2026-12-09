@@ -1,0 +1,1 @@
+{"file_format_version":"1.2.0","layer":{"name":"VK_LAYER_LOCAL_quake_profile","type":"GLOBAL","library_path":".\\profile.dll","api_version":"1.1.0","implementation_version":"1","description":"vkQuake CPU API timing for matched test"}}

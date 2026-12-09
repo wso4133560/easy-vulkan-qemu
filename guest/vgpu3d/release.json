@@ -1,0 +1,17 @@
+{
+  "version": "1.0.26340.12530",
+  "commit": "24abf2cee71fa129d88e71e4e6283c3de156db88",
+  "installer": "vgpu3d-setup-1.0.26340.12530.exe",
+  "url": "https://github.com/fastchain/vgpu3d/releases/download/v1.0.26340.12530/vgpu3d-setup-1.0.26340.12530.exe",
+  "sha256": "a097a2435b6e1f79027de87d02cdadcb314170568535a51b621ebb41ad2e8020",
+  "package": {
+    "installer": "vgpu3d-m1.zip",
+    "url": "https://github.com/fastchain/vgpu3d/releases/download/v1.0.26340.12530/vgpu3d-m1.zip",
+    "sha256": "650a0d175c24cc5a53b2c826e77a98a437d2a98fb49a73ae77541d4c8e6ba048"
+  },
+  "runtime": {
+    "installer": "VulkanRT-X64-1.4.363.0-Installer.exe",
+    "url": "https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Installer.exe",
+    "sha256": "3f03bda2522d1d10d05461ce8a47364f9af6f5dc8642b7c45e43943dba164303"
+  }
+}

@@ -304,6 +304,58 @@ private slots:
         QVERIFY(validateVmProfile(windows).join(QLatin1Char(' ')).contains(QStringLiteral("-qmp")));
     }
 
+    void venusDeviceAndFirmware()
+    {
+        const QTemporaryDir dir;
+        auto p = makeVmProfile(QStringLiteral("Windows Venus"));
+        p.venusEnabled = true;
+        p.accelerator = QStringLiteral("kvm");
+        p.memoryMiB = 8192;
+        p.uefiCode = dir.filePath(QStringLiteral("fw,code.fd"));
+        p.uefiVars = dir.filePath(QStringLiteral("wddm-vars.fd"));
+        p.diskImage = dir.filePath(QStringLiteral("windows.qcow2"));
+        const VmProfileStore store(dir.filePath(QStringLiteral("library.json")));
+        QString error;
+        QVERIFY2(store.save({p}, &error), qPrintable(error));
+        const auto saved = store.load(&error);
+        QCOMPARE(saved.size(), 1);
+        QVERIFY(saved.first().venusEnabled);
+        QVERIFY(!saved.first().vulkanEnabled);
+        QCOMPARE(saved.first().renderNode, p.renderNode);
+        QCOMPARE(saved.first().uefiVars, p.uefiVars);
+        const QStringList args = buildVmArguments(saved.first(), 4444);
+        QVERIFY(args.contains(QStringLiteral("virtio-vga-gl,blob=true,hostmem=4G,venus=true")));
+        QVERIFY(args.contains(QStringLiteral("memory-backend-memfd,id=vmram,size=8192M,share=on")));
+        QCOMPARE(args.value(args.indexOf(QStringLiteral("-vga")) + 1), QStringLiteral("none"));
+        QVERIFY(args.contains(QStringLiteral("egl-headless,rendernode=/dev/dri/renderD128")));
+        QVERIFY(args.join(QLatin1Char(' ')).contains(QStringLiteral("readonly=on,file=") + dir.filePath(QStringLiteral("fw,,code.fd"))));
+        QVERIFY(args.contains(QStringLiteral("if=pflash,unit=1,format=raw,file=") + p.uefiVars));
+        QVERIFY(!saved.first().venusInstallDisplay);
+        p.venusInstallDisplay = true;
+        QVERIFY2(store.save({p}, &error), qPrintable(error));
+        const auto install = store.load().first();
+        QVERIFY(install.venusInstallDisplay);
+        auto expectedInstallArgs = args;
+        expectedInstallArgs[args.indexOf(QStringLiteral("-vga")) + 1] = QStringLiteral("std");
+        expectedInstallArgs[args.indexOf(QStringLiteral("-display")) + 1] = QStringLiteral("none");
+        const auto gpu = expectedInstallArgs.indexOf(QStringLiteral("virtio-vga-gl,blob=true,hostmem=4G,venus=true"));
+        QCOMPARE(expectedInstallArgs.value(gpu - 1), QStringLiteral("-device"));
+        expectedInstallArgs.remove(gpu - 1, 2);
+        QCOMPARE(buildVmArguments(install, 4444), expectedInstallArgs);
+        p.venusInstallDisplay = false;
+        QCOMPARE(buildVmArguments(p, 4444), args);
+        auto other = makeVmProfile(QStringLiteral("Other VM"));
+        other.venusEnabled = true;
+        other.uefiVars = p.uefiVars;
+        QVERIFY(!store.save({p, other}, &error));
+        other.uefiVars.clear();
+        other.diskImage = p.uefiVars;
+        QVERIFY(!store.save({p, other}, &error));
+        QCOMPARE(store.load().size(), 1);
+        p.vulkanEnabled = true;
+        QVERIFY(validateVmProfile(p).join(QLatin1Char(' ')).contains(QStringLiteral("单一 Venus")));
+    }
+
     void doubleDashDoesNotOverrideManagedOptions()
     {
         auto profile = makeVmProfile(QStringLiteral("Ubuntu"));

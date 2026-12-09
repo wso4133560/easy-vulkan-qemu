@@ -1,0 +1,53 @@
+#!/bin/bash
+# Run one command inside a user-supplied Linux userspace with the host GPU.
+set -euo pipefail
+: "${VGPU3D_SYSROOT:?set VGPU3D_SYSROOT to the extracted Linux runtime}"
+: "${VGPU3D_VM_DIR:?set VGPU3D_VM_DIR to the private VM directory}"
+root=$(realpath -e -- "$VGPU3D_SYSROOT")
+vm=$(realpath -e -- "$VGPU3D_VM_DIR")
+if [[ ! -d $vm || $vm == / || ! -x $root/bin/sh || $# == 0 ]]; then
+    echo "Need a Linux root filesystem, dedicated writable VM directory and command." >&2
+    exit 2
+fi
+args=(--die-with-parent)
+# Keep mountpoints for host paths on bwrap's private root. The runtime files
+# stay read-only even when those paths have no equivalent inside the sysroot.
+for name in usr etc bin sbin lib lib64 opt; do
+    entry=$root/$name
+    if [[ -L $entry ]]; then args+=(--symlink "$(readlink -- "$entry")" "/$name");
+    elif [[ -d $entry ]]; then args+=(--ro-bind "$entry" "/$name"); fi
+done
+args+=(--proc /proc --dev /dev --ro-bind /sys /sys
+      --tmpfs /run --tmpfs /tmp --perms 0700 --dir /run/workbench --setenv XDG_RUNTIME_DIR /run/workbench
+      --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv HOME /tmp --setenv LC_ALL C)
+for device in /dev/kvm /dev/udmabuf /dev/dri /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+    if [[ -e $device ]]; then args+=(--dev-bind "$device" "$device"); fi
+done
+if [[ -n ${VGPU3D_RO_DIR:-} ]]; then
+    extra=$(realpath -e -- "$VGPU3D_RO_DIR")
+    args+=(--ro-bind "$extra" "$extra")
+fi
+args+=(--bind "$vm" "$vm" --chdir "$vm")
+if [[ -n ${VGPU3D_STATE_DIR:-} ]]; then
+    state=$(realpath -e -- "$VGPU3D_STATE_DIR")
+    args+=(--bind "$state" "$state")
+fi
+if [[ -n ${VGPU3D_MODULES:-} ]]; then
+    args+=(--ro-bind "$VGPU3D_MODULES" /usr/lib/qemu)
+fi
+if [[ -n ${VGPU3D_NVIDIA_LIBS:-} ]]; then
+    # Library filenames in the ICD/vendor JSON resolve through the same driver set.
+    args+=(--ro-bind "$VGPU3D_NVIDIA_LIBS" /run/workbench-nvidia
+          --setenv LD_LIBRARY_PATH /run/workbench-nvidia
+          --setenv VK_DRIVER_FILES /run/workbench-nvidia/nvidia_icd.json
+          --setenv VK_ICD_FILENAMES /run/workbench-nvidia/nvidia_icd.json
+          --setenv __EGL_VENDOR_LIBRARY_FILENAMES /run/workbench-nvidia/10_nvidia.json)
+fi
+if [[ -n ${VGPU3D_GBM_DIR:-} ]]; then
+    args+=(--ro-bind "$VGPU3D_GBM_DIR" /usr/lib/gbm)
+fi
+if [[ -n ${VGPU3D_EGL_PLATFORMS:-} ]]; then
+    args+=(--ro-bind "$VGPU3D_EGL_PLATFORMS" /run/workbench-egl
+          --setenv __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS /run/workbench-egl)
+fi
+exec bwrap "${args[@]}" -- "$@"

@@ -1,6 +1,25 @@
 # QEMU Workbench
 
-在 Windows 上新建、导入和运行本地 QEMU 虚拟机。左侧虚拟机库可切换实例，右侧提供概览、内嵌控制台、日志和诊断。每台虚拟机有独立的 QEMU、QMP 和显示会话。控制台的 RFB 与电源操作使用本机回环连接。
+在 Windows 或 Linux 上新建、导入和运行本地 QEMU 虚拟机。左侧虚拟机库可切换实例，右侧提供概览、内嵌控制台、日志和诊断。每台虚拟机有独立的 QEMU、QMP 和显示会话。控制台的 RFB 与电源操作使用本机回环连接。
+
+## 在 Linux 上运行 Windows 3D 桌面
+
+Windows 应用需要系统显示驱动时，在虚拟机设置中选择 **vgpu3d · Venus / Windows WDDM**。在 **Venus 与 UEFI** 页选择宿主的 DRM 渲染节点、只读 OVMF CODE 及该虚拟机专用的可写 VARS。默认启用 Venus 单卡，适用于已有 vgpu3d 驱动的 Windows 系统盘。
+
+首次安装 Windows 或 vgpu3d 驱动时，可在 **Venus 与 UEFI → 首次安装** 中勾选 **启用标准 VGA 作为安装显示器**。该模式使用单标准 VGA、原系统盘及同一份 OVMF VARS。用工作台控制台进入 Windows，在专用测试虚拟机中确认 Secure Boot 已关闭，然后运行驱动光盘里的 `Stage.cmd` 预置驱动。如果脚本提示启用测试签名后重启，请保持安装显示选项，重启并再次运行 `Stage.cmd`，直到它确认驱动已加入 DriverStore。
+
+在 Windows 内关机并等待工作台显示已停止。打开设置，取消勾选安装显示，保存并启动。此时图形设备切为 Venus 单卡。在 Windows 中运行光盘上的 `Install.cmd` 完成安装，按提示重启并验证 WDDM。安装显示选项会跨重启保存，切换设备需要关机后修改。
+
+宿主 QEMU、渲染服务和 GPU 检查、驱动介质校验以及命令行启动示例见 [vgpu3d 后端](vgpu3d-backend.md)。选择游戏直显或系统桌面时可参考 [Windows 后端对照](windows-graphics-comparison.md)。
+
+Linux 构建使用 Qt 6.4 或更新版本的 Widgets、Network 和 Test，以及 CMake 和 C++17 编译器。
+
+```sh
+cmake -S . -B temp/linux-workbench -DCMAKE_BUILD_TYPE=Release
+cmake --build temp/linux-workbench --parallel
+QT_QPA_PLATFORM=offscreen ctest --test-dir temp/linux-workbench --output-on-failure
+cmake --install temp/linux-workbench --prefix "$PWD/temp/workbench-install"
+```
 
 ## 启动已配置的 Ubuntu
 

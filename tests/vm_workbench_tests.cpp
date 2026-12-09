@@ -1,7 +1,10 @@
 #include "main_window.h"
 #include "vm_console.h"
 #include "vm_profile.h"
+#include "vm_settings_dialog.h"
 
+#include <QComboBox>
+#include <QCheckBox>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -10,6 +13,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -49,6 +53,71 @@ class VmWorkbenchTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void freshProfilesOfferGfxstream()
+    {
+        const auto fresh = makeVmProfile(QStringLiteral("New VM"));
+        VmSettingsDialog dialog(fresh, {}, {}, {});
+        auto *graphics = dialog.findChild<QComboBox *>("graphicsPreset");
+        QVERIFY(graphics);
+        const int gfxstream = graphics->findText(QStringLiteral("gfxstream"), Qt::MatchContains);
+        QCOMPARE(gfxstream, 1);
+        QVERIFY(graphics->model()->flags(graphics->model()->index(gfxstream, 0)) & Qt::ItemIsEnabled);
+        graphics->setCurrentIndex(gfxstream);
+        QVERIFY(dialog.profile().vulkanEnabled);
+        QVERIFY(!dialog.profile().venusEnabled);
+        QCOMPARE(dialog.profile().accelerator, fresh.accelerator);
+        const int venus = graphics->findText(QStringLiteral("Venus"), Qt::MatchContains);
+#ifdef Q_OS_LINUX
+        QVERIFY(venus > gfxstream);
+#else
+        QCOMPARE(venus, -1);
+#endif
+    }
+
+#ifdef Q_OS_LINUX
+    void selectingVenusPreservesImportedSettingsUntilEdited()
+    {
+        auto imported = makeVmProfile(QStringLiteral("Imported Windows host"));
+        imported.accelerator = QStringLiteral("whpx");
+        imported.vulkanEnabled = true;
+        VmSettingsDialog dialog(imported, {}, {}, {});
+        auto *graphics = dialog.findChild<QComboBox *>("graphicsPreset");
+        auto *accelerator = dialog.findChild<QComboBox *>("acceleratorPreset");
+        auto *renderNode = dialog.findChild<QLineEdit *>("renderNodePath");
+        auto *code = dialog.findChild<QLineEdit *>("uefiCodePath");
+        auto *vars = dialog.findChild<QLineEdit *>("uefiVarsPath");
+        auto *installDisplay = dialog.findChild<QCheckBox *>("venusInstallDisplay");
+        QVERIFY(graphics && accelerator && renderNode && code && vars && installDisplay);
+        QCOMPARE(dialog.profile().accelerator, imported.accelerator);
+        QVERIFY(dialog.profile().vulkanEnabled);
+        QVERIFY(!dialog.profile().venusEnabled);
+
+        const int venus = graphics->findText(QStringLiteral("Venus"), Qt::MatchContains);
+        QVERIFY(venus >= 0);
+        graphics->setCurrentIndex(venus);
+        QCOMPARE(accelerator->currentData().toString(), QStringLiteral("kvm"));
+        renderNode->setText(QStringLiteral("/dev/dri/renderD129"));
+        code->setText(QStringLiteral("/opt/firmware/OVMF_CODE.fd"));
+        vars->setText(QStringLiteral("/srv/vms/windows/OVMF_VARS.fd"));
+        const auto edited = dialog.profile();
+        QVERIFY(edited.venusEnabled);
+        QVERIFY(!edited.vulkanEnabled);
+        QCOMPARE(edited.renderNode, renderNode->text());
+        QCOMPARE(edited.uefiCode, code->text());
+        QCOMPARE(edited.uefiVars, vars->text());
+        QVERIFY(!edited.venusInstallDisplay);
+        installDisplay->setChecked(true);
+        auto withInstallDisplay = dialog.profile();
+        QVERIFY(withInstallDisplay.venusInstallDisplay);
+        VmSettingsDialog reopened(withInstallDisplay, {}, {}, {});
+        auto *persistedDisplay = reopened.findChild<QCheckBox *>("venusInstallDisplay");
+        QVERIFY(persistedDisplay && persistedDisplay->isChecked());
+        persistedDisplay->setChecked(false);
+        QVERIFY(reopened.profile().venusEnabled);
+        QVERIFY(!reopened.profile().venusInstallDisplay);
+    }
+#endif
+
     void profileSelectionChangesWorkspace()
     {
         const QTemporaryDir directory;
@@ -59,8 +128,15 @@ private slots:
         qputenv("EASY_VULKAN_QEMU_PROFILE_STORE", QFile::encodeName(path));
         auto ubuntu = makeVmProfile(QStringLiteral("Ubuntu Vulkan"));
         auto windows = makeVmProfile(QStringLiteral("Windows 11"));
+        auto wddm = makeVmProfile(QStringLiteral("Windows WDDM"));
         ubuntu.vulkanEnabled = true;
-        QVERIFY(VmProfileStore(path).save({ubuntu, windows}));
+        wddm.accelerator = QStringLiteral("kvm");
+        wddm.venusEnabled = true;
+        auto install = makeVmProfile(QStringLiteral("Windows VGA setup"));
+        install.accelerator = wddm.accelerator;
+        install.venusEnabled = true;
+        install.venusInstallDisplay = true;
+        QVERIFY(VmProfileStore(path).save({ubuntu, windows, wddm, install}));
         MainWindow window;
         window.setAttribute(Qt::WA_DontShowOnScreen);
         window.show();
@@ -68,11 +144,27 @@ private slots:
         auto *tabs = window.findChild<QTabWidget *>(QStringLiteral("vmTabs"));
         auto *vulkan = window.findChild<QLabel *>(QStringLiteral("vmVulkanStatus"));
         QVERIFY(list && tabs && vulkan);
-        QCOMPARE(list->count(), 2);
+        auto *display = window.findChild<QLabel *>("vmDisplaySummary");
+        auto *details = window.findChild<QLabel *>("vulkanCheckDetails");
+        auto *verify = window.findChild<QPushButton *>("verifyVulkanButton");
+        QVERIFY(display && details && verify);
+        QCOMPARE(list->count(), 4);
         list->setCurrentRow(0);
         QCOMPARE(vulkan->text(), QStringLiteral("未初始化"));
         list->setCurrentRow(1);
         QCOMPARE(vulkan->text(), QStringLiteral("未启用"));
+        list->setCurrentRow(2);
+        QVERIFY(display->text().contains(QStringLiteral("Venus")));
+        QVERIFY(details->text().contains(QStringLiteral("WDDM")));
+        QVERIFY(!details->text().contains(QStringLiteral("SSH")));
+        QVERIFY(verify->isHidden() && !verify->isEnabled());
+        list->setCurrentRow(3);
+        QVERIFY(display->text().contains(QStringLiteral("VGA")));
+        QCOMPARE(vulkan->text(), QStringLiteral("标准 VGA"));
+        QVERIFY(details->text().contains(QStringLiteral("Stage.cmd")));
+        QVERIFY(verify->isHidden() && !verify->isEnabled());
+        list->setCurrentRow(0);
+        QVERIFY(!verify->isHidden());
         tabs->setCurrentIndex(1);
         QVERIFY(window.findChild<VmConsole *>(QStringLiteral("vmConsole")));
     }

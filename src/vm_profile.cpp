@@ -13,6 +13,9 @@
 #include <QUuid>
 
 #include <utility>
+#ifdef Q_OS_LINUX
+#include <sys/stat.h>
+#endif
 
 namespace launcher {
 namespace {
@@ -83,12 +86,17 @@ bool validIdentity(const VmProfile &profile, const QSet<QString> &usedIds)
 VmProfile withAbsolutePaths(VmProfile profile, const QDir &directory)
 {
     const auto resolve = [&directory](QString &path) {
-        if (!path.isEmpty() && QDir::isRelativePath(path)) {
+        // Portable libraries may contain paths belonging to a Windows host.
+        static const QRegularExpression windowsAbsolute(QStringLiteral(R"(^([A-Za-z]:[/\\]|\\\\))"));
+        if (!path.isEmpty() && QDir::isRelativePath(path) && !windowsAbsolute.match(path).hasMatch()) {
             path = QDir::cleanPath(directory.absoluteFilePath(path));
         }
     };
     resolve(profile.qemuDirectory);
     resolve(profile.firmwareDirectory);
+    resolve(profile.uefiCode);
+    resolve(profile.uefiVars);
+    resolve(profile.renderNode);
     resolve(profile.baseImage);
     resolve(profile.diskImage);
     resolve(profile.isoImage);
@@ -96,6 +104,30 @@ VmProfile withAbsolutePaths(VmProfile profile, const QDir &directory)
     resolve(profile.sshIdentityFile);
     resolve(profile.sshKnownHostsFile);
     return profile;
+}
+
+bool uniqueFirmwareStores(const QVector<VmProfile> &profiles, QString *error)
+{
+    QSet<QString> inUse;
+    QSet<QString> images;
+    for (const auto &profile : profiles) {
+        for (const auto &path : {profile.diskImage, profile.baseImage, profile.isoImage, profile.seedImage}) {
+            if (!path.isEmpty()) images.insert(comparablePath(path));
+        }
+        if (profile.venusEnabled && !profile.uefiCode.isEmpty()) {
+            images.insert(comparablePath(profile.uefiCode));
+        }
+    }
+    for (const auto &profile : profiles) {
+        if (!profile.venusEnabled || profile.uefiVars.isEmpty()) continue;
+        const auto vars = comparablePath(profile.uefiVars);
+        if (images.contains(vars) || inUse.contains(vars)) {
+            if (error) *error = QStringLiteral("虚拟机 %1 的可写 UEFI VARS 与配置库中其他介质共用文件。").arg(profile.name);
+            return false;
+        }
+        inUse.insert(vars);
+    }
+    return true;
 }
 
 QJsonObject toJson(const VmProfile &profile)
@@ -117,6 +149,11 @@ QJsonObject toJson(const VmProfile &profile)
         {QStringLiteral("sshIdentityFile"), profile.sshIdentityFile},
         {QStringLiteral("sshKnownHostsFile"), profile.sshKnownHostsFile},
         {QStringLiteral("vulkanEnabled"), profile.vulkanEnabled},
+        {QStringLiteral("venusEnabled"), profile.venusEnabled},
+        {QStringLiteral("venusInstallDisplay"), profile.venusInstallDisplay},
+        {QStringLiteral("renderNode"), profile.renderNode},
+        {QStringLiteral("uefiCode"), profile.uefiCode},
+        {QStringLiteral("uefiVars"), profile.uefiVars},
         {QStringLiteral("networkEnabled"), profile.networkEnabled},
         {QStringLiteral("accelerator"), profile.accelerator},
         {QStringLiteral("diskBus"), profile.diskBus},
@@ -143,6 +180,11 @@ VmProfile fromJson(const QJsonObject &value)
     profile.sshIdentityFile = value.value(QStringLiteral("sshIdentityFile")).toString();
     profile.sshKnownHostsFile = value.value(QStringLiteral("sshKnownHostsFile")).toString();
     profile.vulkanEnabled = value.value(QStringLiteral("vulkanEnabled")).toBool(profile.vulkanEnabled);
+    profile.venusEnabled = value.value(QStringLiteral("venusEnabled")).toBool(false);
+    profile.venusInstallDisplay = value.value(QStringLiteral("venusInstallDisplay")).toBool(false);
+    profile.renderNode = value.value(QStringLiteral("renderNode")).toString(profile.renderNode);
+    profile.uefiCode = value.value(QStringLiteral("uefiCode")).toString();
+    profile.uefiVars = value.value(QStringLiteral("uefiVars")).toString();
     profile.networkEnabled = value.value(QStringLiteral("networkEnabled")).toBool(profile.networkEnabled);
     profile.accelerator = value.value(QStringLiteral("accelerator")).toString(profile.accelerator);
     profile.diskBus = value.value(QStringLiteral("diskBus")).toString(profile.diskBus);
@@ -161,8 +203,17 @@ VmProfile makeVmProfile(const QString &name)
     VmProfile profile;
     profile.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     profile.name = name;
+#ifdef Q_OS_LINUX
+    profile.accelerator = QStringLiteral("kvm");
+#endif
     profile.qemuDirectory = qEnvironmentVariable("EASY_VULKAN_QEMU_RUNTIME_DIR");
     if (profile.qemuDirectory.isEmpty()) {
+#ifdef Q_OS_LINUX
+        const QString executable = QStandardPaths::findExecutable(QStringLiteral("qemu-system-x86_64"));
+        if (!executable.isEmpty()) {
+            profile.qemuDirectory = QFileInfo(executable).absolutePath();
+        }
+#else
         const QString localRuntime = QStringLiteral("D:/code/qemu/build-windows-rutabaga");
         if (QFileInfo(QDir(localRuntime).filePath(QStringLiteral("qemu-system-x86_64.exe"))).isFile()) {
             profile.qemuDirectory = localRuntime;
@@ -172,6 +223,7 @@ VmProfile makeVmProfile(const QString &name)
                 profile.qemuDirectory = QFileInfo(executable).absolutePath();
             }
         }
+#endif
     }
     if (!profile.qemuDirectory.isEmpty()) {
         const QString firmware = QDir::cleanPath(QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("../pc-bios")));
@@ -182,14 +234,26 @@ VmProfile makeVmProfile(const QString &name)
     return profile;
 }
 
+static QString vmTool(const VmProfile &profile, const QString &name)
+{
+    const QDir directory(profile.qemuDirectory);
+#ifdef Q_OS_LINUX
+    if (profile.venusEnabled || profile.accelerator == QStringLiteral("kvm")
+        || QFileInfo::exists(directory.filePath(name))) {
+        return directory.absoluteFilePath(name);
+    }
+#endif
+    return directory.absoluteFilePath(name + QStringLiteral(".exe"));
+}
+
 QString vmQemuBinary(const VmProfile &profile)
 {
-    return QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("qemu-system-x86_64.exe"));
+    return vmTool(profile, QStringLiteral("qemu-system-x86_64"));
 }
 
 QString vmImageTool(const VmProfile &profile)
 {
-    return QDir(profile.qemuDirectory).absoluteFilePath(QStringLiteral("qemu-img.exe"));
+    return vmTool(profile, QStringLiteral("qemu-img"));
 }
 
 QString vmGuestIdentityFile(const VmProfile &profile)
@@ -214,6 +278,9 @@ QString vmSshExecutable()
 QStringList vulkanGuestConfigurationIssues(const VmProfile &profile)
 {
     QStringList issues;
+    if (profile.venusEnabled) {
+        return {QStringLiteral("请在 Windows 客体运行 vgpu3d 图形验证。")};
+    }
     if (!profile.vulkanEnabled) {
         issues.append(QStringLiteral("请在“常规与硬件”中选择 Vulkan（gfxstream）图形设备。"));
     }
@@ -256,7 +323,7 @@ QStringList validateVmProfile(const VmProfile &profile)
     }
     if (profile.qemuDirectory.isEmpty() || !QFileInfo(vmQemuBinary(profile)).isFile()
         || !QFileInfo(vmImageTool(profile)).isFile()) {
-        errors.append(QStringLiteral("请选择同时包含 qemu-system-x86_64.exe 和 qemu-img.exe 的 QEMU 目录。"));
+        errors.append(QStringLiteral("请选择包含本平台 qemu-system-x86_64 和 qemu-img 的 QEMU 目录。"));
     }
     if (!profile.firmwareDirectory.isEmpty() && !QFileInfo(profile.firmwareDirectory).isDir()) {
         errors.append(QStringLiteral("固件目录不存在。"));
@@ -274,8 +341,12 @@ QStringList validateVmProfile(const VmProfile &profile)
         || (profile.hostSshPort != 0 && !profile.networkEnabled)) {
         errors.append(QStringLiteral("SSH 转发需要启用网络并指定有效的本机端口。"));
     }
-    if (profile.accelerator != QStringLiteral("whpx") && profile.accelerator != QStringLiteral("tcg")) {
-        errors.append(QStringLiteral("请选择 WHPX 或 TCG。"));
+    bool validAccelerator = profile.accelerator == QStringLiteral("whpx") || profile.accelerator == QStringLiteral("tcg");
+#ifdef Q_OS_LINUX
+    validAccelerator = validAccelerator || profile.accelerator == QStringLiteral("kvm");
+#endif
+    if (!validAccelerator) {
+        errors.append(QStringLiteral("请选择宿主支持的 QEMU 加速器。"));
     }
     if (profile.diskBus != QStringLiteral("virtio") && profile.diskBus != QStringLiteral("ide")) {
         errors.append(QStringLiteral("请选择 VirtIO 或 IDE 磁盘接口。"));
@@ -302,6 +373,38 @@ QStringList validateVmProfile(const VmProfile &profile)
     checkInput(profile.baseImage, QStringLiteral("基础镜像"));
     checkInput(profile.isoImage, QStringLiteral("安装 ISO"));
     checkInput(profile.seedImage, QStringLiteral("初始化镜像"));
+    if (profile.venusEnabled) {
+#ifndef Q_OS_LINUX
+        errors.append(QStringLiteral("vgpu3d/Venus 后端需要 Linux KVM 宿主。"));
+#endif
+        if (profile.vulkanEnabled || profile.accelerator != QStringLiteral("kvm")) {
+            errors.append(QStringLiteral("vgpu3d 需要选择 KVM 以及单一 Venus 图形设备。"));
+        }
+#ifdef Q_OS_LINUX
+        const QFileInfo node(profile.renderNode);
+        struct stat deviceInfo{};
+        if (!profile.venusInstallDisplay && (::stat(QFile::encodeName(profile.renderNode).constData(), &deviceInfo) != 0
+            || !S_ISCHR(deviceInfo.st_mode) || !node.isReadable() || !node.isWritable()
+            || !QFileInfo(node.canonicalFilePath()).fileName().startsWith(QStringLiteral("renderD")))) {
+            errors.append(QStringLiteral("请选择当前用户可读写的 DRM render node。"));
+        }
+#endif
+        if (!QFileInfo(profile.uefiCode).isFile() || !QFileInfo(profile.uefiCode).isReadable()) {
+            errors.append(QStringLiteral("请选择可读的 OVMF CODE 固件文件。"));
+        }
+        if (!QFileInfo(profile.uefiVars).isFile() || !QFileInfo(profile.uefiVars).isWritable()) {
+            errors.append(QStringLiteral("请选择本虚拟机独占的可写 OVMF VARS 副本。"));
+        }
+        if (!profile.uefiVars.isEmpty()) {
+            for (const auto &other : {profile.uefiCode, profile.diskImage, profile.baseImage,
+                                       profile.seedImage, profile.isoImage}) {
+                if (!other.isEmpty() && comparablePath(profile.uefiVars) == comparablePath(other)) {
+                    errors.append(QStringLiteral("可写 VARS 必须与固件、磁盘和安装介质使用不同文件。"));
+                    break;
+                }
+            }
+        }
+    }
 
     static const QSet<QString> managedOptions{
         QStringLiteral("-name"), QStringLiteral("-L"), QStringLiteral("-machine"),
@@ -320,7 +423,9 @@ QStringList validateVmProfile(const VmProfile &profile)
         if (option.startsWith(QStringLiteral("--"))) {
             option.remove(0, 1);
         }
-        if (managedOptions.contains(option)) {
+        if (managedOptions.contains(option) || (profile.venusEnabled &&
+            (option == QStringLiteral("-object") || option == QStringLiteral("-cpu")
+             || option == QStringLiteral("-bios") || option == QStringLiteral("-pflash")))) {
             errors.append(QStringLiteral("参数 %1 由管理器设置。").arg(option));
         }
     }
@@ -329,14 +434,17 @@ QStringList validateVmProfile(const VmProfile &profile)
 
 QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
 {
+    const bool venusGraphics = profile.venusEnabled && !profile.venusInstallDisplay;
     QStringList args{
         QStringLiteral("-name"), qemuOptionPath(profile.name),
-        QStringLiteral("-machine"), QStringLiteral("q35"),
+        QStringLiteral("-machine"), profile.venusEnabled ? QStringLiteral("q35,memory-backend=vmram") : QStringLiteral("q35"),
         QStringLiteral("-accel"), profile.accelerator,
         QStringLiteral("-m"), QString::number(profile.memoryMiB),
         QStringLiteral("-smp"), QString::number(profile.cpuCount),
-        QStringLiteral("-display"), QStringLiteral("none"),
-        QStringLiteral("-vga"), QStringLiteral("std"),
+        QStringLiteral("-display"), venusGraphics
+            ? QStringLiteral("egl-headless,rendernode=%1").arg(qemuOptionPath(profile.renderNode)) : QStringLiteral("none"),
+        QStringLiteral("-vga"), venusGraphics
+                                    ? QStringLiteral("none") : QStringLiteral("std"),
         QStringLiteral("-vnc"), QStringLiteral("127.0.0.1:30,to=99"),
         QStringLiteral("-qmp"), QStringLiteral("tcp:127.0.0.1:%1,server=on,wait=off").arg(qmpPort),
         QStringLiteral("-device"), QStringLiteral("qemu-xhci"),
@@ -363,7 +471,18 @@ QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
         network += QStringLiteral(",hostfwd=tcp:127.0.0.1:%1-:22").arg(profile.hostSshPort);
     }
     args << QStringLiteral("-nic") << (profile.networkEnabled ? network : QStringLiteral("none"));
-    if (profile.vulkanEnabled) {
+    if (profile.venusEnabled) {
+        args << QStringLiteral("-object")
+             << QStringLiteral("memory-backend-memfd,id=vmram,size=%1M,share=on").arg(profile.memoryMiB)
+             << QStringLiteral("-cpu") << QStringLiteral("host")
+             << QStringLiteral("-drive")
+             << QStringLiteral("if=pflash,unit=0,format=raw,readonly=on,file=%1").arg(qemuOptionPath(profile.uefiCode))
+             << QStringLiteral("-drive")
+             << QStringLiteral("if=pflash,unit=1,format=raw,file=%1").arg(qemuOptionPath(profile.uefiVars));
+        if (venusGraphics) {
+            args << QStringLiteral("-device") << QStringLiteral("virtio-vga-gl,blob=true,hostmem=4G,venus=true");
+        }
+    } else if (profile.vulkanEnabled) {
         args << QStringLiteral("-device")
              << QStringLiteral("virtio-gpu-rutabaga-pci,gfxstream-vulkan=on,wsi=surfaceless,hostmem=512M");
     }
@@ -430,7 +549,7 @@ QVector<VmProfile> VmProfileStore::load(QString *error) const
         usedIds.insert(profile.id);
         profiles.append(std::move(profile));
     }
-    return profiles;
+    return uniqueFirmwareStores(profiles, error) ? profiles : QVector<VmProfile>{};
 }
 
 bool VmProfileStore::save(const QVector<VmProfile> &profiles, QString *error) const
@@ -438,6 +557,7 @@ bool VmProfileStore::save(const QVector<VmProfile> &profiles, QString *error) co
     if (error) {
         error->clear();
     }
+    if (!uniqueFirmwareStores(profiles, error)) return false;
     QSet<QString> usedIds;
     QJsonArray array;
     for (const auto &profile : profiles) {

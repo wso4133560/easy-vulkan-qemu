@@ -69,6 +69,7 @@ private:
     QString m_lastError;
     QString m_newDiskPath;
     std::unique_ptr<QLockFile> m_diskLock;
+    std::unique_ptr<QLockFile> m_varsLock;
     quint16 m_qmpPort = 0;
     quint16 m_consolePort = 0;
     int m_connectAttempts = 0;

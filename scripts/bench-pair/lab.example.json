@@ -1,0 +1,38 @@
+{
+  "native_display": [1920, 1080],
+  "environment": {"DISPLAY": ":0", "XAUTHORITY": "/path/to/desktop/Xauthority"},
+  "weston": {
+    "binary": "/usr/bin/weston",
+    "arguments": ["--backend=x11-backend.so", "--shell=kiosk-shell.so", "--no-config"]
+  },
+  "renderer": {
+    "binary": "/path/to/vulkan_remoting_server",
+    "environment": {
+      "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/nvidia_icd.json",
+      "VK_REMOTING_IVSHMEM_FILE": "/path/to/ivshmem-memory",
+      "VK_REMOTING_DIRECT_SOCKET": "/path/to/renderer.sock",
+      "VK_REMOTING_EXPERIMENTAL_COHERENT": "1",
+      "VK_REMOTING_DIRECT_MAP": "1",
+      "VK_REMOTING_COMMAND_RING": "1",
+      "VK_REMOTING_WAIT_COMPLETION": "1",
+      "VK_REMOTING_READY_WAIT": "1"
+    }
+  },
+  "easy": {
+    "qmp": "/path/to/easy/control.sock",
+    "serial": "/path/to/easy/serial.log",
+    "cd_device": "ide1-cd0",
+    "iso_host_dir": "/path/to/easy/isos",
+    "iso_qemu_dir": "/path/to/easy/isos",
+    "windows_cd_letter": "D",
+    "renderer_guest_host": "10.0.2.2"
+  },
+  "venus": {
+    "qmp": "/path/to/venus/control.sock",
+    "serial": "/path/to/venus/serial.log",
+    "cd_device": "ide1-cd0",
+    "iso_host_dir": "/host/path/to/venus/share",
+    "iso_qemu_dir": "/work/share",
+    "windows_cd_letter": "D"
+  }
+}

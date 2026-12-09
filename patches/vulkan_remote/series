@@ -1,0 +1,16 @@
+411bfb82-mapped-readback.patch
+411bfb82-ivshmem-readback.patch
+411bfb82-coherent-merge.patch
+411bfb82-fused-readback-experimental.patch
+411bfb82-pnext-release-test.patch
+411bfb82-shared-transport.patch
+411bfb82-control-frames.patch
+411bfb82-recording-boundaries.patch
+411bfb82-ready-fence-wait.patch
+411bfb82-lz4-upload.patch
+411bfb82-vkquake-mapped-recording.patch
+411bfb82-vkquake-sync-roundtrips.patch
+q2-dedicated-allocation.patch
+dxvk-legacy-d3d11.patch
+411bfb82-desktop-present.patch
+windows-sample-name.patch
