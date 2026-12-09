@@ -5,7 +5,7 @@
 在 MSYS2 UCRT64 环境编译探针及 shader（需要 GCC、Vulkan 开发包与 glslangValidator）：
 
 ```sh
-gcc -std=c11 -O3 -Wall -Wextra -Werror -static control-depth.c -o probe.exe -lvulkan-1
+gcc -std=c11 -O3 -Wall -Wextra -Werror -static control-depth.c -o probe.exe -l:libvulkan-1.dll.a
 glslangValidator -V ../vk-readback.comp -o r256.spv
 sed 's/round < 256/round < 16384/' ../vk-readback.comp > r16384.comp
 glslangValidator -V r16384.comp -o r16384.spv
@@ -28,4 +28,22 @@ probe.exe dense256.spv 0 256 4 dense 192
 
 ```cmd
 probe.exe r16384.spv 0 16384 2 clean 128 group-batch
+```
+
+## 成组等待和提交
+
+同一队列上的独立命令可使用以下回收方式。每个槽的输出、种子与完整性校验仍然独立。
+
+| 模式 | 提交与完成通知 |
+|---|---|
+| `group-wait` | 每槽立即提交，使用各自的 fence。整组用一次 wait-all 等待，逐槽读取，再一次重置整组 fence。 |
+| `split-submit` | 先录完整组，再按序分别提交。仅在最后一次提交挂上覆盖该组的 fence，随后等待并重置一次。 |
+| `group-submit` | 先录完整组，一次提交多个命令缓冲区。整组共用一个 fence，随后等待并重置一次。 |
+
+`API_CALLS` 统计正式窗口的提交、等待、重置 API 调用。`READY_TO_READ_US` 从该命令录制完毕计至客体首次读取，包含凑批时间。`LAT_US` 从实际提交开始计时。深度 2 时可取每对中第一条记录来评估首个结果延迟。共享调用的耗时只计一次，`MEAN_US` 按派发数摊销，wait 统计实际等待调用的耗时。
+
+```cmd
+probe.exe r256.spv 0 256 2 clean 128 group-wait
+probe.exe r256.spv 0 256 2 clean 128 split-submit
+probe.exe r256.spv 0 256 2 clean 128 group-submit
 ```

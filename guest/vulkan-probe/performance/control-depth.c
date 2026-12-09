@@ -48,7 +48,7 @@ typedef struct {
 } Slot;
 typedef struct {
     uint32_t serial, delta, slot_id, pushed, first;
-    int64_t begin_ticks, end_ticks;
+    int64_t begin_ticks, end_ticks, recorded_at, read_at;
     int64_t write_ticks, record_ticks, submit_start, submit_ticks, wait_ticks;
     int64_t visible_ticks, verify_ticks, reset_ticks;
 } Sample;
@@ -62,8 +62,8 @@ typedef struct {
     Sample samples[MAX_SAMPLES];
     uint32_t serial, depth;
     Mode mode;
-    enum { ROLLING, GROUP_SINGLE, GROUP_BATCH } reset_mode;
-    uint32_t reset_calls;
+    enum { ROLLING, GROUP_SINGLE, GROUP_BATCH, GROUP_WAIT, SPLIT_SUBMIT, GROUP_SUBMIT } reset_mode;
+    uint32_t submit_calls, wait_calls, reset_calls;
     int64_t frequency;
 } Run;
 static Run run;
@@ -83,10 +83,10 @@ static uint32_t reverse18(uint32_t n) {
     }
     return value;
 }
-static void issue(uint32_t id, uint32_t slot_id) {
+static void record(uint32_t id, uint32_t slot_id) {
     Slot *slot = &run.slots[slot_id];
     Sample *sample = &run.samples[id];
-    sample->reset_ticks = 0;
+    *sample = (Sample){0};
     sample->serial = run.serial++;
     if (sample->serial >= word_count) fail("unique seed space exhausted");
     sample->delta = reverse18(sample->serial);
@@ -121,23 +121,54 @@ static void issue(uint32_t id, uint32_t slot_id) {
     int64_t end_start = now();
     CHECK(vkEndCommandBuffer(slot->command));
     sample->end_ticks = now() - end_start;
-    VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &slot->command,
-    };
-    sample->submit_start = now();
-    sample->record_ticks = sample->submit_start - record_start;
-    CHECK(vkQueueSubmit(run.queue, 1, &submit, slot->fence));
-    sample->submit_ticks = now() - sample->submit_start;
+    sample->recorded_at = now();
+    sample->record_ticks = sample->recorded_at - record_start;
 }
-static void retire(uint32_t id) {
+
+static VkFence sample_fence(uint32_t id) {
+    return run.slots[run.samples[id].slot_id].fence;
+}
+
+static void submit_commands(uint32_t first, uint32_t end, VkFence fence) {
+    VkCommandBuffer commands[MAX_SLOTS];
+    for (uint32_t i = first; i < end; ++i)
+        commands[i - first] = run.slots[run.samples[i].slot_id].command;
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = end - first,
+        .pCommandBuffers = commands,
+    };
+    int64_t start = now();
+    CHECK(vkQueueSubmit(run.queue, 1, &submit, fence));
+    run.samples[first].submit_ticks = now() - start;
+    ++run.submit_calls;
+    for (uint32_t i = first; i < end; ++i) run.samples[i].submit_start = start;
+}
+
+// Both shared-fence variants record the entire batch before its first submit.
+static void submit_batch(uint32_t first, uint32_t end) {
+    VkFence fence = sample_fence(first);
+    if (run.reset_mode == SPLIT_SUBMIT) {
+        for (uint32_t i = first; i < end; ++i)
+            submit_commands(i, i + 1, i + 1 == end ? fence : VK_NULL_HANDLE);
+    } else {
+        submit_commands(first, end, fence);
+    }
+}
+
+static void wait_fences(uint32_t id, uint32_t count, const VkFence *fences) {
+    int64_t start = now();
+    CHECK(vkWaitForFences(run.device, count, fences, VK_TRUE, UINT64_C(15000000000)));
+    run.samples[id].wait_ticks += now() - start;
+    ++run.wait_calls;
+}
+
+static void read_and_verify(uint32_t id) {
     Sample *sample = &run.samples[id];
     Slot *slot = &run.slots[sample->slot_id];
-    int64_t wait_start = now();
-    CHECK(vkWaitForFences(run.device, 1, &slot->fence, VK_TRUE, UINT64_C(15000000000)));
     sample->first = *(volatile const uint32_t *)slot->words;
     int64_t verified_start = now();
+    sample->read_at = verified_start;
     sample->visible_ticks = verified_start - sample->submit_start;
-    sample->wait_ticks = verified_start - wait_start;
     // XOR with delta only permutes contiguous blocks of this many words.
     uint32_t block = sample->delta ? sample->delta & (0u - sample->delta) : word_count;
     for (uint32_t i = 0; i < word_count; i += block) {
@@ -160,13 +191,18 @@ static void retire(uint32_t id) {
 static void retire_slots(uint32_t first, uint32_t end) {
     VkFence fences[MAX_SLOTS];
     uint32_t count = end - first;
+    int shared = run.reset_mode == SPLIT_SUBMIT || run.reset_mode == GROUP_SUBMIT;
+    uint32_t fence_count = shared ? 1 : count;
+    for (uint32_t i = 0; i < fence_count; ++i) fences[i] = sample_fence(first + i);
+    int wait_together = shared || run.reset_mode == GROUP_WAIT;
+    if (wait_together) wait_fences(first, fence_count, fences);
     for (uint32_t i = 0; i < count; ++i) {
-        retire(first + i);
-        fences[i] = run.slots[run.samples[first + i].slot_id].fence;
+        if (!wait_together) wait_fences(first + i, 1, &fences[i]);
+        read_and_verify(first + i);
     }
     int64_t start = now();
-    if (run.reset_mode == GROUP_BATCH) {
-        CHECK(vkResetFences(run.device, count, fences));
+    if (run.reset_mode != ROLLING && run.reset_mode != GROUP_SINGLE) {
+        CHECK(vkResetFences(run.device, fence_count, fences));
         ++run.reset_calls;
     } else {
         for (uint32_t i = 0; i < count; ++i) {
@@ -178,7 +214,9 @@ static void retire_slots(uint32_t first, uint32_t end) {
     run.samples[end - 1].reset_ticks += now() - start;
 }
 static uint32_t phase(uint32_t minimum, int seconds, int64_t *duration) {
-    uint32_t issued = 0, retired = 0;
+    uint32_t issued = 0, retired = 0, submitted = 0;
+    int shared = run.reset_mode == SPLIT_SUBMIT || run.reset_mode == GROUP_SUBMIT;
+    run.submit_calls = run.wait_calls = 0;
     run.reset_calls = 0;
     int64_t start = now();
     int64_t deadline = start + seconds * run.frequency;
@@ -189,9 +227,17 @@ static uint32_t phase(uint32_t minimum, int seconds, int64_t *duration) {
             retired = end;
         }
         if (issued >= MAX_SAMPLES) fail("timing sample capacity exhausted");
-        issue(issued, issued % run.depth);
+        record(issued, issued % run.depth);
         ++issued;
+        if (!shared) {
+            submit_commands(submitted, issued, sample_fence(submitted));
+            submitted = issued;
+        } else if (issued - submitted == run.depth) {
+            submit_batch(submitted, issued);
+            submitted = issued;
+        }
     }
+    if (submitted < issued) submit_batch(submitted, issued);
     while (retired < issued) {
         uint32_t end = run.reset_mode == ROLLING ? retired + 1 : issued;
         retire_slots(retired, end);
@@ -207,10 +253,13 @@ static unsigned argument(const char *s, unsigned maximum) {
     return (unsigned)n;
 }
 int main(int argc, char **argv) {
-    if (argc != 7 && argc != 8) fail("usage: probe SHADER.spv SECONDS ROUNDS DEPTH clean|write|dense DISPATCHES [rolling|group-single|group-batch]");
+    if (argc != 7 && argc != 8) fail("usage: probe SHADER.spv SECONDS ROUNDS DEPTH clean|write|dense DISPATCHES [rolling|group-single|group-batch|group-wait|split-submit|group-submit]");
     if (argc == 8) {
         if (!strcmp(argv[7], "group-batch")) run.reset_mode = GROUP_BATCH;
         else if (!strcmp(argv[7], "group-single")) run.reset_mode = GROUP_SINGLE;
+        else if (!strcmp(argv[7], "group-wait")) run.reset_mode = GROUP_WAIT;
+        else if (!strcmp(argv[7], "split-submit")) run.reset_mode = SPLIT_SUBMIT;
+        else if (!strcmp(argv[7], "group-submit")) run.reset_mode = GROUP_SUBMIT;
         else if (strcmp(argv[7], "rolling")) fail("invalid reset mode");
     }
     unsigned fixed = argument(argv[6], MAX_SAMPLES);
@@ -415,6 +464,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
     uint32_t count = phase(fixed ? fixed : run.depth, seconds, &elapsed);
     printf("RESET_CALLS %u\n", run.reset_calls);
+    printf("API_CALLS submit=%u wait=%u reset=%u\n", run.submit_calls, run.wait_calls, run.reset_calls);
     puts("TIMED_END");
     fflush(stdout);
     int64_t checks = 0;
@@ -429,6 +479,7 @@ int main(int argc, char **argv) {
         totals[4] += s->wait_ticks;
         totals[5] += s->reset_ticks;
         totals[6] += s->visible_ticks;
+        printf("READY_TO_READ_US %.3f\n", us(s->read_at - s->recorded_at));
         printf("LAT_US %.3f\n", us(s->visible_ticks));
     }
     printf("MEAN_US begin=%.3f record_body=%.3f end=%.3f submit=%.3f wait=%.3f reset=%.3f submit_to_read=%.3f\n",

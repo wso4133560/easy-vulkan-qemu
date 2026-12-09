@@ -32,3 +32,10 @@
 - [x] 5.2 记录单 fence 到达时的就绪比例和原工作线程的启动等待，支持原地完成成功及零超时回复；对其他等待验证同连接继续提交、有限超时和多 fence 语义。
 
 实验数据、启用条件与重放入口见 [Windows Vulkan fence 性能报告](../../../docs/windows-vulkan-fence-performance.md)。
+
+## 6. 成组等待和提交实验
+
+- [x] 6.1 在 Windows 客体比较逐个等待和一次 wait-all，保持独立提交和批量重置。
+- [x] 6.2 在相同的录制顺序和共享 fence 下比较两次提交与一次提交，并对照滚动回收。核验逐派发数据、奇数尾批、协议调用次数及首结果 P95。
+
+测量数据见 [Windows Vulkan 合并等待和提交实验](../../../docs/windows-vulkan-paired-submit.md)。
