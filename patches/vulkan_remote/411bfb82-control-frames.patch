@@ -1,0 +1,104 @@
+diff --git a/common/wire.cpp b/common/wire.cpp
+index b27192b..28e16fd 100644
+--- a/common/wire.cpp
++++ b/common/wire.cpp
+@@ -130,8 +130,18 @@ bool read_all(socket_t fd, void* data, size_t size) {
+ bool send_message(socket_t fd, uint32_t opcode, const std::vector<char>& payload,
+                   uint64_t request_id) {
+     MessageHeader header{opcode, static_cast<uint32_t>(payload.size()), request_id};
++    if (payload.empty()) return write_all(fd, &header, sizeof(header));
++
++    // Keep short control frames in one socket write. The Windows guest pays
++    // a virtual NIC transition even when only a few payload bytes follow.
++    constexpr size_t kSmallPayload = 256;
++    if (payload.size() <= kSmallPayload) {
++        char frame[sizeof(header) + kSmallPayload];
++        memcpy(frame, &header, sizeof(header));
++        memcpy(frame + sizeof(header), payload.data(), payload.size());
++        return write_all(fd, frame, sizeof(header) + payload.size());
++    }
+     if (!write_all(fd, &header, sizeof(header))) return false;
+-    if (payload.empty()) return true;
+     return write_all(fd, payload.data(), payload.size());
+ }
+ 
+diff --git a/server/direct_map.cpp b/server/direct_map.cpp
+index 214d5e3..c81c5a8 100644
+--- a/server/direct_map.cpp
++++ b/server/direct_map.cpp
+@@ -198,9 +198,14 @@ bool DirectArena::buffer_supported(VkDevice device,const VkBufferCreateInfo& inf
+     return (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) && !(features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+ }
+ 
+-VkDeviceMemory DirectArena::allocate(VkDevice device,uint64_t bytes,uint32_t& offset) {
++VkDeviceMemory DirectArena::allocate(VkDevice device,uint64_t bytes,uint32_t& offset,bool& pool_limited) {
++    pool_limited = false;
+     const auto it=slabs.find(device);
+-    if (it==slabs.end() || !bytes || bytes > kDirectEnd-kDirectBegin) return VK_NULL_HANDLE;
++    if (it==slabs.end() || !bytes) return VK_NULL_HANDLE;
++    if (bytes > kDirectEnd-kDirectBegin) {
++        pool_limited = true;
++        return VK_NULL_HANDLE;
++    }
+     const size_t count=(bytes+kDirectGranule-1)/kDirectGranule;
+     size_t run=0;
+     for (size_t i=0; i<used.size(); ++i) {
+@@ -211,6 +216,7 @@ VkDeviceMemory DirectArena::allocate(VkDevice device,uint64_t bytes,uint32_t& of
+         offset=kDirectBegin+static_cast<uint32_t>(start)*kDirectGranule;
+         return it->second;
+     }
++    pool_limited = true;  // No contiguous run of the required length.
+     return VK_NULL_HANDLE;
+ }
+ 
+diff --git a/server/direct_map.hpp b/server/direct_map.hpp
+index e714ffd..330d11a 100644
+--- a/server/direct_map.hpp
++++ b/server/direct_map.hpp
+@@ -26,7 +26,7 @@ public:
+             ? VK_ERROR_DEVICE_LOST : result;
+     }
+     bool buffer_supported(VkDevice device, const VkBufferCreateInfo& info) const;
+-    VkDeviceMemory allocate(VkDevice device, uint64_t bytes, uint32_t& offset);
++    VkDeviceMemory allocate(VkDevice device, uint64_t bytes, uint32_t& offset, bool& pool_limited);
+     void release(uint32_t offset, uint64_t bytes);
+     VkPhysicalDevice physical = VK_NULL_HANDLE;
+     std::unordered_set<uint64_t> external_buffers;
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+index c8e3f8f..f2885cd 100644
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -163,8 +163,9 @@ void handle_AllocateMemory(Session& c) {
+ 
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     uint32_t direct_offset = 0;
++    bool pool_limited = false;
+     if (candidate && !info.pNext)
+-        memory = c.tables.direct.allocate(device,info.allocationSize,direct_offset);
++        memory = c.tables.direct.allocate(device,info.allocationSize,direct_offset,pool_limited);
+     const VkResult result = memory ? VK_SUCCESS : vkAllocateMemory(device, &info, nullptr, &memory);
+     uint64_t id = 0;
+     const VkMemoryPropertyFlags flags =
+@@ -177,10 +178,18 @@ void handle_AllocateMemory(Session& c) {
+         id = c.tables.memories.add(memory, device);
+         c.tables.memory_metadata[id] = ServerMemory{memory, device, info.allocationSize, flags,
+                                                     map_alignment, atom_size, direct_offset};
+-        if (negotiated)
+-            std::fprintf(stderr,"direct-map allocation id=%llu bytes=%llu offset=%u backend=%s\n",
+-                         static_cast<unsigned long long>(id),static_cast<unsigned long long>(info.allocationSize),
+-                         direct_offset,direct_offset ? "dma-buf" : "native-shadow");
++        if (negotiated) {
++            const char* reason = "direct";
++            if (!direct_offset) {
++                if (!candidate) reason = "memory-type";
++                else if (info.pNext) reason = "allocation-chain";
++                else if (pool_limited) reason = "pool-capacity";
++                else reason = "no-import";
++            }
++            std::fprintf(stderr,"direct-map allocation id=%llu bytes=%llu offset=%u backend=%s reason=%s\n",
++                         static_cast<unsigned long long>(id), static_cast<unsigned long long>(info.allocationSize),
++                         direct_offset, direct_offset ? "dma-buf" : "native-shadow", reason);
++        }
+     }
+     c.writer.u32(static_cast<uint32_t>(Status::Ok));
+     c.writer.i32(result);

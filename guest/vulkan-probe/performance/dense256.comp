@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Results { uint data[]; } results;
+layout(push_constant) uniform Parameters { uint seed; } params;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint x = results.data[index] ^ params.seed;
+    for (uint round = 0; round < 256; ++round) {
+        x ^= x >> 13;
+        x *= 0x85ebca6bu;
+        x = (x << 5) | (x >> 27);
+        x ^= round + 0x9e3779b9u;
+    }
+    results.data[index] = x;
+}
