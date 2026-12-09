@@ -14,3 +14,4 @@ q2-dedicated-allocation.patch
 dxvk-legacy-d3d11.patch
 411bfb82-desktop-present.patch
 windows-sample-name.patch
+direct-map-64m.patch

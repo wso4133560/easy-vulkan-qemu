@@ -15,7 +15,6 @@ import struct
 import uuid
 
 MAGIC = b"EVQDMAB1"
-SIZE = 8 * 1024 * 1024
 
 class VulkanExport(ctypes.Structure):
     _fields_ = [
@@ -28,7 +27,7 @@ class VulkanExport(ctypes.Structure):
     ]
 
 
-def export_slab():
+def export_slab(size):
     api = ctypes.CDLL(str(Path(__file__).resolve().with_name("libevq-export.so")))
     pointer = ctypes.POINTER(VulkanExport)
     api.evq_open_export.argtypes = (pointer, ctypes.c_uint32)
@@ -36,7 +35,7 @@ def export_slab():
     api.evq_close_export.argtypes = (pointer,)
     api.evq_close_export.restype = None
     state = VulkanExport()
-    if api.evq_open_export(ctypes.byref(state), SIZE):
+    if api.evq_open_export(ctypes.byref(state), size):
         raise RuntimeError("Vulkan DMA_BUF export failed")
     atexit.register(api.evq_close_export, ctypes.byref(state))
     return state.fd, bytes(state.device_uuid), state.memory_type
@@ -59,19 +58,22 @@ def listen(directory, name, kind):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", help="existing private directory (0700)")
+    parser.add_argument("--size-mib", type=int, choices=(8, 64), default=8,
+                        help="size of the DMA-BUF slab (default: 8)")
     args = parser.parse_args()
+    size = args.size_mib * 1024 * 1024
     directory = os.path.abspath(args.directory)
     info = os.stat(directory)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
         parser.error("socket directory must be owned by the process user with mode 0700")
-    descriptor, device_uuid, memory_type = export_slab()
-    if len(device_uuid) != 16 or os.fstat(descriptor).st_size != SIZE:
-        parser.error("export descriptor metadata does not describe an 8 MiB Vulkan slab")
+    descriptor, device_uuid, memory_type = export_slab(size)
+    if len(device_uuid) != 16 or os.fstat(descriptor).st_size != size:
+        parser.error(f"export descriptor metadata does not describe a {args.size_mib} MiB Vulkan slab")
     cookie = uuid.uuid4().bytes
-    packet = struct.pack("<8s16s16sII", MAGIC, cookie, device_uuid, memory_type, SIZE)
+    packet = struct.pack("<8s16s16sII", MAGIC, cookie, device_uuid, memory_type, size)
     # Vulkan allocations have unspecified initial contents. Clear before exposing to the guest.
-    with mmap.mmap(descriptor, SIZE, flags=mmap.MAP_SHARED) as backing:
-        backing[:] = bytes(SIZE)
+    with mmap.mmap(descriptor, size, flags=mmap.MAP_SHARED) as backing:
+        backing[:] = bytes(size)
         backing[:24] = MAGIC + cookie
     select = selectors.DefaultSelector()
     sockets = []

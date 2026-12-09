@@ -1,6 +1,6 @@
 # QEMU/KVM Vulkan DMA_BUF broker
 
-The Linux broker exposes an 8 MiB Vulkan allocation through a second virtual PCI device. QEMU and the renderer receive file descriptors referring to the same allocation. The broker selects a compatible host-visible, coherent, cached system-memory type from one Vulkan physical device. The Windows ICD recognizes the header and the renderer checks the physical device UUID and memory type.
+The Linux broker exposes an 8 MiB Vulkan allocation by default through a second virtual PCI device. QEMU and the renderer receive file descriptors referring to the same allocation. The broker selects a compatible host-visible, coherent, cached system-memory type from one Vulkan physical device. The Windows ICD recognizes the header and the renderer checks the physical device UUID and memory type.
 
 ## Build and launch
 
@@ -35,4 +35,6 @@ Start the patched renderer with this environment. Add both arguments below to th
 
 The renderer connects to `renderer.sock` using UNIX SOCK_SEQPACKET. The reply contains a single SCM_RIGHTS descriptor and a 48-byte little-endian packet. Offsets 0, 8, 24, 40 and 44 hold magic `EVQDMAB1`, a 16-byte VM cookie, 16-byte Vulkan device UUID, 32-bit memory type and 32-bit allocation size. Keep the connection open for the renderer lease. A concurrent renderer receives EOF. Closing the connection releases the lease. Trusted same-user processes share the host socket directory.
 
-The allocation header contains the same magic and cookie at offsets 0 and 8. Updated peers reserve the first 65,536 bytes for the header and negotiate the remaining bytes through 8,388,608 for suballocation. Legacy peers retain the interval from byte 4,194,304 through 8,388,608. `qemu.sock` uses ivshmem v0 with one interrupt vector. The memory-sharing path exports and imports the DMA_BUF itself. QEMU 6.2's memory-backend-file did not open /dev/fdset/97 in these tests.
+Use `python3 broker.py --size-mib 64 "$run"` to enable a 64 MiB DMA-BUF pool before starting the VM. Install the updated Windows ICD and Linux renderer together. This setting changes the second PCI BAR. The original control and desktop IVSHMEM BAR keeps its own size and configuration. Applications with an eligible 32 MiB host-visible allocation can use the enlarged pool.
+
+The allocation header contains the same magic and cookie at offsets 0 and 8. Both sizes reserve the first 65,536 bytes for cached mappings. The two 8 MiB negotiation opcodes retain their replies and the legacy uncached suballocation still starts at byte 4,194,304. A separate opcode negotiates 64 MiB when the Windows driver exposes a cached mapping of that size and the broker's descriptor and reported length both match. Without large-pool support, the ICD uses the existing shadow-memory path for a 64 MiB BAR. `qemu.sock` uses ivshmem v0 with one interrupt vector. The memory-sharing path exports and imports the DMA_BUF itself. QEMU 6.2's memory-backend-file did not open /dev/fdset/97 in these tests.

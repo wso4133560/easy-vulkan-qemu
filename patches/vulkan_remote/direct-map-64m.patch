@@ -1,0 +1,242 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 250cfde..3735610 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -451,6 +451,10 @@ target_link_libraries(vulkan_remoting_test_pnext PRIVATE vulkan_remoting_wire Vu
+ target_include_directories(vulkan_remoting_test_pnext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/server)
+ add_test(NAME pnext COMMAND vulkan_remoting_test_pnext)
+ 
++add_executable(vulkan_remoting_test_direct_capacity tests/test_direct_capacity.cpp)
++target_link_libraries(vulkan_remoting_test_direct_capacity PRIVATE vulkan_remoting_wire)
++add_test(NAME direct_capacity COMMAND vulkan_remoting_test_direct_capacity)
++
+ add_test(NAME wire
+     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wire.py
+             --build-dir ${CMAKE_CURRENT_BINARY_DIR}
+diff --git a/client/direct_map.cpp b/client/direct_map.cpp
+index 4d89e7b..e2491a1 100644
+--- a/client/direct_map.cpp
++++ b/client/direct_map.cpp
+@@ -37,7 +37,7 @@ void ClientDirect::negotiate(Connection& connection) {
+         DWORD got = 0;
+         const DWORD map = CTL_CODE(FILE_DEVICE_UNKNOWN,0x802,METHOD_BUFFERED,FILE_ANY_ACCESS);
+         if (DeviceIoControl(device,map,&cached,sizeof(cached),&view,sizeof(view),&got,nullptr) &&
+-            got == sizeof(view) && view.size == kDirectEnd && view.address &&
++            got == sizeof(view) && direct_open_opcode(view.size, true) != Opcode::Invalid && view.address &&
+             !(reinterpret_cast<uintptr_t>(view.address) & 4095u) &&
+             !std::memcmp(view.address,kDirectMagic,8)) {
+             auto* candidate = static_cast<char*>(view.address);
+@@ -52,9 +52,14 @@ void ClientDirect::negotiate(Connection& connection) {
+                 pages.BaseAddress == candidate && pages.RegionSize >= view.size && pages.State == MEM_COMMIT &&
+                 (pages.Protect & 0xffu) == PAGE_READWRITE &&
+                 !(pages.Protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GUARD));
++            const Opcode opcode = direct_open_opcode(view.size, cached_view);
++            if (opcode == Opcode::Invalid) {
++                CloseHandle(device);
++                continue;
++            }
+             uint32_t expected_begin = cached_view ? kExpandedDirectBegin : kDirectBegin;
+-            bool opened = connection.round_trip(cached_view ? kOpenExpandedDirectMap : kOpenDirectMap,request,&reply);
+-            if (cached_view && !opened && !connection.failed) {
++            bool opened = connection.round_trip(opcode, request, &reply);
++            if (opcode == kOpenExpandedDirectMap && !opened && !connection.failed) {
+                 Reader status(reply.data(),reply.size());
+                 if (status.u32() == static_cast<uint32_t>(Status::UnsupportedCommand) &&
+                     status.ok() && !status.remaining()) {
+@@ -65,8 +70,9 @@ void ClientDirect::negotiate(Connection& connection) {
+             if (opened) {
+                 Reader r(reply.data(),reply.size());
+                 if (r.u32() == static_cast<uint32_t>(Status::Ok) && r.u32() == expected_begin &&
+-                    r.u32() == kDirectEnd && r.ok() && !r.remaining()) {
++                    r.u32() == view.size && r.ok() && !r.remaining()) {
+                     begin = expected_begin;
++                    end = static_cast<uint32_t>(view.size);
+                     base = candidate;
+                     handle = device;
+                     break;
+diff --git a/client/direct_map.hpp b/client/direct_map.hpp
+index 06da66b..4d65140 100644
+--- a/client/direct_map.hpp
++++ b/client/direct_map.hpp
+@@ -8,12 +8,11 @@ public:
+     ~ClientDirect();
+     void negotiate(Connection& connection);
+     char* region(uint32_t offset, uint64_t size) const {
+-        return base && offset >= begin && offset < kDirectEnd &&
+-               size <= kDirectEnd - offset ? base + offset : nullptr;
++        return base && direct_region_fits(begin, end, offset, size) ? base + offset : nullptr;
+     }
+     bool active() const { return base != nullptr; }
+ private:
+-    uint32_t begin = kDirectBegin;
++    uint32_t begin = kDirectBegin, end = 0;
+     char* base = nullptr;
+     void* handle = nullptr;
+ };
+diff --git a/common/direct_map.hpp b/common/direct_map.hpp
+index d16d562..2fe9775 100644
+--- a/common/direct_map.hpp
++++ b/common/direct_map.hpp
+@@ -9,12 +9,33 @@ inline constexpr Opcode kOpenDirectMap = static_cast<Opcode>(0x45565210);
+ inline constexpr Opcode kAllocateDirectMap = static_cast<Opcode>(0x45565211);
+ inline constexpr Opcode kDirectCpuAccess = static_cast<Opcode>(0x45565212);
+ inline constexpr Opcode kOpenExpandedDirectMap = static_cast<Opcode>(0x45565213);
++inline constexpr Opcode kOpenLargeDirectMap = static_cast<Opcode>(0x45565214);
+ // The broker header is in the first granule of the separate DMA-BUF BAR.
+ inline constexpr uint32_t kExpandedDirectBegin = 64u << 10;
+ inline constexpr uint32_t kDirectBegin = 4u << 20;
+-inline constexpr uint32_t kDirectEnd = 8u << 20;
++inline constexpr uint32_t kLegacyDirectSize = 8u << 20;
++inline constexpr uint32_t kLargeDirectSize = 64u << 20;
+ inline constexpr uint32_t kDirectGranule = 64u << 10;
+ inline constexpr char kDirectMagic[] = "EVQDMAB1";
++constexpr uint32_t direct_open_capacity(Opcode opcode) {
++    switch (opcode) {
++        case kOpenDirectMap:
++        case kOpenExpandedDirectMap: return kLegacyDirectSize;
++        case kOpenLargeDirectMap: return kLargeDirectSize;
++        default: return 0;
++    }
++}
++
++constexpr Opcode direct_open_opcode(uint64_t size, bool cached) {
++    if (size == kLegacyDirectSize) return cached ? kOpenExpandedDirectMap : kOpenDirectMap;
++    if (size == kLargeDirectSize && cached) return kOpenLargeDirectMap;
++    return Opcode::Invalid;
++}
++
++constexpr bool direct_region_fits(uint32_t begin, uint32_t end, uint32_t offset, uint64_t size) {
++    return offset >= begin && offset < end && size <= end - offset;
++}
++
+ inline bool direct_requested() {
+     const char* value = std::getenv("VK_REMOTING_DIRECT_MAP");
+     return value && std::strcmp(value, "1") == 0;
+diff --git a/server/direct_map.cpp b/server/direct_map.cpp
+index 28cb134..7a13360 100644
+--- a/server/direct_map.cpp
++++ b/server/direct_map.cpp
+@@ -59,9 +59,10 @@ static bool is_drm_prime_fd(int fd) {
+ }
+ #endif
+ 
+-bool DirectArena::connect_broker(const uint64_t cookie[2]) {
++bool DirectArena::connect_broker(const uint64_t cookie[2], uint32_t expected_size) {
+ #if defined(__linux__)
+-    if (!direct_requested() || socket_fd >= 0 || !(cookie[0] | cookie[1])) return false;
++    if (!direct_requested() || socket_fd >= 0 || !(cookie[0] | cookie[1]) ||
++        (expected_size != kLegacyDirectSize && expected_size != kLargeDirectSize)) return false;
+     const char* path = std::getenv("VK_REMOTING_DIRECT_SOCKET");
+     sockaddr_un addr{};
+     if (!path || !*path || std::strlen(path) >= sizeof(addr.sun_path)) return false;
+@@ -99,8 +100,8 @@ bool DirectArena::connect_broker(const uint64_t cookie[2]) {
+     }
+     if (count != sizeof(packet) || (msg.msg_flags & (MSG_TRUNC|MSG_CTRUNC)) || descriptors != 1 ||
+         std::memcmp(packet.magic,kDirectMagic,8) || std::memcmp(packet.cookie,cookie,16) ||
+-        packet.type >= VK_MAX_MEMORY_TYPES || packet.size != kDirectEnd ||
+-        lseek(fd,0,SEEK_END) != kDirectEnd || !is_drm_prime_fd(fd) || !cache_access(fd,true)) {
++        packet.type >= VK_MAX_MEMORY_TYPES || packet.size != expected_size ||
++        lseek(fd, 0, SEEK_END) != expected_size || !is_drm_prime_fd(fd) || !cache_access(fd,true)) {
+         if (fd >= 0) close(fd);
+         close(sock);
+         return false;
+@@ -220,13 +221,13 @@ VkDeviceMemory DirectArena::allocate(VkDevice device,uint64_t bytes,uint32_t& of
+     pool_limited = false;
+     const auto it=slabs.find(device);
+     if (it==slabs.end() || !bytes) return VK_NULL_HANDLE;
+-    if (bytes > kDirectEnd-arena_begin) {
++    if (bytes > packet.size - arena_begin) {
+         pool_limited = true;
+         return VK_NULL_HANDLE;
+     }
+     const size_t count=(bytes+kDirectGranule-1)/kDirectGranule;
+     size_t run=0;
+-    for (size_t i=arena_begin/kDirectGranule; i<used.size(); ++i) {
++    for (size_t i = arena_begin / kDirectGranule; i < packet.size / kDirectGranule; ++i) {
+         run = used[i] ? 0 : run+1;
+         if (run != count) continue;
+         const size_t start=i+1-count;
+diff --git a/server/direct_map.hpp b/server/direct_map.hpp
+index 15459e5..86703c0 100644
+--- a/server/direct_map.hpp
++++ b/server/direct_map.hpp
+@@ -9,7 +9,7 @@ namespace remoting {
+ class DirectArena {
+ public:
+     ~DirectArena();
+-    bool connect_broker(const uint64_t cookie[2]);
++    bool connect_broker(const uint64_t cookie[2], uint32_t expected_size);
+     bool select_physical(VkPhysicalDevice gpu, bool expanded);
+     void expose_types(VkPhysicalDevice gpu, VkPhysicalDeviceMemoryProperties& props) const;
+     uint32_t buffer_types(VkPhysicalDevice gpu, uint32_t native_mask, bool eligible) const;
+@@ -39,6 +39,6 @@ private:
+     uint32_t direct_types = 0;
+     std::array<uint32_t,VK_MAX_MEMORY_TYPES> guest_to_native{};
+     std::unordered_map<VkDevice,VkDeviceMemory> slabs;
+-    std::array<bool,kDirectEnd/kDirectGranule> used{};
++    std::array<bool,kLargeDirectSize/kDirectGranule> used{};
+ };
+ }
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+index aaa9d50..2f922cd 100644
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -293,18 +293,19 @@ const remoting::HandlerRegistrar direct_cpu(remoting::kDirectCpuAccess,handle_Di
+ 
+ void handle_OpenDirectMap(Session& c) {
+     const uint64_t cookie[] = {c.reader.u64(),c.reader.u64()};
++    const uint32_t capacity = remoting::direct_open_capacity(c.opcode);
+     if (!c.request_id || !c.reader.ok() || c.reader.remaining() || !c.tables.readback.data() ||
+         c.tables.devices.size() || !(c.tables.capabilities & remoting::kCapabilityWholeCopyHostCoherent) ||
+-        !c.tables.direct.connect_broker(cookie)) {
++        !c.tables.direct.connect_broker(cookie, capacity)) {
+         c.reply_status(Status::UnsupportedCommand);
+         return;
+     }
+-    const bool expanded = c.opcode == remoting::kOpenExpandedDirectMap;
++    const bool expanded = c.opcode != remoting::kOpenDirectMap;
+     for (size_t id=1; id<=c.server.physical_device_count(); ++id) {
+         if (!c.tables.direct.select_physical(c.server.physical_device_from_id(id),expanded)) continue;
+         c.writer.u32(static_cast<uint32_t>(Status::Ok));
+         c.writer.u32(expanded ? remoting::kExpandedDirectBegin : remoting::kDirectBegin);
+-        c.writer.u32(remoting::kDirectEnd);
++        c.writer.u32(capacity);
+         c.reply();
+         return;
+     }
+@@ -312,6 +313,7 @@ void handle_OpenDirectMap(Session& c) {
+ }
+ const remoting::HandlerRegistrar open_direct(remoting::kOpenDirectMap,handle_OpenDirectMap);
+ const remoting::HandlerRegistrar open_expanded_direct(remoting::kOpenExpandedDirectMap,handle_OpenDirectMap);
++const remoting::HandlerRegistrar open_large_direct(remoting::kOpenLargeDirectMap, handle_OpenDirectMap);
+ const remoting::HandlerRegistrar alloc_direct(remoting::kAllocateDirectMap,handle_AllocateMemory);
+ 
+ void handle_OpenReadback(Session& c) {
+diff --git a/tests/test_direct_capacity.cpp b/tests/test_direct_capacity.cpp
+new file mode 100644
+index 0000000..1baca5c
+--- /dev/null
++++ b/tests/test_direct_capacity.cpp
+@@ -0,0 +1,22 @@
++#include "direct_map.hpp"
++
++using namespace remoting;
++
++static_assert(direct_open_opcode(kLegacyDirectSize, false) == kOpenDirectMap);
++static_assert(direct_open_opcode(kLegacyDirectSize, true) == kOpenExpandedDirectMap);
++static_assert(direct_open_opcode(kLargeDirectSize, true) == kOpenLargeDirectMap);
++static_assert(direct_open_opcode(kLargeDirectSize, false) == Opcode::Invalid);
++static_assert(direct_open_opcode(16u << 20, true) == Opcode::Invalid);
++static_assert(direct_open_capacity(kOpenDirectMap) == kLegacyDirectSize);
++static_assert(direct_open_capacity(kOpenExpandedDirectMap) == kLegacyDirectSize);
++static_assert(direct_open_capacity(kOpenLargeDirectMap) == kLargeDirectSize);
++static_assert(direct_open_capacity(Opcode::Invalid) == 0);
++
++static_assert(direct_region_fits(kExpandedDirectBegin, kLargeDirectSize, kExpandedDirectBegin, 32u << 20));
++static_assert(!direct_region_fits(kExpandedDirectBegin, kLegacyDirectSize, kExpandedDirectBegin, 32u << 20));
++static_assert(!direct_region_fits(kExpandedDirectBegin, kLargeDirectSize, kExpandedDirectBegin - 1, 1));
++static_assert(direct_region_fits(kExpandedDirectBegin, kLargeDirectSize, kLargeDirectSize - 1, 1));
++static_assert(!direct_region_fits(kExpandedDirectBegin, kLargeDirectSize, kLargeDirectSize, 0));
++static_assert(!direct_region_fits(kExpandedDirectBegin, kLargeDirectSize, kLargeDirectSize - 1, UINT64_MAX));
++
++int main() {}
