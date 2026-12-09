@@ -1,0 +1,436 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cf9575a..d14da5d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -473,6 +473,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     add_executable(vulkan_remoting_test_coherent_merge tests/test_coherent_merge.cpp)
+     target_compile_features(vulkan_remoting_test_coherent_merge PRIVATE cxx_std_17)
+     add_test(NAME coherent_merge COMMAND vulkan_remoting_test_coherent_merge)
++    add_test(NAME fused_readback
++        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fused_readback.py
++                --build-dir ${CMAKE_CURRENT_BINARY_DIR})
+     add_test(NAME shared_readback
+         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shared_readback.py
+                 --build-dir ${CMAKE_CURRENT_BINARY_DIR})
+diff --git a/client/device.cpp b/client/device.cpp
+index ffa3e02..5cfbebe 100644
+--- a/client/device.cpp
++++ b/client/device.cpp
+@@ -924,6 +924,10 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice handle, uint32_t count,
+         if (pFences[i] == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+     }
+     RemoteDevice* device = to_device(handle);
++    if (count == 1 && waitAll && device->instance->readback.fused) {
++        if (auto result = device->try_wait_readback(id_from_handle(pFences[0]), timeout))
++            return *result;
++    }
+     Writer request;
+     request.handle(device->remote_id);
+     request.u32(waitAll ? 1 : 0);
+diff --git a/client/icd.cpp b/client/icd.cpp
+index e2d1853..dfb5f5e 100644
+--- a/client/icd.cpp
++++ b/client/icd.cpp
+@@ -256,7 +256,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* pCreat
+             VK_API_VERSION_1_2);
+         instance->connection.enable_heartbeat();
+         instance->readback.negotiate(instance->connection);
+-        if (instance->connection.failed) {
++        if (instance->connection.failed || !instance->readback.negotiate_fused(instance->connection)) {
+             instance->connection.shutdown();
+             delete instance;
+             return VK_ERROR_INITIALIZATION_FAILED;
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+index d9d6851..7eb49b0 100644
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -428,6 +428,80 @@ struct DownloadView {
+ };
+ }
+ 
++std::optional<VkResult> RemoteDevice::try_wait_readback(uint64_t fence_id, uint64_t& timeout) {
++    auto& slot = instance->readback;
++    if (!slot.fused || !slot.data) return std::nullopt;
++    const auto start = std::chrono::steady_clock::now();
++
++    // Pin the actual mapping, then its per-connection BAR slot, in the same
++    // order used by DownloadView. Never wait for a busy slot or mapping here.
++    std::unique_lock<std::mutex> mapping_lock(mapped_mutex, std::try_to_lock);
++    if (!mapping_lock || mapped.size() != 1) return std::nullopt;
++    MappedRange& mapping = mapped.front();
++    if (!mapping.emulated_coherent || !mapping.transfer_ready || !mapping.shadow ||
++        !mapping.size || mapping.size > kReadbackSize || mapping.baseline.size() != mapping.size)
++        return std::nullopt;
++    std::unique_lock<std::mutex> slot_lock(slot.mutex, std::try_to_lock);
++    if (!slot_lock) return std::nullopt;
++
++    uint64_t serial, queue_id;
++    {
++        std::unique_lock<std::mutex> meta(metadata_mutex, std::try_to_lock);
++        if (!meta || fence_writes.size() != 1 || queues.size() != 1) return std::nullopt;
++        const auto it = fence_writes.find(fence_id);
++        if (it == fence_writes.end() || it->second.memory_ids.size() != 1 ||
++            !it->second.memory_ids.count(mapping.memory_id)) return std::nullopt;
++        queue_id = it->second.queue_id;
++        serial = it->second.submission_serial;
++        if (queues.front()->remote_id != queue_id) return std::nullopt;
++        // A later semaphore signal can still add provenance to a pending wait.
++        for (const auto& item : semaphores)
++            for (const auto& wait : item.second.pending_waits)
++                if (wait.queue_id == queue_id && wait.submission_serial <= serial)
++                    return std::nullopt;
++    }
++
++    // This request performs only a nonblocking fence-status query. Release
++    // both leases before entering the existing worker-backed wait on a miss.
++    Writer request;
++    request.handle(remote_id);
++    request.handle(fence_id);
++    request.handle(mapping.memory_id);
++    request.u64(mapping.offset);
++    request.u64(mapping.size);
++    request.u64(timeout);
++    std::vector<char> reply;
++    if (!instance->connection.round_trip(kWaitSharedReadback, request, &reply))
++        return VK_ERROR_DEVICE_LOST;
++    Reader reader(reply.data(), reply.size());
++    if (reader.u32() != static_cast<uint32_t>(Status::Ok)) return VK_ERROR_DEVICE_LOST;
++    const auto result = static_cast<VkResult>(reader.i32());
++    if (!reader.ok()) return VK_ERROR_DEVICE_LOST;
++    if (result != VK_SUCCESS) {
++        if (reader.remaining()) return VK_ERROR_DEVICE_LOST;
++        if (result != VK_NOT_READY) return result;
++        if (timeout != UINT64_MAX) {
++            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - start).count();
++            const uint64_t spent = ns > 0 ? static_cast<uint64_t>(ns) : 0;
++            timeout -= (std::min)(timeout, spent);
++        }
++        return std::nullopt;
++    }
++    const uint32_t offset = reader.u32(), size = reader.u32();
++    if (!reader.ok() || reader.remaining() || offset != kReadbackOffset || size != mapping.size)
++        return VK_ERROR_DEVICE_LOST;
++    std::atomic_thread_fence(std::memory_order_acquire);
++    merge_coherent_bytes(static_cast<char*>(mapping.shadow), mapping.baseline.data(), slot.data, size);
++
++    std::lock_guard<std::mutex> meta(metadata_mutex);
++    const auto it = fence_writes.find(fence_id);
++    if (it != fence_writes.end() && it->second.queue_id == queue_id &&
++        it->second.submission_serial == serial && it->second.memory_ids.size() == 1 &&
++        it->second.memory_ids.count(mapping.memory_id)) fence_writes.erase(it);
++    return VK_SUCCESS;
++}
++
+ bool RemoteDevice::acquire_coherent_mapped(const std::unordered_set<uint64_t>* memory_ids) {
+     std::lock_guard<std::mutex> lock(mapped_mutex);
+     for (MappedRange& mapping : mapped) {
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+index cdf5d7c..e7b6728 100644
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -9,6 +9,7 @@
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <thread>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -217,6 +218,9 @@ struct RemoteDevice {
+     VkResult flush_mapped(const VkMappedMemoryRange* ranges, uint32_t count);
+     VkResult download_mapped(const VkMappedMemoryRange* ranges, uint32_t count);
+     bool publish_coherent_mapped();
++    // No value selects the existing wait. A completed wire request can take
++    // that exit only after an explicit VK_NOT_READY from the optimistic probe.
++    std::optional<VkResult> try_wait_readback(uint64_t fence_id, uint64_t& timeout);
+     bool acquire_coherent_mapped(const std::unordered_set<uint64_t>* memory_ids = nullptr);
+ };
+ 
+diff --git a/client/shared_readback.cpp b/client/shared_readback.cpp
+index d018d20..9e39c58 100644
+--- a/client/shared_readback.cpp
++++ b/client/shared_readback.cpp
+@@ -57,6 +57,24 @@ static const char* negotiate_slot(Connection& connection, HANDLE device) {
+ }
+ #endif
+ 
++bool ClientReadback::negotiate_fused(Connection& connection) {
++    const char* enabled = std::getenv("VK_REMOTING_FUSED_READBACK");
++    if (!data || !enabled || std::strcmp(enabled, "1")) return true;
++
++    Writer request;
++    std::vector<char> reply;
++    const bool ok = connection.round_trip(kProbeWaitReadback, request, &reply);
++    Reader reader(reply.data(), reply.size());
++    const auto status = static_cast<Status>(reader.u32());
++    if (!ok)
++        return status == Status::UnsupportedCommand && reader.ok() && !reader.remaining() &&
++               !connection.failed;
++    const uint32_t version = reader.u32();
++    if (status != Status::Ok || !reader.ok() || reader.remaining() || version > 1) return false;
++    fused = version == 1;
++    return true;
++}
++
+ void ClientReadback::negotiate(Connection& connection) {
+ #if defined(_WIN32)
+     const char* enabled = std::getenv("VK_REMOTING_IVSHMEM");
+diff --git a/client/shared_readback.hpp b/client/shared_readback.hpp
+index e6c1a96..2795a2d 100644
+--- a/client/shared_readback.hpp
++++ b/client/shared_readback.hpp
+@@ -12,6 +12,8 @@ public:
+     ClientReadback& operator=(const ClientReadback&) = delete;
+     ~ClientReadback();
+     void negotiate(Connection& connection);
++    bool negotiate_fused(Connection& connection);
++    bool fused = false;
+     const char* data = nullptr;
+     // All devices on this connection share one staging slot. Hold this lock
+     // from before the request until both shadow and baseline consume the reply.
+diff --git a/common/shared_readback.hpp b/common/shared_readback.hpp
+index b22e493..52584a8 100644
+--- a/common/shared_readback.hpp
++++ b/common/shared_readback.hpp
+@@ -7,6 +7,10 @@ namespace remoting {
+ // Optional out-of-band commands; existing peers answer UnsupportedCommand.
+ constexpr Opcode kOpenReadback = static_cast<Opcode>(0x45565101);
+ constexpr Opcode kSharedDownload = static_cast<Opcode>(0x45565102);
++// Optional, independently negotiated single-fence readback. These opcode
++// values are outside the fixed registry so the original handshake stays valid.
++constexpr Opcode kProbeWaitReadback = static_cast<Opcode>(0x45565103);
++constexpr Opcode kWaitSharedReadback = static_cast<Opcode>(0x45565104);
+ constexpr uint32_t kReadbackOffset = 1u << 20;
+ constexpr uint32_t kReadbackSize = 1u << 20;
+ constexpr char kReadbackMagic[] = "EVQBAR01";
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+index 5638e7d..372cd75 100644
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+ #include <smmintrin.h>
+@@ -223,6 +224,69 @@ void handle_OpenReadback(Session& c) {
+ }
+ const remoting::HandlerRegistrar open_readback(remoting::kOpenReadback, handle_OpenReadback);
+ 
++// The acquired slot belongs exclusively to this connection until teardown.
++bool fused_readback_available(Session& c) {
++    const char* value = std::getenv("VK_REMOTING_FUSED_READBACK");
++    return value && std::strcmp(value, "1") == 0 && c.tables.readback.data() != nullptr;
++}
++
++void handle_ProbeWaitReadback(Session& c) {
++    if (!c.request_id || !c.reader.ok() || c.reader.remaining()) {
++        c.reply_status(Status::DecodeError);
++        return;
++    }
++    c.writer.u32(static_cast<uint32_t>(Status::Ok));
++    c.writer.u32(fused_readback_available(c) ? 1 : 0);
++    c.reply();
++}
++
++void handle_WaitSharedReadback(Session& c) {
++    const uint64_t device_id = c.reader.handle();
++    const uint64_t fence_id = c.reader.handle();
++    const uint64_t memory_id = c.reader.handle();
++    const uint64_t offset = c.reader.u64();
++    const uint64_t size = c.reader.u64();
++    // On a miss the client passes its remaining timeout to the ordinary wait worker.
++    c.reader.u64();
++    if (!c.request_id || !c.reader.ok() || c.reader.remaining()) {
++        c.reply_status(Status::DecodeError);
++        return;
++    }
++    if (!fused_readback_available(c)) {
++        c.reply_status(Status::UnsupportedCommand);
++        return;
++    }
++    VkDevice device = c.tables.devices.get(device_id);
++    ServerMemory* memory = nullptr;
++    if (!(c.tables.capabilities & remoting::kCapabilityWholeCopyHostCoherent) ||
++        device == VK_NULL_HANDLE || !c.tables.fences.owned_by(fence_id, device) ||
++        !c.tables.memories.owned_by(memory_id, device) || size > remoting::kReadbackSize ||
++        !validate_transfer(c, device_id, memory_id, offset, size, &memory) ||
++        !(memory->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++        c.reply_status(Status::DecodeError);
++        return;
++    }
++
++    // This entire operation runs in the connection's normal dispatch loop.
++    // Handles, metadata and slot storage cannot be retired by the next message
++    // until reply() returns. No worker captures the objects or waits on the fence.
++    const VkFence fence = c.tables.fences.get(fence_id);
++    VkResult result = vkGetFenceStatus(device, fence);
++    if (result == VK_SUCCESS) {
++        result = map_transfer(*memory, offset, size, nullptr, &c.writer, c.tables.readback.data());
++        if (result == VK_SUCCESS) std::atomic_thread_fence(std::memory_order_release);
++    }
++    if (result != VK_SUCCESS) {
++        c.writer.u32(static_cast<uint32_t>(Status::Ok));
++        c.writer.i32(result);
++    }
++    c.reply();
++}
++const remoting::HandlerRegistrar probe_wait_readback(remoting::kProbeWaitReadback,
++                                                    handle_ProbeWaitReadback);
++const remoting::HandlerRegistrar wait_shared_readback(remoting::kWaitSharedReadback,
++                                                     handle_WaitSharedReadback);
++
+ void handle_DownloadMappedMemory(Session& c) {
+     const uint64_t device_id = c.reader.handle();
+     const uint64_t memory_id = c.reader.handle();
+diff --git a/tests/test_fused_readback.py b/tests/test_fused_readback.py
+new file mode 100644
+index 0000000..d686f4c
+--- /dev/null
++++ b/tests/test_fused_readback.py
+@@ -0,0 +1,142 @@
++"""Check the optional wait/read command on a private test server and BAR file."""
++import argparse
++from contextlib import contextmanager
++import os
++from pathlib import Path
++import struct
++import tempfile
++import time
++
++import test_wire as wire
++
++OPEN = 0x45565101
++PROBE = 0x45565103
++FUSED = 0x45565104
++SIZE = OFFSET = 1 << 20
++OK = wire.STATUS_OK
++BAD = wire.STATUS_DECODE_ERROR
++UNSUPPORTED = wire.STATUS_UNSUPPORTED
++def pack(fmt, *args):
++    return struct.pack("<" + fmt, *args)
++
++
++def call(peer, code, data=b""):
++    wire.send_message(peer, code, data)
++    op, reply = wire.recv_message(peer)
++    assert op == code, (op, code)
++    return reply
++
++
++@contextmanager
++def connect(server, build):
++    with wire.connect(server.port) as peer:
++        assert wire.handshake(peer, wire.read_digest(build), build,
++                              supported_capabilities=1, required_capabilities=1) == OK
++        yield peer
++
++
++def create_objects(peer, build):
++    def rpc(name, data):
++        return call(peer, wire.read_opcode(build, name), data)
++    types, _ = wire.decode_memory_properties(rpc("vkGetPhysicalDeviceMemoryProperties", pack("Q", 1)))
++    memory_type = next(i for i, (flags, _) in enumerate(types) if flags & 6 == 6)
++    # Raw Vulkan POD records use this repository's x86_64 little-endian wire ABI.
++    device_info = pack("I4xQIIQI4xQI4xQQ", 3, 0, 0, 1, 0, 0, 0, 0, 0, 0)
++    queue_info = pack("I4xQIII4xQ", 2, 0, 0, 0, 1, 0)
++    device_request = (pack("Q", 1) + wire.pack_blob(device_info) + pack("I", 0) +
++                      wire.pack_blob(queue_info) + wire.pack_blob(pack("f", 1)) + pack("I", 0))
++    def created(reply):
++        status, result, obj = struct.unpack_from("<IiQ", reply)
++        assert status == OK and result == 0 and obj, (status, result, obj)
++        return obj
++    d1 = created(rpc("vkCreateDevice", device_request))
++    d2 = created(rpc("vkCreateDevice", device_request))
++    def fence(device, flags):
++        info = pack("I4xQI4x", 8, 0, flags)
++        return created(rpc("vkCreateFence", pack("Q", device) + wire.pack_blob(info)))
++    def memory(device):
++        info = pack("I4xQQI4x", 5, 0, SIZE+256, memory_type)
++        return created(rpc("vkAllocateMemory", pack("Q", device) + wire.pack_blob(info) + pack("I", 0)))
++    return d1, fence(d1, 1), fence(d1, 0), fence(d2, 1), memory(d1), memory(d2)
++
++
++class LoggedServer(wire.Server):
++    def __exit__(self, *exc):
++        print(self.stop(), end="")
++        return False
++
++
++def check(build, binary, legacy):
++    with tempfile.NamedTemporaryFile() as backing:
++        backing.truncate(SIZE + OFFSET)
++        cookie = os.urandom(16)
++        backing.write(b"EVQBAR01" + cookie)
++        backing.flush()
++        os.environ["VK_REMOTING_IVSHMEM_FILE"] = backing.name
++        os.environ["VK_REMOTING_EXPERIMENTAL_COHERENT"] = "1"
++        os.environ["VK_REMOTING_FUSED_READBACK"] = "1"
++        if legacy:
++            with LoggedServer(str(legacy), wire.free_port()) as srv, connect(srv, build) as a:
++                assert call(a, PROBE) == pack("I", UNSUPPORTED)
++                assert call(a, OPEN, cookie) == pack("III", OK, OFFSET, SIZE)
++                assert call(a, PROBE) == pack("I", UNSUPPORTED)
++            print("PASS legacy server answers unsupported before/after slot ownership")
++
++        with LoggedServer(str(binary), wire.free_port()) as srv:
++            with connect(srv, build) as a, connect(srv, build) as other:
++                assert call(a, PROBE) == pack("II", OK, 0)
++                assert call(a, OPEN, cookie) == pack("III", OK, OFFSET, SIZE)
++                assert call(a, PROBE) == pack("II", OK, 1)
++                assert call(a, PROBE, b"x") == pack("I", BAD)
++                assert call(other, OPEN, cookie) == pack("I", UNSUPPORTED)
++                assert call(other, PROBE) == pack("II", OK, 0)
++                d, ready, busy, other_fence, mem, other_mem = create_objects(a, build)
++                data = bytes(range(256))*(SIZE//256)
++                upload = pack("4Q", d, mem, 64, SIZE) + wire.pack_blob(data)
++                assert call(a,wire.read_opcode(build, "FlushMappedMemory"), upload) == pack("Ii", OK, 0)
++                def req(f=ready, m=mem, off=64, length=SIZE, timeout=(1 << 64)-1):
++                    return pack("6Q", d, f, m, off, length, timeout)
++                def data_at(n):
++                    return os.pread(backing.fileno(), n, OFFSET)
++                sentinel = bytes([0xa5])*SIZE
++                os.pwrite(backing.fileno(), sentinel, OFFSET)
++                assert call(a, FUSED, req(busy, timeout=0)) == pack("Ii", OK, 1)
++                assert call(a, FUSED, req(busy)) == pack("Ii", OK, 1)
++                assert data_at(SIZE) == sentinel
++                wait_request = pack("QIIQQ", d, 1, 1, busy, 0)
++                assert call(a, wire.read_opcode(build, "vkWaitForFences"), wait_request) == pack("Ii", OK, 2)
++                assert data_at(SIZE) == sentinel
++                assert call(other, FUSED, req()) == pack("I", UNSUPPORTED)
++                for malformed in (req()[:-1], req()+b"x", req(f=other_fence), req(m=other_mem),
++                                  req(off=SIZE+257,length=1), req(length=0), req(length=SIZE+1)):
++                    assert call(a, FUSED, malformed) == pack("I", BAD)
++                assert data_at(SIZE) == sentinel
++                assert call(a, FUSED, req(timeout=0)) == pack("IiII", OK, 0, OFFSET, SIZE)
++                assert data_at(SIZE) == data
++                assert call(a, FUSED, req(off=65,length=31)) == pack("IiII", OK, 0, OFFSET, 31)
++                assert data_at(32) == data[1:32] + data[31:32]
++                a.close()
++                for _ in range(100):
++                    if call(other, OPEN, cookie) == pack("III", OK, OFFSET, SIZE):
++                        break
++                    time.sleep(.01)
++                else:
++                    raise AssertionError("slot recovery failed")
++                assert call(other, PROBE) == pack("II", OK, 1)
++        print("PASS full 1 MiB, bounded offset, signalled zero-timeout, unchanged BAR on misses "
++              "and invalid input, cross-device handle rejection, exclusive slot, disconnect reacquire")
++        os.environ["VK_REMOTING_FUSED_READBACK"] = "0"
++        with LoggedServer(str(binary), wire.free_port()) as srv, connect(srv, build) as a:
++            assert call(a, OPEN, cookie) == pack("III", OK, OFFSET, SIZE)
++            assert call(a, PROBE) == pack("II", OK, 0)
++            assert call(a, FUSED, bytes(48)) == pack("I", UNSUPPORTED)
++        print("PASS disabled switch")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--build-dir", type=Path, required=True)
++    parser.add_argument("--server-bin", type=Path)
++    parser.add_argument("--legacy-server", type=Path)
++    args = parser.parse_args()
++    check(args.build_dir, args.server_bin or args.build_dir/"vulkan_remoting_server", args.legacy_server)

@@ -4,11 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#ifdef EVQ_IVSHMEM
+#include <string.h>
+#endif
 #include <vulkan/vulkan.h>
 
 enum { group_count = 4096, local_size = 64, word_count = group_count * local_size };
 static const VkDeviceSize byte_count = word_count * sizeof(uint32_t);
+#ifndef EVQ_IVSHMEM
 static const uint32_t seed = UINT32_C(0x750d5f81);
+#endif
 
 #define CHECK(call) do { \
     VkResult result = (call); \
@@ -41,9 +46,23 @@ static uint32_t expected_value(uint32_t index, uint32_t dispatch_seed) {
     return x;
 }
 
+#ifdef EVQ_IVSHMEM
+#include "../ivshmem-readback/import.h"
+#endif
+
 int main(int argc, char **argv) {
+#ifdef EVQ_IVSHMEM
+    if (argc != 5)
+        fail("usage: vk-readback-ivshmem SHADER.spv 0 SHM-FILE SEED");
+    char *seed_end;
+    unsigned long value = strtoul(argv[4], &seed_end, 10);
+    if (!argv[4][0] || *seed_end || value > UINT32_MAX || strcmp(argv[2], "0"))
+        fail("expected a uint32 seed and a single dispatch");
+    uint32_t seed = (uint32_t)value;
+#else
     if (argc != 3)
         fail("usage: vk-readback SHADER.spv SECONDS");
+#endif
     char *seconds_end = NULL;
     long seconds = strtol(argv[2], &seconds_end, 10);
     if (*seconds_end || seconds < 0 || seconds > 180)
@@ -101,6 +120,11 @@ int main(int argc, char **argv) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info,
     };
+#ifdef EVQ_IVSHMEM
+    const char *extension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    device_info.enabledExtensionCount = 1;
+    device_info.ppEnabledExtensionNames = &extension;
+#endif
     VkDevice device;
     CHECK(vkCreateDevice(physical, &device_info, NULL, &device));
     VkQueue queue;
@@ -111,6 +135,13 @@ int main(int argc, char **argv) {
         .size = byte_count, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
+#ifdef EVQ_IVSHMEM
+    VkExternalMemoryBufferCreateInfo external = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    buffer_info.pNext = &external;
+#endif
     VkBuffer buffer;
     CHECK(vkCreateBuffer(device, &buffer_info, NULL, &buffer));
     VkMemoryRequirements requirements;
@@ -119,6 +150,10 @@ int main(int argc, char **argv) {
     vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
     const VkMemoryPropertyFlags visible_coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+#ifdef EVQ_IVSHMEM
+    size_t mapped_length;
+    void *mapped = map_result_pages(physical, device, &requirements, argv[3], ~seed, &mapped_length);
+#endif
     uint32_t memory_type = UINT32_MAX;
     for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
         if ((requirements.memoryTypeBits & (UINT32_C(1) << i)) &&
@@ -133,11 +168,22 @@ int main(int argc, char **argv) {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = requirements.size, .memoryTypeIndex = memory_type,
     };
+#ifdef EVQ_IVSHMEM
+    VkImportMemoryHostPointerInfoEXT import = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = mapped,
+    };
+    allocation_info.pNext = &import;
+    allocation_info.allocationSize = mapped_length;
+#endif
     VkDeviceMemory memory;
     CHECK(vkAllocateMemory(device, &allocation_info, NULL, &memory));
     CHECK(vkBindBufferMemory(device, buffer, memory, 0));
+#ifndef EVQ_IVSHMEM
     void *mapped = NULL;
     CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+#endif
 
     VkDescriptorSetLayoutBinding binding = {
         .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -261,6 +307,11 @@ int main(int argc, char **argv) {
     } while (monotonic_seconds() - begin < seconds);
     double elapsed = monotonic_seconds() - begin;
 
+#ifdef EVQ_IVSHMEM
+    /* The guest waits for the worker to exit before accessing its BAR mapping. */
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, memory, NULL);
+#endif
     const uint32_t *words = mapped;
     uint64_t checksum = 0;
     for (uint32_t i = 0; i < word_count; ++i) {
@@ -282,9 +333,13 @@ int main(int argc, char **argv) {
     vkDestroyPipelineLayout(device, pipeline_layout, NULL);
     vkDestroyDescriptorPool(device, descriptor_pool, NULL);
     vkDestroyDescriptorSetLayout(device, descriptor_layout, NULL);
+#ifdef EVQ_IVSHMEM
+    munmap(mapped, mapped_length);
+#else
     vkUnmapMemory(device, memory);
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
+#endif
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     return 0;

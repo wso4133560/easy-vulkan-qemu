@@ -1,0 +1,565 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0701a48..08014b8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -107,6 +107,7 @@ add_library(vulkan_remoting_icd SHARED
+     client/wsi.cpp
+     client/entry_table.cpp
+     client/remote_objects.cpp
++    client/shared_readback.cpp
+ )
+ target_link_libraries(vulkan_remoting_icd PRIVATE vulkan_remoting_wire Vulkan::Headers)
+ if(WIN32)
+@@ -116,7 +117,7 @@ if(WIN32)
+     # The client speaks Winsock instead of BSD sockets on Windows (see
+     # common/wire.cpp); ws2_32 is where WSAStartup/getaddrinfo/socket/etc.
+     # live there.
+-    target_link_libraries(vulkan_remoting_icd PRIVATE ws2_32)
++    target_link_libraries(vulkan_remoting_icd PRIVATE ws2_32 setupapi)
+     # VK_USE_PLATFORM_WIN32_KHR itself is not defined here: client/icd.cpp and
+     # client/wsi.cpp already define it themselves under #if defined(_WIN32),
+     # the same way they define VK_USE_PLATFORM_WAYLAND_KHR for a Linux build,
+@@ -467,3 +468,9 @@ add_test(NAME capabilities
+             --source-dir ${CMAKE_CURRENT_SOURCE_DIR}
+ )
+ set_tests_properties(capabilities PROPERTIES TIMEOUT 30)
++
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    add_test(NAME shared_readback
++        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shared_readback.py
++                --build-dir ${CMAKE_CURRENT_BINARY_DIR})
++endif()
+diff --git a/client/icd.cpp b/client/icd.cpp
+index b494aa3..e2d1853 100644
+--- a/client/icd.cpp
++++ b/client/icd.cpp
+@@ -255,6 +255,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* pCreat
+             (std::min)(instance->requested_api_version, instance->server_loader_api_version),
+             VK_API_VERSION_1_2);
+         instance->connection.enable_heartbeat();
++        instance->readback.negotiate(instance->connection);
++        if (instance->connection.failed) {
++            instance->connection.shutdown();
++            delete instance;
++            return VK_ERROR_INITIALIZATION_FAILED;
++        }
+     }
+ 
+     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+index 217d463..36d49fe 100644
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -395,6 +395,38 @@ bool RemoteDevice::publish_coherent_mapped() {
+     return true;
+ }
+ 
++namespace {
++// The reply vector owns TCP bytes. The slot lock owns shared bytes until
++// the caller finishes merging/copying the view into application memory.
++struct DownloadView {
++    std::unique_lock<std::mutex> slot;
++    std::vector<char> reply;
++    const char* bytes = nullptr;
++
++    VkResult receive(RemoteInstance& instance, const Writer& request, uint32_t size) {
++        const bool shared = instance.readback.data && size <= kReadbackSize;
++        if (shared) slot = std::unique_lock<std::mutex>(instance.readback.mutex);
++        if (!instance.connection.round_trip(shared ? kSharedDownload : Opcode::DownloadMappedMemory,
++                                            request, &reply)) return VK_ERROR_DEVICE_LOST;
++        Reader reader(reply.data(), reply.size());
++        if (reader.u32() != static_cast<uint32_t>(Status::Ok)) return VK_ERROR_DEVICE_LOST;
++        const auto result = static_cast<VkResult>(reader.i32());
++        if (!reader.ok()) return VK_ERROR_DEVICE_LOST;
++        if (result != VK_SUCCESS) return result;
++        uint32_t length = 0;
++        if (shared) {
++            if (reader.u32() != kReadbackOffset) return VK_ERROR_DEVICE_LOST;
++            length = reader.u32();
++            std::atomic_thread_fence(std::memory_order_acquire);
++            bytes = instance.readback.data;
++        } else if (!reader.byte_view(&bytes, &length, size)) {
++            return VK_ERROR_DEVICE_LOST;
++        }
++        return reader.ok() && !reader.remaining() && length == size ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++    }
++};
++}
++
+ bool RemoteDevice::acquire_coherent_mapped(const std::unordered_set<uint64_t>* memory_ids) {
+     std::lock_guard<std::mutex> lock(mapped_mutex);
+     for (MappedRange& mapping : mapped) {
+@@ -402,23 +434,17 @@ bool RemoteDevice::acquire_coherent_mapped(const std::unordered_set<uint64_t>* m
+             (memory_ids && !memory_ids->count(mapping.memory_id))) continue;
+         char* shadow = static_cast<char*>(mapping.shadow);
+         for (VkDeviceSize done = 0; done < mapping.size;) {
+-            const VkDeviceSize chunk = (std::min)(kMaxMappedChunk, mapping.size - done);
++            const VkDeviceSize limit = instance->readback.data ? kReadbackSize : kMaxMappedChunk;
++            const VkDeviceSize chunk = (std::min)(limit, mapping.size - done);
+             Writer request;
+             request.handle(remote_id);
+             request.handle(mapping.memory_id);
+             request.u64(mapping.offset + done);
+             request.u64(chunk);
+-            std::vector<char> reply;
+-            if (!instance->connection.round_trip(Opcode::DownloadMappedMemory, request, &reply))
+-                return false;
+-            Reader reader(reply.data(), reply.size());
+-            if (reader.u32() != static_cast<uint32_t>(Status::Ok) ||
+-                static_cast<VkResult>(reader.i32()) != VK_SUCCESS)
+-                return false;
+-            const char* bytes = nullptr;
+-            uint32_t size = 0;
+-            if (!reader.byte_view(&bytes, &size, static_cast<size_t>(chunk)) || size != chunk)
+-                return false;
++            DownloadView view;
++            const uint32_t size = static_cast<uint32_t>(chunk);
++            if (view.receive(*instance, request, size) != VK_SUCCESS) return false;
++            const char* bytes = view.bytes;
+             const size_t base = static_cast<size_t>(done);
+             for (size_t i = 0; i < size; ++i) {
+                 // Preserve host stores newer than the prior baseline while
+@@ -441,11 +467,13 @@ VkResult RemoteDevice::download_mapped(const VkMappedMemoryRange* ranges, uint32
+         VkDeviceSize size = 0;
+         if (!resolve_range(mapped, ranges[i], &mapping, &offset, &size)) return VK_ERROR_DEVICE_LOST;
+         const VkDeviceSize local = offset - mapping->offset;
++        const auto allocation = memories.find(mapping->memory_id);
++        if (allocation == memories.end()) return VK_ERROR_DEVICE_LOST;
++        const VkDeviceSize limit = instance->readback.data &&
++            allocation->second.non_coherent_atom_size <= kReadbackSize ? kReadbackSize : kMaxMappedChunk;
+         for (VkDeviceSize done = 0; done < size;) {
+-            VkDeviceSize chunk = (std::min)(kMaxMappedChunk, size - done);
++            VkDeviceSize chunk = (std::min)(limit, size - done);
+             if (chunk < size - done) {
+-                const auto allocation = memories.find(mapping->memory_id);
+-                if (allocation == memories.end()) return VK_ERROR_DEVICE_LOST;
+                 const VkDeviceSize atom = allocation->second.non_coherent_atom_size;
+                 chunk -= chunk % atom;
+                 if (chunk == 0) return VK_ERROR_DEVICE_LOST;
+@@ -455,23 +483,12 @@ VkResult RemoteDevice::download_mapped(const VkMappedMemoryRange* ranges, uint32
+             request.handle(mapping->memory_id);
+             request.u64(offset + done);
+             request.u64(chunk);
+-            std::vector<char> reply;
+-            if (!instance->connection.round_trip(Opcode::DownloadMappedMemory, request, &reply)) {
+-                return VK_ERROR_DEVICE_LOST;
+-            }
+-            Reader reader(reply.data(), reply.size());
+-            if (reader.u32() != static_cast<uint32_t>(Status::Ok)) return VK_ERROR_DEVICE_LOST;
+-            const VkResult result = static_cast<VkResult>(reader.i32());
+-            if (!reader.ok()) return VK_ERROR_DEVICE_LOST;
++            DownloadView view;
++            const VkResult result = view.receive(*instance, request, static_cast<uint32_t>(chunk));
+             if (result != VK_SUCCESS) return result;
+-            std::vector<char> bytes;
+-            if (!reader.bytes(&bytes, static_cast<size_t>(chunk)) || bytes.size() != chunk ||
+-                !reader.ok()) return VK_ERROR_DEVICE_LOST;
+-            std::memcpy(static_cast<char*>(mapping->shadow) + local + done,
+-                        bytes.data(), bytes.size());
++            std::memcpy(static_cast<char*>(mapping->shadow) + local + done, view.bytes, chunk);
+             if (mapping->emulated_coherent && mapping->baseline.size() == mapping->size)
+-                std::memcpy(mapping->baseline.data() + local + done,
+-                            bytes.data(), bytes.size());
++                std::memcpy(mapping->baseline.data() + local + done, view.bytes, chunk);
+             done += chunk;
+         }
+     }
+diff --git a/client/remote_objects.hpp b/client/remote_objects.hpp
+index 5041cab..cdf5d7c 100644
+--- a/client/remote_objects.hpp
++++ b/client/remote_objects.hpp
+@@ -19,6 +19,7 @@
+ 
+ #include "remoting_commands.inl"
+ #include "wire.hpp"
++#include "shared_readback.hpp"
+ 
+ namespace remoting {
+ 
+@@ -96,6 +97,7 @@ struct RemoteInstance {
+     ~RemoteInstance();
+     VK_LOADER_DATA loader_data;
+     Connection connection;
++    ClientReadback readback;
+     std::vector<struct RemotePhysicalDevice*> physical_devices;
+     std::unordered_set<std::string> enabled_extensions;
+     uint32_t requested_api_version = VK_API_VERSION_1_0;
+diff --git a/client/shared_readback.cpp b/client/shared_readback.cpp
+new file mode 100644
+index 0000000..d018d20
+--- /dev/null
++++ b/client/shared_readback.cpp
+@@ -0,0 +1,83 @@
++#include "remote_objects.hpp"
++#include <cstdlib>
++#include <cstring>
++#if defined(_WIN32)
++#include <windows.h>
++#include <setupapi.h>
++#include <winioctl.h>
++#endif
++
++namespace remoting {
++ClientReadback::~ClientReadback() {
++#if defined(_WIN32)
++    if (handle) CloseHandle(handle); // driver releases the mapping on file cleanup
++#endif
++}
++#if defined(_WIN32)
++static HANDLE open_readback_device(HDEVINFO set, SP_DEVICE_INTERFACE_DATA& entry) {
++    DWORD size = 0;
++    SetupDiGetDeviceInterfaceDetailA(set, &entry, nullptr, 0, &size, nullptr);
++    HANDLE device = INVALID_HANDLE_VALUE;
++    if (size >= sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A)) {
++        std::vector<char> storage(size);
++        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_A*>(storage.data());
++        detail->cbSize = sizeof(*detail);
++        if (SetupDiGetDeviceInterfaceDetailA(set, &entry, detail, size, nullptr, nullptr))
++            device = CreateFileA(detail->DevicePath, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
++                                 OPEN_EXISTING, 0, nullptr);
++    }
++    return device;
++}
++
++static const char* negotiate_slot(Connection& connection, HANDLE device) {
++    struct Mapping { uint16_t peer; uint64_t size; void* base; uint16_t vectors; } mapping{};
++    static_assert(sizeof(Mapping) == 32);
++    uint8_t cached = 1;
++    DWORD got = 0;
++    const DWORD map = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS);
++    if (DeviceIoControl(device, map, &cached, sizeof(cached), &mapping, sizeof(mapping), &got, nullptr) &&
++        got == sizeof(mapping) && mapping.base && mapping.size >= kReadbackOffset + kReadbackSize &&
++        !std::memcmp(mapping.base, kReadbackMagic, 8)) {
++        const char* base = static_cast<const char*>(mapping.base);
++        Writer open;
++        uint64_t cookie[2];
++        std::memcpy(cookie, base + 8, sizeof(cookie));
++        open.u64(cookie[0]);
++        open.u64(cookie[1]);
++        std::vector<char> response;
++        if (connection.round_trip(kOpenReadback, open, &response)) {
++            Reader ack(response.data(), response.size());
++            if (ack.u32() == static_cast<uint32_t>(Status::Ok) && ack.u32() == kReadbackOffset &&
++                ack.u32() == kReadbackSize && ack.ok() && ack.remaining() == 0) {
++                return base + kReadbackOffset;
++            }
++        }
++    }
++    return nullptr;
++}
++#endif
++
++void ClientReadback::negotiate(Connection& connection) {
++#if defined(_WIN32)
++    const char* enabled = std::getenv("VK_REMOTING_IVSHMEM");
++    if (!enabled || std::strcmp(enabled, "1")) return;
++    const GUID guid = {0xdf576976,0x569d,0x4672,{0x95,0xa0,0xf5,0x7e,0x4e,0xa0,0xb2,0x10}};
++    HDEVINFO set = SetupDiGetClassDevsA(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
++    if (set == INVALID_HANDLE_VALUE) return;
++    SP_DEVICE_INTERFACE_DATA entry{};
++    entry.cbSize = sizeof(entry);
++    for (DWORD index = 0; !connection.failed &&
++         SetupDiEnumDeviceInterfaces(set, nullptr, &guid, index, &entry); ++index) {
++        HANDLE device = open_readback_device(set, entry);
++        if (device == INVALID_HANDLE_VALUE) continue;
++        data = negotiate_slot(connection, device);
++        if (data) {
++            handle = device;
++            break;
++        }
++        CloseHandle(device);
++    }
++    SetupDiDestroyDeviceInfoList(set);
++#endif
++}
++}
+diff --git a/client/shared_readback.hpp b/client/shared_readback.hpp
+new file mode 100644
+index 0000000..e6c1a96
+--- /dev/null
++++ b/client/shared_readback.hpp
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "../common/shared_readback.hpp"
++#include <mutex>
++
++namespace remoting {
++struct Connection;
++class ClientReadback {
++public:
++    ClientReadback() = default;
++    ClientReadback(const ClientReadback&) = delete;
++    ClientReadback& operator=(const ClientReadback&) = delete;
++    ~ClientReadback();
++    void negotiate(Connection& connection);
++    const char* data = nullptr;
++    // All devices on this connection share one staging slot. Hold this lock
++    // from before the request until both shadow and baseline consume the reply.
++    std::mutex mutex;
++private:
++    void* handle = nullptr;
++};
++}
+diff --git a/common/shared_readback.hpp b/common/shared_readback.hpp
+new file mode 100644
+index 0000000..b22e493
+--- /dev/null
++++ b/common/shared_readback.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include "remoting_commands.inl"
++#include <cstdint>
++
++namespace remoting {
++// Optional out-of-band commands; existing peers answer UnsupportedCommand.
++constexpr Opcode kOpenReadback = static_cast<Opcode>(0x45565101);
++constexpr Opcode kSharedDownload = static_cast<Opcode>(0x45565102);
++constexpr uint32_t kReadbackOffset = 1u << 20;
++constexpr uint32_t kReadbackSize = 1u << 20;
++constexpr char kReadbackMagic[] = "EVQBAR01";
++}
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+index c01dcc7..5638e7d 100644
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -72,7 +72,7 @@ void copy_write_combined(char* dst, const char* src, size_t size) {
+ #endif
+ 
+ VkResult map_transfer(ServerMemory& memory, uint64_t offset, uint64_t size,
+-                      const void* upload, remoting::Writer* download) {
++                      const void* upload, remoting::Writer* download, char* shared = nullptr) {
+     const uint64_t native_alignment =
+         memory.map_alignment > memory.non_coherent_atom_size ? memory.map_alignment
+                                                             : memory.non_coherent_atom_size;
+@@ -106,7 +106,13 @@ VkResult map_transfer(ServerMemory& memory, uint64_t offset, uint64_t size,
+         if (result == VK_SUCCESS) {
+             download->u32(static_cast<uint32_t>(Status::Ok));
+             download->i32(VK_SUCCESS);
+-            char* dst = download->append_byte_buffer(static_cast<uint32_t>(size));
++            char* dst = shared;
++            if (shared) {
++                download->u32(remoting::kReadbackOffset);
++                download->u32(static_cast<uint32_t>(size));
++            } else {
++                dst = download->append_byte_buffer(static_cast<uint32_t>(size));
++            }
+ #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+             if (!(memory.property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+                 size >= 256 && __builtin_cpu_supports("sse4.1")) {
+@@ -202,6 +208,21 @@ void handle_FlushMappedMemory(Session& c) {
+     c.reply();
+ }
+ 
++void handle_OpenReadback(Session& c) {
++    const uint64_t first = c.reader.u64();
++    const uint64_t second = c.reader.u64();
++    if (!c.request_id || !c.reader.ok() || c.reader.remaining() ||
++        !c.tables.readback.open_slot(first, second)) {
++        c.reply_status(Status::UnsupportedCommand);
++        return;
++    }
++    c.writer.u32(static_cast<uint32_t>(Status::Ok));
++    c.writer.u32(remoting::kReadbackOffset);
++    c.writer.u32(remoting::kReadbackSize);
++    c.reply();
++}
++const remoting::HandlerRegistrar open_readback(remoting::kOpenReadback, handle_OpenReadback);
++
+ void handle_DownloadMappedMemory(Session& c) {
+     const uint64_t device_id = c.reader.handle();
+     const uint64_t memory_id = c.reader.handle();
+@@ -212,7 +233,16 @@ void handle_DownloadMappedMemory(Session& c) {
+         c.reply_status(Status::DecodeError);
+         return;
+     }
+-    const VkResult result = map_transfer(*memory, offset, size, nullptr, &c.writer);
++    char* destination = nullptr;
++    if (c.opcode == remoting::kSharedDownload) {
++        destination = c.tables.readback.data();
++        if (!c.request_id || !destination || size > remoting::kReadbackSize || c.reader.remaining()) {
++            c.reply_status(Status::DecodeError);
++            return;
++        }
++    }
++    const VkResult result = map_transfer(*memory, offset, size, nullptr, &c.writer, destination);
++    if (destination) std::atomic_thread_fence(std::memory_order_release);
+     if (result != VK_SUCCESS) {
+         c.writer.u32(static_cast<uint32_t>(Status::Ok));
+         c.writer.i32(result);
+@@ -306,6 +336,7 @@ REGISTER_HANDLER(vkAllocateMemory, handle_AllocateMemory);
+ REGISTER_HANDLER(vkFreeMemory, handle_FreeMemory);
+ REGISTER_HANDLER(FlushMappedMemory, handle_FlushMappedMemory);
+ REGISTER_HANDLER(DownloadMappedMemory, handle_DownloadMappedMemory);
++static const remoting::HandlerRegistrar shared_download(remoting::kSharedDownload, handle_DownloadMappedMemory);
+ REGISTER_HANDLER(vkBindBufferMemory, handle_BindBufferMemory);
+ REGISTER_HANDLER(vkBindImageMemory, handle_BindImageMemory);
+ REGISTER_HANDLER(vkGetBufferMemoryRequirements, handle_GetBufferMemoryRequirements);
+diff --git a/server/objects.hpp b/server/objects.hpp
+index 96279a4..b25a724 100644
+--- a/server/objects.hpp
++++ b/server/objects.hpp
+@@ -21,6 +21,7 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include "marshal.hpp"
++#include "shared_readback.hpp"
+ 
+ namespace remoting {
+ 
+@@ -103,6 +104,7 @@ struct DescriptorSetOwner {
+ };
+ 
+ struct ObjectTables final : public HandleResolver {
++    ServerReadback readback;
+     uint32_t capabilities = 0;
+     Table<VkDevice> devices;
+     Table<VkQueue> queues;
+diff --git a/server/shared_readback.hpp b/server/shared_readback.hpp
+new file mode 100644
+index 0000000..0a0eb08
+--- /dev/null
++++ b/server/shared_readback.hpp
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include "../common/shared_readback.hpp"
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#if defined(__linux__)
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace remoting {
++class ServerReadback {
++public:
++    ServerReadback() = default;
++    ServerReadback(const ServerReadback&) = delete;
++    ServerReadback& operator=(const ServerReadback&) = delete;
++    ~ServerReadback() {
++#if defined(__linux__)
++        if (base) munmap(base, kReadbackOffset + kReadbackSize);
++        if (fd >= 0) close(fd);
++#endif
++    }
++    bool open_slot(uint64_t first, uint64_t second) {
++#if defined(__linux__)
++        const char* path = std::getenv("VK_REMOTING_IVSHMEM_FILE");
++        if (!path || !*path || base) return false;
++        int candidate = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
++        struct stat info{};
++        const size_t length = kReadbackOffset + kReadbackSize;
++        if (candidate < 0) return false;
++        if (fstat(candidate, &info) || !S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
++            (info.st_mode & 077) || info.st_size < static_cast<off_t>(length) ||
++            flock(candidate, LOCK_EX | LOCK_NB)) {
++            close(candidate);
++            return false;
++        }
++        void* view = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, candidate, 0);
++        if (view == MAP_FAILED) { close(candidate); return false; }
++        const uint64_t cookie[] = {first, second};
++        char* bytes = static_cast<char*>(view);
++        if (!(first | second) || std::memcmp(bytes, kReadbackMagic, 8) ||
++            std::memcmp(bytes + 8, cookie, sizeof(cookie))) {
++            munmap(view, length);
++            close(candidate);
++            return false;
++        }
++        fd = candidate;
++        base = bytes;
++        return true;
++#else
++        return false;
++#endif
++    }
++    char* data() const { return base ? base + kReadbackOffset : nullptr; }
++private:
++    int fd = -1;
++    char* base = nullptr;
++};
++}
+diff --git a/tests/test_shared_readback.py b/tests/test_shared_readback.py
+new file mode 100644
+index 0000000..216e1cb
+--- /dev/null
++++ b/tests/test_shared_readback.py
+@@ -0,0 +1,60 @@
++"""Exercise exclusive BAR slot negotiation and its fallback paths on Linux."""
++import argparse
++import os
++import struct
++import tempfile
++import time
++from pathlib import Path
++
++import test_wire as wire
++
++
++OPEN_SLOT = 0x45565101
++ACCEPT = (wire.STATUS_OK, 1 << 20, 1 << 20)
++DECLINE = (wire.STATUS_UNSUPPORTED,)
++
++
++def open_slot(sock, cookie):
++    wire.send_message(sock, OPEN_SLOT, cookie)
++    opcode, reply = wire.recv_message(sock)
++    assert opcode == OPEN_SLOT
++    return tuple(word for word, in struct.iter_unpack('<I', reply))
++
++
++def connect(port, build):
++    sock = wire.connect(port)
++    assert wire.handshake(sock, wire.read_digest(build), build) == wire.STATUS_OK
++    return sock
++
++
++def check_slots(build):
++    binary = str(build / 'vulkan_remoting_server')
++    with tempfile.NamedTemporaryFile() as backing:
++        backing.truncate(8 << 20)
++        cookie = os.urandom(16)
++        backing.write(b'EVQBAR01' + cookie)
++        backing.flush()
++        os.environ['VK_REMOTING_IVSHMEM_FILE'] = backing.name
++        with wire.Server(binary, wire.free_port()) as server:
++            with connect(server.port, build) as owner, connect(server.port, build) as other:
++                assert open_slot(owner, b'x') == DECLINE
++                assert open_slot(owner, bytes(16)) == DECLINE
++                assert open_slot(owner, cookie) == ACCEPT
++                assert open_slot(owner, cookie) == DECLINE
++                assert open_slot(other, cookie) == DECLINE
++                owner.close()
++                for _ in range(100):
++                    if open_slot(other, cookie) == ACCEPT:
++                        break
++                    time.sleep(0.01)
++                else:
++                    raise AssertionError('slot not released after disconnect')
++        del os.environ['VK_REMOTING_IVSHMEM_FILE']
++        with wire.Server(binary, wire.free_port()) as server, connect(server.port, build) as peer:
++            assert open_slot(peer, cookie) == DECLINE
++
++
++if __name__ == '__main__':
++    parser = argparse.ArgumentParser()
++    parser.add_argument('--build-dir', type=Path, required=True)
++    check_slots(parser.parse_args().build_dir)
+diff --git a/tests/test_wire.py b/tests/test_wire.py
+index 60952c3..742701f 100644
+--- a/tests/test_wire.py
++++ b/tests/test_wire.py
+@@ -893,6 +893,7 @@ def test_client_without_server_fails_cleanly(server, build_dir):
+ 
+     env = dict(os.environ)
+     env['VK_DRIVER_FILES'] = icd
++    env['VK_ICD_FILENAMES'] = icd  # Also select this driver with older Linux loaders.
+     env['VK_REMOTING_PORT'] = '24699'  # nothing listens here
+ 
+     # Use the repository's minimal compute client: unlike vulkaninfo it requests

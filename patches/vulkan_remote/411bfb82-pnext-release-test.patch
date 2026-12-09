@@ -1,0 +1,601 @@
+diff --git a/tests/test_pnext.cpp b/tests/test_pnext.cpp
+index fff507d..8603283 100644
+--- a/tests/test_pnext.cpp
++++ b/tests/test_pnext.cpp
+@@ -1,6 +1,7 @@
+-#include <cassert>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <utility>
+ #include <vector>
+@@ -13,6 +14,16 @@
+ 
+ namespace {
+ 
++// Release builds must execute the operations under test as well as their checks.
++void check(bool passed, const char* expression, int line) {
++    if (!passed) {
++        std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, line, expression);
++        std::exit(EXIT_FAILURE);
++    }
++}
++
++#define CHECK(expression) check(static_cast<bool>(expression), #expression, __LINE__)
++
+ struct NullResolver : remoting::HandleResolver {
+ #define NULL_HANDLE(name, type) \
+     type name(uint64_t) const override { return static_cast<type>(0); }
+@@ -48,9 +59,9 @@ void test_unknown_node_is_rejected_transactionally() {
+     remoting::Writer writer;
+     writer.u32(0x12345678);
+     const size_t original_size = writer.data().size();
+-    assert(!remoting::write_pnext_chain(
++    CHECK(!remoting::write_pnext_chain(
+         writer, remoting::PNextContext::QueryFeaturesOutput, &unknown));
+-    assert(writer.data().size() == original_size);
++    CHECK(writer.data().size() == original_size);
+ }
+ 
+ void test_duplicate_node_is_rejected_transactionally() {
+@@ -59,9 +70,9 @@ void test_duplicate_node_is_rejected_transactionally() {
+     VkPhysicalDeviceMultiviewFeatures first{
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES, &second};
+     remoting::Writer writer;
+-    assert(!remoting::write_pnext_chain(
++    CHECK(!remoting::write_pnext_chain(
+         writer, remoting::PNextContext::QueryFeaturesOutput, &first));
+-    assert(writer.data().empty());
++    CHECK(writer.data().empty());
+ }
+ 
+ void test_truncated_node_is_rejected() {
+@@ -73,7 +84,7 @@ void test_truncated_node_is_rejected() {
+     remoting::Arena arena;
+     NullResolver resolver;
+     const void* head = nullptr;
+-    assert(!remoting::read_pnext_chain(
++    CHECK(!remoting::read_pnext_chain(
+         reader, arena, resolver, remoting::PNextContext::QueryFeaturesOutput,
+         &head));
+ }
+@@ -85,10 +96,10 @@ void test_excessive_node_count_is_rejected_before_allocation() {
+     remoting::Arena arena;
+     NullResolver resolver;
+     const void* head = nullptr;
+-    assert(!remoting::read_pnext_chain(
++    CHECK(!remoting::read_pnext_chain(
+         reader, arena, resolver, remoting::PNextContext::QueryFeaturesOutput,
+         &head));
+-    assert(head == nullptr);
++    CHECK(head == nullptr);
+ }
+ 
+ void test_output_chain_round_trip_preserves_topology() {
+@@ -98,13 +109,13 @@ void test_output_chain_round_trip_preserves_topology() {
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+         &multiview};
+     remoting::Writer topology;
+-    assert(remoting::write_pnext_output_topology(
++    CHECK(remoting::write_pnext_output_topology(
+         topology, remoting::PNextContext::QueryFeaturesOutput, &fsr));
+ 
+     remoting::Reader topology_reader(topology.data().data(), topology.data().size());
+     remoting::Arena arena;
+     void* server_chain = nullptr;
+-    assert(remoting::read_pnext_output_topology(
++    CHECK(remoting::read_pnext_output_topology(
+         topology_reader, arena, remoting::PNextContext::QueryFeaturesOutput,
+         &server_chain));
+     auto* server_fsr = static_cast<VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(server_chain);
+@@ -114,16 +125,16 @@ void test_output_chain_round_trip_preserves_topology() {
+     server_multiview->multiview = VK_TRUE;
+ 
+     remoting::Writer values;
+-    assert(remoting::write_pnext_output_values(
++    CHECK(remoting::write_pnext_output_values(
+         values, remoting::PNextContext::QueryFeaturesOutput, server_chain));
+     void* original_next = fsr.pNext;
+     remoting::Reader values_reader(values.data().data(), values.data().size());
+-    assert(remoting::apply_pnext_output_values(
++    CHECK(remoting::apply_pnext_output_values(
+         values_reader, remoting::PNextContext::QueryFeaturesOutput, &fsr));
+-    assert(fsr.pNext == original_next);
+-    assert(fsr.pipelineFragmentShadingRate == VK_TRUE);
+-    assert(fsr.attachmentFragmentShadingRate == VK_TRUE);
+-    assert(multiview.multiview == VK_TRUE);
++    CHECK(fsr.pNext == original_next);
++    CHECK(fsr.pipelineFragmentShadingRate == VK_TRUE);
++    CHECK(fsr.attachmentFragmentShadingRate == VK_TRUE);
++    CHECK(multiview.multiview == VK_TRUE);
+ }
+ 
+ void test_device_features2_chain_round_trip() {
+@@ -136,20 +147,20 @@ void test_device_features2_chain_round_trip() {
+     features2.features.fragmentStoresAndAtomics = VK_TRUE;
+ 
+     remoting::Writer writer;
+-    assert(remoting::write_pnext_chain(
++    CHECK(remoting::write_pnext_chain(
+         writer, remoting::PNextContext::DeviceCreate, &features2));
+     remoting::Reader reader(writer.data().data(), writer.data().size());
+     remoting::Arena arena;
+     NullResolver resolver;
+     const void* chain = nullptr;
+-    assert(remoting::read_pnext_chain(
++    CHECK(remoting::read_pnext_chain(
+         reader, arena, resolver, remoting::PNextContext::DeviceCreate, &chain));
+     auto* decoded_features2 = static_cast<const VkPhysicalDeviceFeatures2*>(chain);
+-    assert(decoded_features2->features.fragmentStoresAndAtomics == VK_TRUE);
++    CHECK(decoded_features2->features.fragmentStoresAndAtomics == VK_TRUE);
+     auto* decoded_fsr = static_cast<const VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(
+         decoded_features2->pNext);
+-    assert(decoded_fsr->pipelineFragmentShadingRate == VK_TRUE);
+-    assert(decoded_fsr->attachmentFragmentShadingRate == VK_TRUE);
++    CHECK(decoded_fsr->pipelineFragmentShadingRate == VK_TRUE);
++    CHECK(decoded_fsr->attachmentFragmentShadingRate == VK_TRUE);
+ }
+ 
+ void test_renderpass2_graph_round_trip() {
+@@ -174,13 +185,13 @@ void test_renderpass2_graph_round_trip() {
+     VkRenderPassCreateInfo2 info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+     info.attachmentCount=2;info.pAttachments=attachments;info.subpassCount=1;info.pSubpasses=&subpass;
+     info.dependencyCount=1;info.pDependencies=&dependency;info.correlatedViewMaskCount=1;info.pCorrelatedViewMasks=masks;
+-    remoting::Writer writer; assert(remoting::write_RenderPassCreateInfo2(writer,info));
++    remoting::Writer writer; CHECK(remoting::write_RenderPassCreateInfo2(writer,info));
+     remoting::Reader reader(writer.data().data(),writer.data().size());remoting::Arena arena;NullResolver resolver;VkRenderPassCreateInfo2 decoded{};
+-    assert(remoting::read_RenderPassCreateInfo2(reader,arena,resolver,&decoded));
+-    assert(decoded.attachmentCount==2&&decoded.subpassCount==1&&decoded.dependencyCount==1);
++    CHECK(remoting::read_RenderPassCreateInfo2(reader,arena,resolver,&decoded));
++    CHECK(decoded.attachmentCount==2&&decoded.subpassCount==1&&decoded.dependencyCount==1);
+     auto* decoded_fsr=static_cast<const VkFragmentShadingRateAttachmentInfoKHR*>(decoded.pSubpasses[0].pNext);
+-    assert(decoded_fsr&&decoded_fsr->pFragmentShadingRateAttachment->attachment==1);
+-    assert(decoded_fsr->shadingRateAttachmentTexelSize.width==8);
++    CHECK(decoded_fsr&&decoded_fsr->pFragmentShadingRateAttachment->attachment==1);
++    CHECK(decoded_fsr->shadingRateAttachmentTexelSize.width==8);
+ }
+ 
+ void test_renderpass2_rejects_hostile_nested_count() {
+@@ -189,7 +200,7 @@ void test_renderpass2_rejects_hostile_nested_count() {
+     subpass.colorAttachmentCount=remoting::kMaxArrayElements+1;
+     VkRenderPassCreateInfo2 info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+     info.subpassCount=1;info.pSubpasses=&subpass;
+-    remoting::Writer writer;assert(!remoting::write_RenderPassCreateInfo2(writer,info));assert(writer.data().empty());
++    remoting::Writer writer;CHECK(!remoting::write_RenderPassCreateInfo2(writer,info));CHECK(writer.data().empty());
+ }
+ 
+ struct ViewResolver final : NullResolver {
+@@ -230,28 +241,28 @@ void test_image_view_and_framebuffer_chains() {
+     VkImageFormatListCreateInfo format_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+     format_list.viewFormatCount = 2; format_list.pViewFormats = formats;
+     remoting::Writer image_wire;
+-    assert(remoting::write_pnext_chain(image_wire, remoting::PNextContext::ImageCreate, &format_list));
++    CHECK(remoting::write_pnext_chain(image_wire, remoting::PNextContext::ImageCreate, &format_list));
+     remoting::Reader image_reader(image_wire.data().data(), image_wire.data().size());
+     remoting::Arena image_arena; NullResolver null_resolver; const void* image_chain=nullptr;
+-    assert(remoting::read_pnext_chain(image_reader,image_arena,null_resolver,remoting::PNextContext::ImageCreate,&image_chain));
++    CHECK(remoting::read_pnext_chain(image_reader,image_arena,null_resolver,remoting::PNextContext::ImageCreate,&image_chain));
+     auto* decoded_formats=static_cast<const VkImageFormatListCreateInfo*>(image_chain);
+-    assert(decoded_formats->viewFormatCount==2&&decoded_formats->pViewFormats[1]==VK_FORMAT_R8G8B8A8_UNORM);
++    CHECK(decoded_formats->viewFormatCount==2&&decoded_formats->pViewFormats[1]==VK_FORMAT_R8G8B8A8_UNORM);
+ 
+     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};usage.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+-    remoting::Writer view_wire;assert(remoting::write_pnext_chain(view_wire,remoting::PNextContext::ImageViewCreate,&usage));
++    remoting::Writer view_wire;CHECK(remoting::write_pnext_chain(view_wire,remoting::PNextContext::ImageViewCreate,&usage));
+     remoting::Reader view_reader(view_wire.data().data(),view_wire.data().size());remoting::Arena view_arena;const void* view_chain=nullptr;
+-    assert(remoting::read_pnext_chain(view_reader,view_arena,null_resolver,remoting::PNextContext::ImageViewCreate,&view_chain));
+-    assert(static_cast<const VkImageViewUsageCreateInfo*>(view_chain)->usage==VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++    CHECK(remoting::read_pnext_chain(view_reader,view_arena,null_resolver,remoting::PNextContext::ImageViewCreate,&view_chain));
++    CHECK(static_cast<const VkImageViewUsageCreateInfo*>(view_chain)->usage==VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+ 
+     VkFramebufferAttachmentImageInfo attachment{VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO};
+     attachment.width=64;attachment.height=32;attachment.layerCount=1;attachment.viewFormatCount=2;attachment.pViewFormats=formats;
+     VkFramebufferAttachmentsCreateInfo framebuffer{VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO};
+     framebuffer.attachmentImageInfoCount=1;framebuffer.pAttachmentImageInfos=&attachment;
+-    remoting::Writer fb_wire;assert(remoting::write_pnext_chain(fb_wire,remoting::PNextContext::FramebufferCreate,&framebuffer));
++    remoting::Writer fb_wire;CHECK(remoting::write_pnext_chain(fb_wire,remoting::PNextContext::FramebufferCreate,&framebuffer));
+     remoting::Reader fb_reader(fb_wire.data().data(),fb_wire.data().size());remoting::Arena fb_arena;const void* fb_chain=nullptr;
+-    assert(remoting::read_pnext_chain(fb_reader,fb_arena,null_resolver,remoting::PNextContext::FramebufferCreate,&fb_chain));
++    CHECK(remoting::read_pnext_chain(fb_reader,fb_arena,null_resolver,remoting::PNextContext::FramebufferCreate,&fb_chain));
+     auto* decoded_fb=static_cast<const VkFramebufferAttachmentsCreateInfo*>(fb_chain);
+-    assert(decoded_fb->pAttachmentImageInfos[0].width==64&&decoded_fb->pAttachmentImageInfos[0].viewFormatCount==2);
++    CHECK(decoded_fb->pAttachmentImageInfos[0].width==64&&decoded_fb->pAttachmentImageInfos[0].viewFormatCount==2);
+ }
+ 
+ void test_shader_module_round_trip_preserves_spirv_words() {
+@@ -292,20 +303,20 @@ void test_shader_module_round_trip_preserves_spirv_words() {
+         info.codeSize = words.second;
+         info.pCode = words.first;
+         remoting::Writer writer;
+-        assert(remoting::write_ShaderModuleCreateInfo(writer, info));
++        CHECK(remoting::write_ShaderModuleCreateInfo(writer, info));
+         remoting::Reader reader(writer.data().data(), writer.data().size());
+         remoting::Arena arena;
+         VkShaderModuleCreateInfo decoded{};
+-        assert(remoting::read_ShaderModuleCreateInfo(reader, arena, resolver, &decoded));
+-        assert(reader.remaining() == 0);
+-        assert(decoded.sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+-        assert(decoded.flags == info.flags);
+-        assert(decoded.pNext == nullptr);
+-        assert(decoded.codeSize == info.codeSize);
+-        assert(reinterpret_cast<uintptr_t>(decoded.pCode) % alignof(uint32_t) == 0);
+-        assert(std::memcmp(decoded.pCode, info.pCode, info.codeSize) == 0);
+-        assert(decoded.pCode[0] == 0x07230203);
+-        assert(decoded.pCode[1] == info.pCode[1]);
++        CHECK(remoting::read_ShaderModuleCreateInfo(reader, arena, resolver, &decoded));
++        CHECK(reader.remaining() == 0);
++        CHECK(decoded.sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
++        CHECK(decoded.flags == info.flags);
++        CHECK(decoded.pNext == nullptr);
++        CHECK(decoded.codeSize == info.codeSize);
++        CHECK(reinterpret_cast<uintptr_t>(decoded.pCode) % alignof(uint32_t) == 0);
++        CHECK(std::memcmp(decoded.pCode, info.pCode, info.codeSize) == 0);
++        CHECK(decoded.pCode[0] == 0x07230203);
++        CHECK(decoded.pCode[1] == info.pCode[1]);
+     }
+ }
+ 
+@@ -319,8 +330,8 @@ void test_shader_module_marshal_rejections_are_transactional() {
+         remoting::Writer writer;
+         writer.u32(0x12345678);
+         const auto before = writer.data();
+-        assert(!remoting::write_ShaderModuleCreateInfo(writer, candidate));
+-        assert(writer.data() == before);
++        CHECK(!remoting::write_ShaderModuleCreateInfo(writer, candidate));
++        CHECK(writer.data() == before);
+     };
+ 
+     auto invalid = info;
+@@ -351,8 +362,8 @@ void test_shader_module_malformed_wire_is_rejected() {
+         remoting::Reader reader(writer.data().data(), writer.data().size());
+         remoting::Arena arena;
+         VkShaderModuleCreateInfo decoded{};
+-        assert(!remoting::read_ShaderModuleCreateInfo(reader, arena, resolver, &decoded));
+-        assert(decoded.pCode == nullptr);
++        CHECK(!remoting::read_ShaderModuleCreateInfo(reader, arena, resolver, &decoded));
++        CHECK(decoded.pCode == nullptr);
+     };
+     const auto prefix = [](remoting::Writer* writer, uint32_t pnext_count = 0) {
+         writer->i32(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+@@ -392,9 +403,9 @@ void test_shader_module_malformed_wire_is_rejected() {
+     remoting::Reader truncated_reader(truncated_bytes.data(), truncated_bytes.size());
+     remoting::Arena truncated_arena;
+     VkShaderModuleCreateInfo truncated_decoded{};
+-    assert(!remoting::read_ShaderModuleCreateInfo(
++    CHECK(!remoting::read_ShaderModuleCreateInfo(
+         truncated_reader, truncated_arena, resolver, &truncated_decoded));
+-    assert(truncated_decoded.pCode == nullptr);
++    CHECK(truncated_decoded.pCode == nullptr);
+ 
+     remoting::Writer trailing;
+     prefix(&trailing);
+@@ -435,35 +446,35 @@ void test_graphics_pipeline_nested_bounds_and_handles() {
+     info.basePipelineHandle = reinterpret_cast<VkPipeline>(17);
+ 
+     remoting::Writer writer;
+-    assert(remoting::write_GraphicsPipelineCreateInfo(writer, info));
++    CHECK(remoting::write_GraphicsPipelineCreateInfo(writer, info));
+     GraphicsResolver resolver;
+     remoting::Reader reader(writer.data().data(), writer.data().size());
+     remoting::Arena arena;
+     VkGraphicsPipelineCreateInfo decoded{};
+-    assert(remoting::read_GraphicsPipelineCreateInfo(reader, arena, resolver, &decoded));
+-    assert(reader.remaining() == 0);
+-    assert(decoded.pStages[0].module == reinterpret_cast<VkShaderModule>(107));
+-    assert(decoded.layout == reinterpret_cast<VkPipelineLayout>(211));
+-    assert(decoded.renderPass == reinterpret_cast<VkRenderPass>(313));
+-    assert(decoded.basePipelineHandle == reinterpret_cast<VkPipeline>(417));
++    CHECK(remoting::read_GraphicsPipelineCreateInfo(reader, arena, resolver, &decoded));
++    CHECK(reader.remaining() == 0);
++    CHECK(decoded.pStages[0].module == reinterpret_cast<VkShaderModule>(107));
++    CHECK(decoded.layout == reinterpret_cast<VkPipelineLayout>(211));
++    CHECK(decoded.renderPass == reinterpret_cast<VkRenderPass>(313));
++    CHECK(decoded.basePipelineHandle == reinterpret_cast<VkPipeline>(417));
+ 
+     NullResolver missing;
+     remoting::Reader missing_reader(writer.data().data(), writer.data().size());
+     remoting::Arena missing_arena;
+     VkGraphicsPipelineCreateInfo missing_decoded{};
+-    assert(!remoting::read_GraphicsPipelineCreateInfo(
++    CHECK(!remoting::read_GraphicsPipelineCreateInfo(
+         missing_reader, missing_arena, missing, &missing_decoded));
+ 
+     viewport.viewportCount = remoting::kMaxArrayElements + 1;
+     remoting::Writer excessive_viewports;
+-    assert(!remoting::write_GraphicsPipelineCreateInfo(excessive_viewports, info));
+-    assert(excessive_viewports.data().empty());
++    CHECK(!remoting::write_GraphicsPipelineCreateInfo(excessive_viewports, info));
++    CHECK(excessive_viewports.data().empty());
+     viewport.viewportCount = 1;
+ 
+     multisample.rasterizationSamples = static_cast<VkSampleCountFlagBits>(0xffffffffu);
+     remoting::Writer invalid_samples;
+-    assert(!remoting::write_GraphicsPipelineCreateInfo(invalid_samples, info));
+-    assert(invalid_samples.data().empty());
++    CHECK(!remoting::write_GraphicsPipelineCreateInfo(invalid_samples, info));
++    CHECK(invalid_samples.data().empty());
+ }
+ 
+ void test_write_descriptor_set_round_trip_and_rejections() {
+@@ -475,23 +486,23 @@ void test_write_descriptor_set_round_trip_and_rejections() {
+     write.pBufferInfo = &buffer_info;
+ 
+     remoting::Writer writer;
+-    assert(remoting::write_WriteDescriptorSet(writer, write));
++    CHECK(remoting::write_WriteDescriptorSet(writer, write));
+     DescriptorResolver resolver;
+     remoting::Reader reader(writer.data().data(), writer.data().size());
+     remoting::Arena arena;
+     VkWriteDescriptorSet decoded{};
+-    assert(remoting::read_WriteDescriptorSet(reader, arena, resolver, &decoded));
+-    assert(reader.remaining() == 0);
+-    assert(decoded.dstSet == reinterpret_cast<VkDescriptorSet>(311));
+-    assert(decoded.pBufferInfo[0].buffer == reinterpret_cast<VkBuffer>(107));
+-    assert(decoded.pBufferInfo[0].offset == 16 && decoded.pBufferInfo[0].range == 64);
++    CHECK(remoting::read_WriteDescriptorSet(reader, arena, resolver, &decoded));
++    CHECK(reader.remaining() == 0);
++    CHECK(decoded.dstSet == reinterpret_cast<VkDescriptorSet>(311));
++    CHECK(decoded.pBufferInfo[0].buffer == reinterpret_cast<VkBuffer>(107));
++    CHECK(decoded.pBufferInfo[0].offset == 16 && decoded.pBufferInfo[0].range == 64);
+ 
+     const auto write_rejected = [](const VkWriteDescriptorSet& candidate) {
+         remoting::Writer out;
+         out.u32(0x12345678);
+         const auto before = out.data();
+-        assert(!remoting::write_WriteDescriptorSet(out, candidate));
+-        assert(out.data() == before);
++        CHECK(!remoting::write_WriteDescriptorSet(out, candidate));
++        CHECK(out.data() == before);
+     };
+     auto invalid = write;
+     invalid.descriptorCount = remoting::kMaxArrayElements + 1;
+@@ -512,7 +523,7 @@ void test_write_descriptor_set_round_trip_and_rejections() {
+         remoting::Reader bad_reader(wire.data(), wire.size());
+         remoting::Arena bad_arena;
+         VkWriteDescriptorSet bad{};
+-        assert(!remoting::read_WriteDescriptorSet(bad_reader, bad_arena, resolver, &bad));
++        CHECK(!remoting::read_WriteDescriptorSet(bad_reader, bad_arena, resolver, &bad));
+     };
+     auto truncated = writer.data();
+     truncated.pop_back();
+@@ -520,7 +531,7 @@ void test_write_descriptor_set_round_trip_and_rejections() {
+ 
+     auto wrong_kind = writer.data();
+     const size_t kind_offset = sizeof(uint32_t) + sizeof(VkWriteDescriptorSet);
+-    assert(kind_offset + sizeof(uint32_t) <= wrong_kind.size());
++    CHECK(kind_offset + sizeof(uint32_t) <= wrong_kind.size());
+     const uint32_t image_kind = 1;
+     std::memcpy(wrong_kind.data() + kind_offset, &image_kind, sizeof(image_kind));
+     read_rejected(wrong_kind);
+@@ -544,13 +555,13 @@ void test_renderpass_begin_attachment_handles() {
+     VkRenderPassAttachmentBeginInfo attachments{VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO};
+     attachments.attachmentCount=2;attachments.pAttachments=views;
+     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};begin.pNext=&attachments;
+-    remoting::Writer writer;assert(remoting::write_RenderPassBeginInfo(writer,begin));
++    remoting::Writer writer;CHECK(remoting::write_RenderPassBeginInfo(writer,begin));
+     remoting::Reader reader(writer.data().data(),writer.data().size());remoting::Arena arena;ViewResolver resolver;VkRenderPassBeginInfo decoded{};
+-    assert(remoting::read_RenderPassBeginInfo(reader,arena,resolver,&decoded));
++    CHECK(remoting::read_RenderPassBeginInfo(reader,arena,resolver,&decoded));
+     auto* result=static_cast<const VkRenderPassAttachmentBeginInfo*>(decoded.pNext);
+-    assert(result->attachmentCount==2);
+-    assert(result->pAttachments[0]==reinterpret_cast<VkImageView>(107));
+-    assert(result->pAttachments[1]==reinterpret_cast<VkImageView>(109));
++    CHECK(result->attachmentCount==2);
++    CHECK(result->pAttachments[0]==reinterpret_cast<VkImageView>(107));
++    CHECK(result->pAttachments[1]==reinterpret_cast<VkImageView>(109));
+ }
+ 
+ void test_proc_address_extension_contract() {
+@@ -559,21 +570,21 @@ void test_proc_address_extension_contract() {
+         "vkCmdNextSubpass2KHR", "vkCmdEndRenderPass2KHR",
+     };
+     for (const char* command : renderpass2_aliases)
+-        assert(std::strcmp(remoting::device_extension_for_command(command),
++        CHECK(std::strcmp(remoting::device_extension_for_command(command),
+                            VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) == 0);
+     const char* renderpass2_core[] = {
+         "vkCreateRenderPass2", "vkCmdBeginRenderPass2",
+         "vkCmdNextSubpass2", "vkCmdEndRenderPass2",
+     };
+     for (const char* command : renderpass2_core)
+-        assert(remoting::device_extension_for_command(command) == nullptr);
+-    assert(std::strcmp(remoting::device_extension_for_command(
++        CHECK(remoting::device_extension_for_command(command) == nullptr);
++    CHECK(std::strcmp(remoting::device_extension_for_command(
+                            "vkCmdSetFragmentShadingRateKHR"),
+                        VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) == 0);
+-    assert(remoting::is_properties2_command("vkGetPhysicalDeviceFeatures2"));
+-    assert(remoting::is_properties2_command("vkGetPhysicalDeviceFeatures2KHR"));
+-    assert(!remoting::is_properties2_command("vkCmdBeginRenderingKHR"));
+-    assert(remoting::device_extension_for_command("vkCmdBeginRenderingKHR") == nullptr);
++    CHECK(remoting::is_properties2_command("vkGetPhysicalDeviceFeatures2"));
++    CHECK(remoting::is_properties2_command("vkGetPhysicalDeviceFeatures2KHR"));
++    CHECK(!remoting::is_properties2_command("vkCmdBeginRenderingKHR"));
++    CHECK(remoting::device_extension_for_command("vkCmdBeginRenderingKHR") == nullptr);
+ }
+ 
+ void test_device_extension_dependency_contract() {
+@@ -589,24 +600,24 @@ void test_device_extension_dependency_contract() {
+         return false;
+     };
+     const auto missing = [&](const char*) { return false; };
+-    assert(remoting::device_extension_dependencies_satisfied(
++    CHECK(remoting::device_extension_dependencies_satisfied(
+         VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, enabled, true));
+-    assert(remoting::device_extension_dependencies_satisfied(
++    CHECK(remoting::device_extension_dependencies_satisfied(
+         VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, enabled, true));
+-    assert(remoting::device_extension_dependencies_satisfied(
++    CHECK(remoting::device_extension_dependencies_satisfied(
+         VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME, enabled, true));
+-    assert(!remoting::device_extension_dependencies_satisfied(
++    CHECK(!remoting::device_extension_dependencies_satisfied(
+         VK_KHR_MULTIVIEW_EXTENSION_NAME, enabled, false));
+-    assert(!remoting::device_extension_dependencies_satisfied(
++    CHECK(!remoting::device_extension_dependencies_satisfied(
+         VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, missing, true));
+-    assert(!remoting::device_extension_dependencies_satisfied(
++    CHECK(!remoting::device_extension_dependencies_satisfied(
+         VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, missing, true));
+-    assert(!remoting::device_extension_dependencies_satisfied(
++    CHECK(!remoting::device_extension_dependencies_satisfied(
+         VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, enabled, false));
+-    assert(!remoting::device_extension_dependencies_satisfied(
++    CHECK(!remoting::device_extension_dependencies_satisfied(
+         VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME, missing, true));
+-    assert(!remoting::is_required_device_extension("VK_EXT_does_not_exist"));
+-    assert(remoting::device_extension_for_command("vkCmdBeginRenderingKHR") == nullptr);
++    CHECK(!remoting::is_required_device_extension("VK_EXT_does_not_exist"));
++    CHECK(remoting::device_extension_for_command("vkCmdBeginRenderingKHR") == nullptr);
+ }
+ 
+ void test_fsr_rate_count_capacity_and_incomplete() {
+@@ -617,25 +628,25 @@ void test_fsr_rate_count_capacity_and_incomplete() {
+          VK_SAMPLE_COUNT_2_BIT, {2, 2}},
+     };
+     uint32_t count = 0;
+-    assert(remoting::copy_fragment_shading_rates(source, 2, &count, nullptr) == VK_SUCCESS);
+-    assert(count == 2);
++    CHECK(remoting::copy_fragment_shading_rates(source, 2, &count, nullptr) == VK_SUCCESS);
++    CHECK(count == 2);
+ 
+     VkPhysicalDeviceFragmentShadingRateKHR destination{
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR};
+     count = 1;
+-    assert(remoting::copy_fragment_shading_rates(source, 2, &count, &destination) ==
++    CHECK(remoting::copy_fragment_shading_rates(source, 2, &count, &destination) ==
+            VK_INCOMPLETE);
+-    assert(count == 1);
+-    assert(destination.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+-    assert(destination.fragmentSize.width == 1 && destination.fragmentSize.height == 1);
++    CHECK(count == 1);
++    CHECK(destination.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
++    CHECK(destination.fragmentSize.width == 1 && destination.fragmentSize.height == 1);
+ 
+     VkPhysicalDeviceFragmentShadingRateKHR all[2]{
+         {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR},
+         {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR},
+     };
+     count = 2;
+-    assert(remoting::copy_fragment_shading_rates(source, 2, &count, all) == VK_SUCCESS);
+-    assert(count == 2 && all[1].fragmentSize.width == 2);
++    CHECK(remoting::copy_fragment_shading_rates(source, 2, &count, all) == VK_SUCCESS);
++    CHECK(count == 2 && all[1].fragmentSize.width == 2);
+ }
+ 
+ void test_excessive_nested_count_is_rejected() {
+@@ -648,7 +659,7 @@ void test_excessive_nested_count_is_rejected() {
+     remoting::Arena arena;
+     NullResolver resolver;
+     const void* head = nullptr;
+-    assert(!remoting::read_pnext_chain(
++    CHECK(!remoting::read_pnext_chain(
+         reader, arena, resolver, remoting::PNextContext::FramebufferCreate,
+         &head));
+ }
+@@ -657,30 +668,30 @@ void test_vulkan12_policy_and_timeline_round_trip() {
+     VkPhysicalDeviceVulkan12Features f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+     f.hostQueryReset=VK_TRUE; f.timelineSemaphore=VK_TRUE; f.drawIndirectCount=VK_TRUE;
+     f.bufferDeviceAddress=VK_TRUE; f.descriptorIndexing=VK_TRUE;
+-    remoting::Writer w; assert(remoting::write_pnext_chain(w,remoting::PNextContext::QueryFeaturesOutput,&f));
++    remoting::Writer w; CHECK(remoting::write_pnext_chain(w,remoting::PNextContext::QueryFeaturesOutput,&f));
+     remoting::Reader r(w.data().data(),w.data().size());remoting::Arena a;NullResolver resolver;const void* chain=nullptr;
+-    assert(remoting::read_pnext_chain(r,a,resolver,remoting::PNextContext::QueryFeaturesOutput,&chain));
++    CHECK(remoting::read_pnext_chain(r,a,resolver,remoting::PNextContext::QueryFeaturesOutput,&chain));
+     auto* out=static_cast<const VkPhysicalDeviceVulkan12Features*>(chain);
+-    assert(out->hostQueryReset&&out->timelineSemaphore&&out->drawIndirectCount);
+-    assert(out->bufferDeviceAddress);
+-    assert(!out->bufferDeviceAddressCaptureReplay&&!out->bufferDeviceAddressMultiDevice);
+-    assert(out->descriptorIndexing);
+-    assert(!out->descriptorBindingStorageBufferUpdateAfterBind);
+-    assert(!out->descriptorBindingPartiallyBound);
+-    assert(!out->descriptorBindingVariableDescriptorCount);
+-    assert(!out->runtimeDescriptorArray);
++    CHECK(out->hostQueryReset&&out->timelineSemaphore&&out->drawIndirectCount);
++    CHECK(out->bufferDeviceAddress);
++    CHECK(!out->bufferDeviceAddressCaptureReplay&&!out->bufferDeviceAddressMultiDevice);
++    CHECK(out->descriptorIndexing);
++    CHECK(!out->descriptorBindingStorageBufferUpdateAfterBind);
++    CHECK(!out->descriptorBindingPartiallyBound);
++    CHECK(!out->descriptorBindingVariableDescriptorCount);
++    CHECK(!out->runtimeDescriptorArray);
+ 
+     VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;type.initialValue=7;
+-    remoting::Writer sw;assert(remoting::write_pnext_chain(sw,remoting::PNextContext::SemaphoreCreate,&type));
++    remoting::Writer sw;CHECK(remoting::write_pnext_chain(sw,remoting::PNextContext::SemaphoreCreate,&type));
+     remoting::Reader sr(sw.data().data(),sw.data().size());remoting::Arena sa;const void* schain=nullptr;
+-    assert(remoting::read_pnext_chain(sr,sa,resolver,remoting::PNextContext::SemaphoreCreate,&schain));
+-    auto* st=static_cast<const VkSemaphoreTypeCreateInfo*>(schain);assert(st->semaphoreType==VK_SEMAPHORE_TYPE_TIMELINE&&st->initialValue==7);
++    CHECK(remoting::read_pnext_chain(sr,sa,resolver,remoting::PNextContext::SemaphoreCreate,&schain));
++    auto* st=static_cast<const VkSemaphoreTypeCreateInfo*>(schain);CHECK(st->semaphoreType==VK_SEMAPHORE_TYPE_TIMELINE&&st->initialValue==7);
+ 
+     uint64_t waits[]={3,4},signals[]={8};VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};ti.waitSemaphoreValueCount=2;ti.pWaitSemaphoreValues=waits;ti.signalSemaphoreValueCount=1;ti.pSignalSemaphoreValues=signals;
+-    remoting::Writer tw;assert(remoting::write_pnext_chain(tw,remoting::PNextContext::Submit,&ti));
++    remoting::Writer tw;CHECK(remoting::write_pnext_chain(tw,remoting::PNextContext::Submit,&ti));
+     remoting::Reader tr(tw.data().data(),tw.data().size());remoting::Arena ta;const void* tchain=nullptr;
+-    assert(remoting::read_pnext_chain(tr,ta,resolver,remoting::PNextContext::Submit,&tchain));
+-    auto* to=static_cast<const VkTimelineSemaphoreSubmitInfo*>(tchain);assert(to->waitSemaphoreValueCount==2&&to->pWaitSemaphoreValues[1]==4&&to->pSignalSemaphoreValues[0]==8);
++    CHECK(remoting::read_pnext_chain(tr,ta,resolver,remoting::PNextContext::Submit,&tchain));
++    auto* to=static_cast<const VkTimelineSemaphoreSubmitInfo*>(tchain);CHECK(to->waitSemaphoreValueCount==2&&to->pWaitSemaphoreValues[1]==4&&to->pSignalSemaphoreValues[0]==8);
+ }
+ 
+ struct Sync2Resolver final : NullResolver {
+@@ -724,24 +735,24 @@ void test_synchronization2_dependency_info_wire_sizes() {
+     info.imageMemoryBarrierCount = 1;
+     info.pImageMemoryBarriers = &image;
+     remoting::Writer writer;
+-    assert(remoting::write_DependencyInfo(writer, info));
++    CHECK(remoting::write_DependencyInfo(writer, info));
+     Sync2Resolver resolver;
+     remoting::Arena arena;
+     remoting::Reader reader(writer.data().data(), writer.data().size());
+     VkDependencyInfo decoded{};
+-    assert(remoting::read_DependencyInfo(reader, arena, resolver, &decoded));
+-    assert(reader.remaining() == 0);
+-    assert(decoded.pBufferMemoryBarriers[0].srcStageMask == buffer.srcStageMask);
+-    assert(decoded.pBufferMemoryBarriers[0].dstAccessMask == buffer.dstAccessMask);
+-    assert(decoded.pBufferMemoryBarriers[0].dstQueueFamilyIndex == 0xdeadbeefu);
+-    assert(decoded.pBufferMemoryBarriers[0].offset == 7);
+-    assert(decoded.pImageMemoryBarriers[0].oldLayout == image.oldLayout);
+-    assert(decoded.pImageMemoryBarriers[0].newLayout == image.newLayout);
+-    assert(decoded.pImageMemoryBarriers[0].subresourceRange.baseArrayLayer == 4);
++    CHECK(remoting::read_DependencyInfo(reader, arena, resolver, &decoded));
++    CHECK(reader.remaining() == 0);
++    CHECK(decoded.pBufferMemoryBarriers[0].srcStageMask == buffer.srcStageMask);
++    CHECK(decoded.pBufferMemoryBarriers[0].dstAccessMask == buffer.dstAccessMask);
++    CHECK(decoded.pBufferMemoryBarriers[0].dstQueueFamilyIndex == 0xdeadbeefu);
++    CHECK(decoded.pBufferMemoryBarriers[0].offset == 7);
++    CHECK(decoded.pImageMemoryBarriers[0].oldLayout == image.oldLayout);
++    CHECK(decoded.pImageMemoryBarriers[0].newLayout == image.newLayout);
++    CHECK(decoded.pImageMemoryBarriers[0].subresourceRange.baseArrayLayer == 4);
+     remoting::Reader truncated(writer.data().data(), writer.data().size() - 1);
+     remoting::Arena truncated_arena;
+     VkDependencyInfo rejected{};
+-    assert(!remoting::read_DependencyInfo(truncated, truncated_arena, resolver, &rejected));
++    CHECK(!remoting::read_DependencyInfo(truncated, truncated_arena, resolver, &rejected));
+ }
+ 
+ void test_owned_table_ids_never_revive() {
+@@ -751,14 +762,14 @@ void test_owned_table_ids_never_revive() {
+     const VkBuffer first = reinterpret_cast<VkBuffer>(uintptr_t{0x3000});
+     const VkBuffer second = reinterpret_cast<VkBuffer>(uintptr_t{0x4000});
+     const uint64_t stale_id = table.add(first, first_device);
+-    assert(table.owned_by(stale_id, first_device));
++    CHECK(table.owned_by(stale_id, first_device));
+     table.retire_owned(first_device);
+-    assert(table.get(stale_id) == VK_NULL_HANDLE);
+-    assert(!table.owned_by(stale_id, first_device));
++    CHECK(table.get(stale_id) == VK_NULL_HANDLE);
++    CHECK(!table.owned_by(stale_id, first_device));
+     const uint64_t fresh_id = table.add(second, second_device);
+-    assert(fresh_id != stale_id);
+-    assert(table.get(stale_id) == VK_NULL_HANDLE);
+-    assert(table.get(fresh_id) == second);
++    CHECK(fresh_id != stale_id);
++    CHECK(table.get(stale_id) == VK_NULL_HANDLE);
++    CHECK(table.get(fresh_id) == second);
+ }
+ 
+ }  // namespace

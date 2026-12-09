@@ -1,0 +1,191 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 08014b8..cf9575a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -470,6 +470,9 @@ add_test(NAME capabilities
+ set_tests_properties(capabilities PROPERTIES TIMEOUT 30)
+ 
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    add_executable(vulkan_remoting_test_coherent_merge tests/test_coherent_merge.cpp)
++    target_compile_features(vulkan_remoting_test_coherent_merge PRIVATE cxx_std_17)
++    add_test(NAME coherent_merge COMMAND vulkan_remoting_test_coherent_merge)
+     add_test(NAME shared_readback
+         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shared_readback.py
+                 --build-dir ${CMAKE_CURRENT_BINARY_DIR})
+diff --git a/client/coherent_merge.hpp b/client/coherent_merge.hpp
+new file mode 100644
+index 0000000..e7e7cd3
+--- /dev/null
++++ b/client/coherent_merge.hpp
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <cstddef>
++#include <emmintrin.h>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
++
++namespace remoting {
++
++// The baseline always records device output, including bytes for which a newer
++// application store wins. Leave device-unchanged bytes in application memory alone.
++inline void merge_coherent_bytes(char* shadow, char* baseline, const char* device, size_t size) {
++    size_t i = 0;
++    for (; size - i >= 16; i += 16) {
++        const __m128i prior = _mm_loadu_si128(reinterpret_cast<const __m128i*>(baseline + i));
++        const __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(device + i));
++        const unsigned same_device = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(value, prior)));
++        if (same_device == 0xffffu) continue;
++        const __m128i local = _mm_loadu_si128(reinterpret_cast<const __m128i*>(shadow + i));
++        const unsigned clean = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(local, prior)));
++        const unsigned update = clean & ~same_device;
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(baseline + i), value);
++        if (update == 0xffffu) {
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(shadow + i), value);
++        } else {
++            // Partial blocks may contain valid concurrent stores to disjoint
++            // bytes. Do not write those lanes back as part of a vector store.
++            unsigned remaining = update;
++            while (remaining) {
++                unsigned lane = 0;
++#if defined(_MSC_VER)
++                unsigned long bit;
++                _BitScanForward(&bit, remaining);
++                lane = static_cast<unsigned>(bit);
++#else
++                lane = static_cast<unsigned>(__builtin_ctz(remaining));
++#endif
++                shadow[i + lane] = baseline[i + lane];
++                remaining &= remaining - 1;
++            }
++        }
++    }
++    for (; i < size; ++i) {
++        const char value = device[i];
++        if (value != baseline[i]) {
++            if (shadow[i] == baseline[i]) shadow[i] = value;
++            baseline[i] = value;
++        }
++    }
++}
++
++}  // namespace remoting
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+index 36d49fe..d9d6851 100644
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -4,6 +4,7 @@
+ #endif
+ 
+ #include "remote_objects.hpp"
++#include "coherent_merge.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -446,13 +447,7 @@ bool RemoteDevice::acquire_coherent_mapped(const std::unordered_set<uint64_t>* m
+             if (view.receive(*instance, request, size) != VK_SUCCESS) return false;
+             const char* bytes = view.bytes;
+             const size_t base = static_cast<size_t>(done);
+-            for (size_t i = 0; i < size; ++i) {
+-                // Preserve host stores newer than the prior baseline while
+-                // replacing bytes the host has not touched with device output.
+-                if (shadow[base + i] == mapping.baseline[base + i])
+-                    shadow[base + i] = bytes[i];
+-            }
+-            std::memcpy(mapping.baseline.data() + base, bytes, size);
++            merge_coherent_bytes(shadow + base, mapping.baseline.data() + base, bytes, size);
+             done += chunk;
+         }
+     }
+diff --git a/tests/test_coherent_merge.cpp b/tests/test_coherent_merge.cpp
+new file mode 100644
+index 0000000..85b2a13
+--- /dev/null
++++ b/tests/test_coherent_merge.cpp
+@@ -0,0 +1,85 @@
++#include "../client/coherent_merge.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++static void require(bool success, const char* message) {
++    if (!success) {
++        std::fprintf(stderr, "%s\n", message);
++        std::exit(1);
++    }
++}
++
++static void compare_with_reference() {
++    std::mt19937 random{81063};
++    for (size_t size = 0; size <= 2048; ++size) {
++        const size_t offset = size % 33;
++        std::vector<char> baseline(size + 64), device(size + 65), shadow(size + 66);
++        for (size_t i = 0; i < size; ++i) {
++            const char prior = static_cast<char>(random());
++            baseline[i + offset] = prior;
++            device[i + offset + 1] = random() % 3 ? prior : static_cast<char>(random());
++            shadow[i + offset + 2] = random() % 5 ? prior : static_cast<char>(random());
++        }
++
++        auto expected_shadow = shadow;
++        auto expected_baseline = baseline;
++        for (size_t i = 0; i < size; ++i) {
++            if (shadow[i + offset + 2] == baseline[i + offset])
++                expected_shadow[i + offset + 2] = device[i + offset + 1];
++            expected_baseline[i + offset] = device[i + offset + 1];
++        }
++        remoting::merge_coherent_bytes(shadow.data() + offset + 2, baseline.data() + offset,
++                                       device.data() + offset + 1, size);
++        require(shadow == expected_shadow && baseline == expected_baseline, "reference mismatch");
++    }
++}
++
++static void check_multiple_epochs() {
++    const size_t size = 33;
++    std::vector<char> baseline(size, 0), shadow(size, 0), device(size, 1);
++    remoting::merge_coherent_bytes(shadow.data(), baseline.data(), device.data(), size);
++    require(shadow == device && baseline == device, "bulk update failed");
++
++    shadow[0] = 7;
++    shadow[32] = 8;
++    device.assign(size, 2);
++    remoting::merge_coherent_bytes(shadow.data(), baseline.data(), device.data(), size);
++    auto expected = device;
++    expected[0] = 7;
++    expected[32] = 8;
++    require(shadow == expected && baseline == device, "local stores lost or baseline incorrect");
++
++    device[1] = 3;
++    expected[1] = 3;
++    remoting::merge_coherent_bytes(shadow.data(), baseline.data(), device.data(), size);
++    require(shadow == expected && baseline == device, "subsequent partial update failed");
++}
++
++static void check_unchanged_page() {
++    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
++    const size_t length = 2 * page_size;
++    void* mapping = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    require(mapping != MAP_FAILED, "mmap failed");
++    auto* shadow = static_cast<char*>(mapping);
++    std::vector<char> baseline(length), device(length);
++    std::memset(device.data(), 1, page_size);
++    require(mprotect(shadow + page_size, page_size, PROT_READ) == 0, "mprotect failed");
++    // The boundary falls inside a vector. Its first lanes must update, while
++    // even a same-value store to the first byte of the next page would fault.
++    remoting::merge_coherent_bytes(shadow + 1, baseline.data() + 1, device.data() + 1, length - 1);
++    require(std::memcmp(shadow + 1, device.data() + 1, length - 1) == 0, "boundary mismatch");
++    munmap(mapping, length);
++}
++
++int main() {
++    compare_with_reference();
++    check_multiple_epochs();
++    check_unchanged_page();
++}

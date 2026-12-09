@@ -1,0 +1,173 @@
+diff --git a/client/remote_objects.cpp b/client/remote_objects.cpp
+index a19898a..217d463 100644
+--- a/client/remote_objects.cpp
++++ b/client/remote_objects.cpp
+@@ -353,6 +353,8 @@ bool RemoteDevice::publish_coherent_mapped() {
+     for (MappedRange& mapping : mapped) {
+         if (!mapping.emulated_coherent || !mapping.transfer_ready) continue;
+         const char* shadow = static_cast<const char*>(mapping.shadow);
++        // Readback-only mappings normally have no host stores to publish.
++        if (std::memcmp(shadow, mapping.baseline.data(), mapping.size) == 0) continue;
+         size_t begin = 0;
+         while (begin < mapping.size) {
+             while (begin < mapping.size && shadow[begin] == mapping.baseline[begin]) ++begin;
+@@ -413,18 +415,18 @@ bool RemoteDevice::acquire_coherent_mapped(const std::unordered_set<uint64_t>* m
+             if (reader.u32() != static_cast<uint32_t>(Status::Ok) ||
+                 static_cast<VkResult>(reader.i32()) != VK_SUCCESS)
+                 return false;
+-            std::vector<char> bytes;
+-            if (!reader.bytes(&bytes, static_cast<size_t>(chunk)) || bytes.size() != chunk ||
+-                !reader.ok())
++            const char* bytes = nullptr;
++            uint32_t size = 0;
++            if (!reader.byte_view(&bytes, &size, static_cast<size_t>(chunk)) || size != chunk)
+                 return false;
+             const size_t base = static_cast<size_t>(done);
+-            for (size_t i = 0; i < bytes.size(); ++i) {
++            for (size_t i = 0; i < size; ++i) {
+                 // Preserve host stores newer than the prior baseline while
+                 // replacing bytes the host has not touched with device output.
+                 if (shadow[base + i] == mapping.baseline[base + i])
+                     shadow[base + i] = bytes[i];
+-                mapping.baseline[base + i] = bytes[i];
+             }
++            std::memcpy(mapping.baseline.data() + base, bytes, size);
+             done += chunk;
+         }
+     }
+diff --git a/common/wire.hpp b/common/wire.hpp
+index aad1863..a43520f 100644
+--- a/common/wire.hpp
++++ b/common/wire.hpp
+@@ -67,6 +67,14 @@ class Writer {
+         if (size) raw(data, size);
+     }
+ 
++    // Reserve the framed payload in-place for data produced directly into a reply.
++    char* append_byte_buffer(uint32_t size) {
++        u32(size);
++        const size_t start = m_data.size();
++        m_data.resize(start + size);
++        return m_data.data() + start;
++    }
++
+     void string(const char* s) {
+         const size_t len = s ? std::strlen(s) : 0;
+         bytes(s, len);
+@@ -111,12 +119,22 @@ class Reader {
+     uint64_t handle() { return u64(); }
+ 
+     bool bytes(std::vector<char>* out, size_t max_size = UINT32_MAX) {
++        const char* data = nullptr;
++        uint32_t size = 0;
++        if (!byte_view(&data, &size, max_size)) return false;
++        out->assign(data, data + size);
++        return true;
++    }
++
++    // The returned span borrows the message storage for the reader's lifetime.
++    bool byte_view(const char** data, uint32_t* length, size_t max_size) {
+         const uint32_t size = u32();
+         if (m_failed || size > max_size || size > m_size - m_pos) {
+             m_failed = true;
+             return false;
+         }
+-        out->assign(m_data + m_pos, m_data + m_pos + size);
++        *data = m_data + m_pos;
++        *length = size;
+         m_pos += size;
+         return true;
+     }
+diff --git a/server/handlers_memory.cpp b/server/handlers_memory.cpp
+index 10af255..c01dcc7 100644
+--- a/server/handlers_memory.cpp
++++ b/server/handlers_memory.cpp
+@@ -1,6 +1,11 @@
+ // Server-side memory allocation, mapped transfer, binding, and requirements.
+ 
++#include <algorithm>
++#include <cstdint>
+ #include <cstring>
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++#include <smmintrin.h>
++#endif
+ #include <limits>
+ #include <vector>
+ 
+@@ -37,8 +42,37 @@ bool validate_transfer(Session& c, uint64_t device_id, uint64_t memory_id,
+     return true;
+ }
+ 
++// Streaming loads avoid serial reads from write-combined GPU mappings.
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++__attribute__((target("sse4.1")))
++void copy_write_combined(char* dst, const char* src, size_t size) {
++    const size_t head = std::min(size, size_t(-reinterpret_cast<uintptr_t>(src)) & 15u);
++    std::memcpy(dst, src, head);
++    dst += head;
++    src += head;
++    size -= head;
++    _mm_mfence();
++    while (size >= 64) {
++        auto* p = reinterpret_cast<__m128i*>(const_cast<char*>(src));
++        const __m128i a = _mm_stream_load_si128(p);
++        const __m128i b = _mm_stream_load_si128(p + 1);
++        const __m128i c = _mm_stream_load_si128(p + 2);
++        const __m128i d = _mm_stream_load_si128(p + 3);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), a);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), b);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), c);
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48), d);
++        dst += 64;
++        src += 64;
++        size -= 64;
++    }
++    _mm_mfence();
++    std::memcpy(dst, src, size);
++}
++#endif
++
+ VkResult map_transfer(ServerMemory& memory, uint64_t offset, uint64_t size,
+-                      const void* upload, std::vector<char>* download) {
++                      const void* upload, remoting::Writer* download) {
+     const uint64_t native_alignment =
+         memory.map_alignment > memory.non_coherent_atom_size ? memory.map_alignment
+                                                             : memory.non_coherent_atom_size;
+@@ -70,7 +104,18 @@ VkResult map_transfer(ServerMemory& memory, uint64_t offset, uint64_t size,
+     } else {
+         if (!coherent) result = vkInvalidateMappedMemoryRanges(memory.owner, 1, &native_range);
+         if (result == VK_SUCCESS) {
+-            download->assign(bytes, bytes + static_cast<size_t>(size));
++            download->u32(static_cast<uint32_t>(Status::Ok));
++            download->i32(VK_SUCCESS);
++            char* dst = download->append_byte_buffer(static_cast<uint32_t>(size));
++#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
++            if (!(memory.property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
++                size >= 256 && __builtin_cpu_supports("sse4.1")) {
++                copy_write_combined(dst, bytes, static_cast<size_t>(size));
++            } else
++#endif
++            {
++                std::memcpy(dst, bytes, static_cast<size_t>(size));
++            }
+         }
+     }
+     vkUnmapMemory(memory.owner, memory.handle);
+@@ -167,11 +212,12 @@ void handle_DownloadMappedMemory(Session& c) {
+         c.reply_status(Status::DecodeError);
+         return;
+     }
+-    std::vector<char> data;
+-    const VkResult result = map_transfer(*memory, offset, size, nullptr, &data);
+-    c.writer.u32(static_cast<uint32_t>(Status::Ok));
+-    c.writer.i32(result);
+-    c.writer.bytes(data.data(), data.size());
++    const VkResult result = map_transfer(*memory, offset, size, nullptr, &c.writer);
++    if (result != VK_SUCCESS) {
++        c.writer.u32(static_cast<uint32_t>(Status::Ok));
++        c.writer.i32(result);
++        c.writer.bytes(nullptr, 0);
++    }
+     c.reply();
+ }
+ 
