@@ -36,7 +36,7 @@ static uint32_t expected_value(uint32_t index, uint32_t dispatch_seed, uint32_t 
 }
 
 
-enum { MAX_SLOTS = 4, MAX_SAMPLES = 32768 };
+enum { MAX_SLOTS = 4, RESET_GROUP = 4, MAX_SAMPLES = 32768 };
 typedef enum { CLEAN, WRITE, DENSE } Mode;
 typedef struct {
     VkBuffer buffer;
@@ -45,10 +45,14 @@ typedef struct {
     VkDescriptorSet descriptor;
     VkCommandBuffer command;
     VkFence fence;
+    VkBuffer parameter_buffer;
+    VkDeviceMemory parameter_memory;
+    uint32_t *parameter;
+    int recorded;
 } Slot;
 typedef struct {
     uint32_t serial, delta, slot_id, pushed, first;
-    int64_t begin_ticks, end_ticks, recorded_at, read_at;
+    int64_t begin_ticks, end_ticks, prepare_at, recorded_at, read_at;
     int64_t write_ticks, record_ticks, submit_start, submit_ticks, wait_ticks;
     int64_t visible_ticks, verify_ticks, reset_ticks;
 } Sample;
@@ -64,6 +68,10 @@ typedef struct {
     Mode mode;
     enum { ROLLING, GROUP_SINGLE, GROUP_BATCH, GROUP_WAIT, SPLIT_SUBMIT, GROUP_SUBMIT } reset_mode;
     uint32_t submit_calls, wait_calls, reset_calls;
+    enum { IMMEDIATE, DEFER_SINGLE, DEFER_BATCH } deferred;
+    enum { PUSH, PARAM_RECORD, PARAM_REUSE } parameters;
+    VkFence pool[MAX_SLOTS + RESET_GROUP], completed[RESET_GROUP];
+    uint32_t completed_count, record_calls;
     int64_t frequency;
 } Run;
 static Run run;
@@ -95,14 +103,20 @@ static void record(uint32_t id, uint32_t slot_id) {
     sample->pushed = seed ^ sample->delta;
     if (run.mode == DENSE) sample->pushed ^= salt;
     int64_t start = now();
+    sample->prepare_at = start;
+    if (run.parameters != PUSH) *slot->parameter = sample->pushed;
     if (run.mode != CLEAN) {
         for (uint32_t i = 0; i < word_count; ++i) slot->words[i] = i ^ salt;
     }
     int64_t record_start = now();
     sample->write_ticks = record_start - start;
+    if (run.parameters == PARAM_REUSE && slot->recorded) {
+        sample->recorded_at = record_start;
+        return;
+    }
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        .flags = run.parameters == PUSH ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0,
     };
     VkMemoryBarrier barrier = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -113,8 +127,9 @@ static void record(uint32_t id, uint32_t slot_id) {
     vkCmdBindPipeline(slot->command, VK_PIPELINE_BIND_POINT_COMPUTE, run.pipeline);
     vkCmdBindDescriptorSets(slot->command, VK_PIPELINE_BIND_POINT_COMPUTE, run.layout,
                             0, 1, &slot->descriptor, 0, NULL);
-    vkCmdPushConstants(slot->command, run.layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                       0, sizeof(sample->pushed), &sample->pushed);
+    if (run.parameters == PUSH)
+        vkCmdPushConstants(slot->command, run.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(sample->pushed), &sample->pushed);
     vkCmdDispatch(slot->command, group_count, 1, 1);
     vkCmdPipelineBarrier(slot->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &barrier, 0, NULL, 0, NULL);
@@ -123,9 +138,12 @@ static void record(uint32_t id, uint32_t slot_id) {
     sample->end_ticks = now() - end_start;
     sample->recorded_at = now();
     sample->record_ticks = sample->recorded_at - record_start;
+    slot->recorded = 1;
+    ++run.record_calls;
 }
 
 static VkFence sample_fence(uint32_t id) {
+    if (run.deferred != IMMEDIATE) return run.pool[id % (run.depth + RESET_GROUP)];
     return run.slots[run.samples[id].slot_id].fence;
 }
 
@@ -188,6 +206,23 @@ static void read_and_verify(uint32_t id) {
     int64_t reset_start = now();
     sample->verify_ticks = reset_start - verified_start;
 }
+// A fence enters this list only after its individual successful wait.
+static void reset_completed(uint32_t last) {
+    if (!run.completed_count) return;
+    int64_t start = now();
+    if (run.deferred == DEFER_BATCH) {
+        CHECK(vkResetFences(run.device, run.completed_count, run.completed));
+        ++run.reset_calls;
+    } else {
+        for (uint32_t i = 0; i < run.completed_count; ++i) {
+            CHECK(vkResetFences(run.device, 1, &run.completed[i]));
+            ++run.reset_calls;
+        }
+    }
+    run.samples[last].reset_ticks += now() - start;
+    run.completed_count = 0;
+}
+
 static void retire_slots(uint32_t first, uint32_t end) {
     VkFence fences[MAX_SLOTS];
     uint32_t count = end - first;
@@ -201,6 +236,10 @@ static void retire_slots(uint32_t first, uint32_t end) {
         read_and_verify(first + i);
     }
     int64_t start = now();
+    if (run.deferred != IMMEDIATE) {
+        run.completed[run.completed_count++] = fences[0];
+        return;
+    }
     if (run.reset_mode != ROLLING && run.reset_mode != GROUP_SINGLE) {
         CHECK(vkResetFences(run.device, fence_count, fences));
         ++run.reset_calls;
@@ -236,16 +275,52 @@ static uint32_t phase(uint32_t minimum, int seconds, int64_t *duration) {
             submit_batch(submitted, issued);
             submitted = issued;
         }
+        if (run.completed_count == RESET_GROUP) reset_completed(retired - 1);
     }
     if (submitted < issued) submit_batch(submitted, issued);
     while (retired < issued) {
         uint32_t end = run.reset_mode == ROLLING ? retired + 1 : issued;
         retire_slots(retired, end);
         retired = end;
+        if (run.completed_count == RESET_GROUP) reset_completed(retired - 1);
     }
+    if (run.completed_count) reset_completed(retired - 1);
     *duration = now() - start;
     return issued;
 }
+static uint32_t *create_mapping(VkDevice device, const VkPhysicalDeviceMemoryProperties *properties,
+                                VkDeviceSize size, VkBuffer *buffer, VkDeviceMemory *memory) {
+    VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    CHECK(vkCreateBuffer(device, &buffer_info, NULL, buffer));
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(device, *buffer, &requirements);
+    const VkMemoryPropertyFlags visible_coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t memory_type = UINT32_MAX;
+    for (uint32_t i = 0; i < properties->memoryTypeCount; ++i) {
+        if ((requirements.memoryTypeBits & (UINT32_C(1) << i)) &&
+            (properties->memoryTypes[i].propertyFlags & visible_coherent) == visible_coherent) {
+            memory_type = i;
+            break;
+        }
+    }
+    if (memory_type == UINT32_MAX)
+        fail("no coherent host-visible storage-buffer memory");
+    VkMemoryAllocateInfo allocation_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = requirements.size, .memoryTypeIndex = memory_type,
+    };
+    CHECK(vkAllocateMemory(device, &allocation_info, NULL, memory));
+    CHECK(vkBindBufferMemory(device, *buffer, *memory, 0));
+    void *mapped = NULL;
+    CHECK(vkMapMemory(device, *memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+    return mapped;
+}
+
 static unsigned argument(const char *s, unsigned maximum) {
     char *end;
     unsigned long n = strtoul(s, &end, 10);
@@ -253,13 +328,19 @@ static unsigned argument(const char *s, unsigned maximum) {
     return (unsigned)n;
 }
 int main(int argc, char **argv) {
-    if (argc != 7 && argc != 8) fail("usage: probe SHADER.spv SECONDS ROUNDS DEPTH clean|write|dense DISPATCHES [rolling|group-single|group-batch|group-wait|split-submit|group-submit]");
+    if (argc != 7 && argc != 8) fail("usage: probe SHADER.spv SECONDS ROUNDS DEPTH clean|write|dense DISPATCHES [rolling|group-single|group-batch|group-wait|split-submit|group-submit|defer-single|defer-batch|param-record|param-reuse]");
     if (argc == 8) {
         if (!strcmp(argv[7], "group-batch")) run.reset_mode = GROUP_BATCH;
         else if (!strcmp(argv[7], "group-single")) run.reset_mode = GROUP_SINGLE;
         else if (!strcmp(argv[7], "group-wait")) run.reset_mode = GROUP_WAIT;
         else if (!strcmp(argv[7], "split-submit")) run.reset_mode = SPLIT_SUBMIT;
         else if (!strcmp(argv[7], "group-submit")) run.reset_mode = GROUP_SUBMIT;
+        else if (!strcmp(argv[7], "defer-single")) run.deferred = DEFER_SINGLE;
+        else if (!strcmp(argv[7], "defer-batch")) run.deferred = DEFER_BATCH;
+        else if (!strcmp(argv[7], "param-record") || !strcmp(argv[7], "param-reuse")) {
+            run.reset_mode = GROUP_SUBMIT;
+            run.parameters = !strcmp(argv[7], "param-record") ? PARAM_RECORD : PARAM_REUSE;
+        }
         else if (strcmp(argv[7], "rolling")) fail("invalid reset mode");
     }
     unsigned fixed = argument(argv[6], MAX_SAMPLES);
@@ -332,17 +413,20 @@ int main(int argc, char **argv) {
     VkQueue queue;
     vkGetDeviceQueue(device, queue_family, 0, &queue);
 
-    VkDescriptorSetLayoutBinding binding = {
+    VkDescriptorSetLayoutBinding bindings[2] = {{
         .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-    };
+    }};
+    bindings[1] = bindings[0];
+    bindings[1].binding = 1;
+    uint32_t binding_count = run.parameters == PUSH ? 1 : 2;
     VkDescriptorSetLayoutCreateInfo descriptor_layout_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1, .pBindings = &binding,
+        .bindingCount = binding_count, .pBindings = bindings,
     };
     VkDescriptorSetLayout descriptor_layout;
     CHECK(vkCreateDescriptorSetLayout(device, &descriptor_layout_info, NULL, &descriptor_layout));
-    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, run.depth };
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, run.depth * binding_count };
     VkDescriptorPoolCreateInfo descriptor_pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = run.depth, .poolSizeCount = 1, .pPoolSizes = &pool_size,
@@ -407,35 +491,10 @@ int main(int argc, char **argv) {
     vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
     for (uint32_t s = 0; s < run.depth; ++s) {
         Slot *slot = &run.slots[s];
-        VkBufferCreateInfo buffer_info = {
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = byte_count, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        };
-        CHECK(vkCreateBuffer(device, &buffer_info, NULL, &slot->buffer));
-        VkMemoryRequirements requirements;
-        vkGetBufferMemoryRequirements(device, slot->buffer, &requirements);
-        const VkMemoryPropertyFlags visible_coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        uint32_t memory_type = UINT32_MAX;
-        for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
-            if ((requirements.memoryTypeBits & (UINT32_C(1) << i)) &&
-                (memory_properties.memoryTypes[i].propertyFlags & visible_coherent) == visible_coherent) {
-                memory_type = i;
-                break;
-            }
-        }
-        if (memory_type == UINT32_MAX)
-            fail("no coherent host-visible storage-buffer memory");
-        VkMemoryAllocateInfo allocation_info = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = requirements.size, .memoryTypeIndex = memory_type,
-        };
-        CHECK(vkAllocateMemory(device, &allocation_info, NULL, &slot->memory));
-        CHECK(vkBindBufferMemory(device, slot->buffer, slot->memory, 0));
-        void *mapped = NULL;
-        CHECK(vkMapMemory(device, slot->memory, 0, VK_WHOLE_SIZE, 0, &mapped));
-        slot->words = mapped;
+        slot->words = create_mapping(device, &memory_properties, byte_count, &slot->buffer, &slot->memory);
+        if (run.parameters != PUSH)
+            slot->parameter = create_mapping(device, &memory_properties, sizeof(uint32_t),
+                                             &slot->parameter_buffer, &slot->parameter_memory);
 
         VkDescriptorSetAllocateInfo descriptor_info = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -449,22 +508,33 @@ int main(int argc, char **argv) {
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &descriptor_buffer,
         };
         vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, NULL);
+        if (run.parameters != PUSH) {
+            VkDescriptorBufferInfo parameter_buffer = {slot->parameter_buffer, 0, sizeof(uint32_t)};
+            descriptor_write.dstBinding = 1;
+            descriptor_write.pBufferInfo = &parameter_buffer;
+            vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, NULL);
+        }
 
 
         CHECK(vkAllocateCommandBuffers(device, &command_info, &slot->command));
-        CHECK(vkCreateFence(device, &fence_info, NULL, &slot->fence));
+        if (run.deferred == IMMEDIATE) CHECK(vkCreateFence(device, &fence_info, NULL, &slot->fence));
     }
+    if (run.deferred != IMMEDIATE)
+        for (uint32_t i = 0; i < run.depth + RESET_GROUP; ++i)
+            CHECK(vkCreateFence(device, &fence_info, NULL, &run.pool[i]));
     for (uint32_t i = 0; i < word_count; ++i) run.reference[i] = expected_value(i, seed, rounds);
     printf("CONFIG mode=%s depth=%u rounds=%u seconds=%u words=%u qpc_hz=%" PRId64 "\n",
            argv[5], run.depth, rounds, seconds, word_count, run.frequency);
     fflush(stdout);
     int64_t elapsed;
     uint32_t warm = phase(2 * run.depth, 0, &elapsed);
+    printf("WARM_RECORDS %u\n", run.record_calls);
     printf("WARM_PASS dispatches=%u\nTIMED_BEGIN\n", warm);
     fflush(stdout);
     uint32_t count = phase(fixed ? fixed : run.depth, seconds, &elapsed);
     printf("RESET_CALLS %u\n", run.reset_calls);
     printf("API_CALLS submit=%u wait=%u reset=%u\n", run.submit_calls, run.wait_calls, run.reset_calls);
+    printf("RECORD_CALLS %u\n", run.record_calls);
     puts("TIMED_END");
     fflush(stdout);
     int64_t checks = 0;
@@ -479,6 +549,7 @@ int main(int argc, char **argv) {
         totals[4] += s->wait_ticks;
         totals[5] += s->reset_ticks;
         totals[6] += s->visible_ticks;
+        printf("PREP_TO_READ_US %.3f\n", us(s->read_at - s->prepare_at));
         printf("READY_TO_READ_US %.3f\n", us(s->read_at - s->recorded_at));
         printf("LAT_US %.3f\n", us(s->visible_ticks));
     }
@@ -491,11 +562,19 @@ int main(int argc, char **argv) {
            count*(double)run.frequency/elapsed, count*(uint64_t)byte_count, 100.*checks/elapsed);
     for (uint32_t i = 0; i < run.depth; ++i) {
         Slot *slot = &run.slots[i];
-        vkDestroyFence(device, slot->fence, NULL);
+        if (run.deferred == IMMEDIATE) vkDestroyFence(device, slot->fence, NULL);
+        if (slot->parameter) {
+            vkUnmapMemory(device, slot->parameter_memory);
+            vkDestroyBuffer(device, slot->parameter_buffer, NULL);
+            vkFreeMemory(device, slot->parameter_memory, NULL);
+        }
         vkUnmapMemory(device, slot->memory);
         vkDestroyBuffer(device, slot->buffer, NULL);
         vkFreeMemory(device, slot->memory, NULL);
     }
+    if (run.deferred != IMMEDIATE)
+        for (uint32_t i = 0; i < run.depth + RESET_GROUP; ++i)
+            vkDestroyFence(device, run.pool[i], NULL);
     vkDestroyCommandPool(device, command_pool, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyShaderModule(device, shader, NULL);

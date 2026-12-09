@@ -39,3 +39,10 @@
 - [x] 6.2 在相同的录制顺序和共享 fence 下比较两次提交与一次提交，并对照滚动回收。核验逐派发数据、奇数尾批、协议调用次数及首结果 P95。
 
 测量数据见 [Windows Vulkan 合并等待和提交实验](../../../docs/windows-vulkan-paired-submit.md)。
+
+## 7. 备用 fence 和命令预录实验
+
+- [x] 7.1 验证深度 2 下滚动补交、四个已完成 fence 集中逐个或批量重置，核验尾批和实际协议次数。
+- [x] 7.2 使用独立槽参数缓冲区和不同种子比较逐次录制和命令复用，核验全量结果、录制次数、吞吐及首结果 P95。
+
+测量数据见 [Windows Vulkan 备用 fence 与命令预录实验](../../../docs/windows-vulkan-fence-pool-record-reuse.md)。

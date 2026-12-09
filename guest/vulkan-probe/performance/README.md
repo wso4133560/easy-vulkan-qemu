@@ -47,3 +47,20 @@ probe.exe r256.spv 0 256 2 clean 128 group-wait
 probe.exe r256.spv 0 256 2 clean 128 split-submit
 probe.exe r256.spv 0 256 2 clean 128 group-submit
 ```
+
+## 备用 fence 和轻载预录
+
+`defer-single` 与 `defer-batch` 使用滚动回收、在途深度加四个 fence。每四个成功等待的 fence 各自重置或一次批量重置，结束前处理余数。`param-record` 和 `param-reuse` 沿用成组提交，并使用每槽独立的参数缓冲区。前者每次录制，后者在该槽第一次使用时录制，等待前一次使用结束后即可改变种子并复用命令。参数模式使用带 `SLOT_PARAMETERS` 的 shader。
+
+```sh
+glslangValidator -V -DSLOT_PARAMETERS=1 ../vk-readback.comp -o param.spv
+```
+
+```cmd
+probe.exe r16384.spv 0 16384 2 clean 128 defer-single
+probe.exe r16384.spv 0 16384 2 clean 128 defer-batch
+probe.exe param.spv 0 256 2 clean 128 param-record
+probe.exe param.spv 0 256 2 clean 128 param-reuse
+```
+
+`WARM_RECORDS` 和 `RECORD_CALLS` 分别在预热结束和正式窗口结束时读取累计录制次数，两者之差是正式窗口录制次数。`PREP_TO_READ_US` 从当次准备输入参数前开始计时；预录模式的 `READY_TO_READ_US` 从本次更新参数完成算起。每次派发仍使用不同种子并验证全部输出。
