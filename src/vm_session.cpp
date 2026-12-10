@@ -16,6 +16,7 @@ namespace launcher {
 namespace {
 
 constexpr qsizetype maxLogCharacters = 256 * 1024;
+const auto guestShutdownTimeoutMessage = QStringLiteral("客户机尚未完成关机，可继续等待。");
 
 bool sameFilePath(const QString &first, const QString &second)
 {
@@ -45,7 +46,7 @@ VmSession::VmSession(QObject *parent)
     });
     connect(&m_connectionRetry, &QTimer::timeout, this, &VmSession::tryConnect);
     connect(&m_shutdownTimeout, &QTimer::timeout, this, [this] {
-        reportError(QStringLiteral("客户机尚未完成关机，可继续等待或手动强制停止。"));
+        reportError(guestShutdownTimeoutMessage);
         sendCommand(QStringLiteral("query-status"));
     });
     connect(&m_imageProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -200,6 +201,9 @@ void VmSession::finish(State state)
     m_varsLock.reset();
     m_diskLock.reset();
     m_finishing = false;
+    if (state == State::Stopped && m_lastError == guestShutdownTimeoutMessage) {
+        m_lastError.clear();
+    }
     setState(state);
 }
 
@@ -453,6 +457,10 @@ void VmSession::handleEvent(const QString &name, const QJsonObject &data)
         appendLog(QStringLiteral("QMP %1\n").arg(name));
         sendCommand(QStringLiteral("query-status"));
     } else if (name == QStringLiteral("SHUTDOWN")) {
+        m_shutdownTimeout.stop();
+        if (m_lastError == guestShutdownTimeoutMessage) {
+            m_lastError.clear();
+        }
         appendLog(QStringLiteral("QMP SHUTDOWN %1\n").arg(data.value(QStringLiteral("reason")).toString()));
         setState(State::ShuttingDown);
     }

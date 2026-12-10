@@ -2,6 +2,8 @@
 
 在 Windows 或 Linux 上新建、导入和运行本地 QEMU 虚拟机。左侧虚拟机库可切换实例，右侧提供概览、内嵌控制台、日志和诊断。每台虚拟机有独立的 QEMU、QMP 和显示会话。控制台的 RFB 与电源操作使用本机回环连接。
 
+Ubuntu 宿主也可运行 [Web 工作台](web-workbench.md)，在浏览器中管理电源、查看日志和使用 noVNC 控制台。
+
 ## 在 Linux 上运行 Windows 3D 桌面
 
 Windows 应用需要系统显示驱动时，在虚拟机设置中选择 **vgpu3d · Venus / Windows WDDM**。在 **Venus 与 UEFI** 页选择宿主的 DRM 渲染节点、只读 OVMF CODE 及该虚拟机专用的可写 VARS。默认启用 Venus 单卡，适用于已有 vgpu3d 驱动的 Windows 系统盘。

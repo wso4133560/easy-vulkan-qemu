@@ -1,0 +1,9 @@
+{
+  "name": "easy-vulkan-qemu-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node cli.mjs", "test": "node --test" },
+  "dependencies": { "@novnc/novnc": "1.7.0", "ws": "8.23.1" }
+}
