@@ -38,6 +38,7 @@ test('uses the original profile store and reports unavailable operations', { ski
   assert.equal((await ask(3, 'action', { vmId: id, action: 'pause' })).status, 409);
   assert.equal((await ask(4, 'action', { vmId: id, action: 'arbitrary' })).status, 404);
   assert.deepEqual((await ask(5, 'log', { vmId: id })).result, { text: '', seq: 0 });
+  assert.equal((await ask(6, 'action', { vmId: id, action: 'force-stop' })).status, 409);
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
 });

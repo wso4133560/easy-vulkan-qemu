@@ -26,13 +26,16 @@ struct ManagedVm {
     VmProfile profile;
     VmSession session;
     qint64 logSequence = 0;
+    bool forceStopping = false;
 };
 
-QJsonArray availableActions(const VmSession &session)
+QJsonArray availableActions(const ManagedVm &vm)
 {
-    QJsonArray actions;
+    if (vm.forceStopping) return {};
+    const auto &session = vm.session;
+    if (!session.isActive()) return {QStringLiteral("start")};
+    QJsonArray actions{QStringLiteral("force-stop")};
     const auto state = session.state();
-    if (!session.isActive()) actions.append(QStringLiteral("start"));
     if (state == State::Running && session.canExecute(QStringLiteral("stop"))) {
         actions.append(QStringLiteral("pause"));
     }
@@ -60,8 +63,10 @@ QJsonObject describe(const ManagedVm &vm)
     return {
         {QStringLiteral("id"), p.id},
         {QStringLiteral("name"), p.name},
-        {QStringLiteral("state"), QString::fromLatin1(QMetaEnum::fromType<State>().valueToKey(int(s.state())))},
-        {QStringLiteral("actions"), availableActions(s)},
+        {QStringLiteral("state"), vm.forceStopping
+                                   ? QStringLiteral("Stopping")
+                                   : QString::fromLatin1(QMetaEnum::fromType<State>().valueToKey(int(s.state())))},
+        {QStringLiteral("actions"), availableActions(vm)},
         {QStringLiteral("console"), s.isControlReady() && s.consolePort() != 0},
         {QStringLiteral("cpuCount"), p.cpuCount},
         {QStringLiteral("memoryMiB"), p.memoryMiB},
@@ -83,8 +88,7 @@ public:
             vm->profile = profile;
             auto *entry = vm.get();
             connect(&entry->session, &VmSession::changed, this, [this, entry] {
-                write({{QStringLiteral("event"), QStringLiteral("vm")},
-                       {QStringLiteral("vm"), describe(*entry)}});
+                publishVm(*entry);
             });
             connect(&entry->session, &VmSession::logAppended, this, [this, entry](const QString &text) {
                 logEvent(*entry, text, false);
@@ -98,6 +102,13 @@ private:
     void write(const QJsonObject &object)
     {
         m_output.write(QJsonDocument(object).toJson(QJsonDocument::Compact) + '\n');
+    }
+
+    void publishVm(ManagedVm &vm)
+    {
+        if (!vm.session.isActive()) vm.forceStopping = false;
+        write({{QStringLiteral("event"), QStringLiteral("vm")},
+               {QStringLiteral("vm"), describe(vm)}});
     }
 
     void logEvent(ManagedVm &vm, const QString &text, bool reset)
@@ -165,11 +176,12 @@ private:
         } else if (method == QStringLiteral("action")) {
             const auto action = command.value(QStringLiteral("action")).toString();
             if (action != QStringLiteral("start") && action != QStringLiteral("pause")
-                && action != QStringLiteral("resume") && action != QStringLiteral("shutdown")) {
+                && action != QStringLiteral("resume") && action != QStringLiteral("shutdown")
+                && action != QStringLiteral("force-stop")) {
                 fail(404, QStringLiteral("找不到电源操作。"));
                 return;
             }
-            if (!availableActions(vm->session).contains(action)) {
+            if (!availableActions(*vm).contains(action)) {
                 fail(409, QStringLiteral("当前状态无法执行此电源操作。"));
                 return;
             }
@@ -178,6 +190,10 @@ private:
                 vm->session.start(vm->profile);
             } else if (action == QStringLiteral("shutdown")) {
                 vm->session.shutdown();
+            } else if (action == QStringLiteral("force-stop")) {
+                vm->forceStopping = true;
+                publishVm(*vm);
+                vm->session.forceStop();
             } else {
                 vm->session.setPaused(action == QStringLiteral("pause"));
             }

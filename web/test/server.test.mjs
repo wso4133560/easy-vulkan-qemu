@@ -18,7 +18,7 @@ test('lists VMs, restricts actions to this origin, streams events and bridges RF
   t.after(() => target.close());
 
   const actions = [];
-  const foundVm = { id, name: 'Windows', state: 'Running', actions: ['pause'], console: true };
+  const foundVm = { id, name: 'Windows', state: 'Running', actions: ['pause', 'force-stop'], console: true };
   const agent = Object.assign(new EventEmitter(), {
     async request(method, args) {
       if (method === 'list') return [foundVm];
@@ -39,7 +39,10 @@ test('lists VMs, restricts actions to this origin, streams events and bridges RF
   assert.deepEqual(await (await fetch(origin + '/api/vms')).json(), [foundVm]);
   assert.equal((await fetch(action, { method: 'POST', headers: { Origin: 'http://other.test' } })).status, 403);
   assert.equal((await fetch(action, { method: 'POST', headers: { Origin: origin } })).status, 202);
-  assert.deepEqual(actions, [{ vmId: id, action: 'pause' }]);
+  const force = origin + '/api/vms/' + id + '/actions/force-stop';
+  assert.equal((await fetch(force, { method: 'POST', headers: { Origin: 'http://other.test' } })).status, 403);
+  assert.equal((await fetch(force, { method: 'POST', headers: { Origin: origin } })).status, 202);
+  assert.deepEqual(actions, [{ vmId: id, action: 'pause' }, { vmId: id, action: 'force-stop' }]);
   assert.equal((await fetch(origin + '/api/vms/' + id + '/log')).status, 200);
   assert.equal((await fetch(origin + '/api/vms/' + id + '/actions/qmp', { method: 'POST', headers: { Origin: origin } })).status, 404);
 

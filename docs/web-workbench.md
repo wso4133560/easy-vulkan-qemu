@@ -22,7 +22,35 @@ node web/cli.mjs --agent "$PWD/temp/web-build/qemu-workbench-agent" \
 ssh -NT -L 127.0.0.1:8765:127.0.0.1:8765 user@ubuntu-host
 ```
 
-首版面向单宿主、单用户，HTTP、VNC、QMP 都仅使用宿主回环，浏览器电源操作和控制台 WebSocket 校验同源。控制台连接由服务按 VM 标识查找，本机 VNC 端口无需手工配置。关机时等待页面确认「已关机」，再停止服务。首版服务重启后需要重新启动它管理的 VM。
+工作台进程和 QEMU 的 VNC、QMP 使用宿主回环。浏览器电源操作和控制台 WebSocket 校验同源。控制台连接由服务按 VM 标识查找，本机 VNC 端口无需手工配置。关机时等待页面确认「已关机」，再停止服务。首版服务重启后需要重新启动它管理的 VM。
+
+## 强制停止
+
+当来宾无响应时，点击电源工具栏中的「强制停止…」，核对虚拟机名称并确认。该操作结束当前 QEMU 会话，客体未保存的内容可能丢失。页面显示「已关机」后可以再次启动。
+
+## 局域网访问
+
+保持工作台进程运行，再用 HTTPS 入口绑定宿主的局域网 IPv4。下面以当前 Ubuntu 和 `192.168.100.0/24` 为例，局域网访问无需网页账号或密码。
+
+```bash
+node web/lan-cli.mjs --listen 192.168.100.198 --subnet 192.168.100.0/24 \
+    --cert /path/to/certificate.pem --key /path/to/private-key.pem
+```
+
+局域网浏览器访问 `https://192.168.100.198:8765/`。默认转发至回环上的 8765 端口。可用 `--port` 和 `--upstream-port` 分别调整入口与工作台端口。向浏览器提供包含该 IP 的可信 TLS 证书。使用自签证书时，客户端需信任该证书。测试证书可用 OpenSSL 生成。运行局域网入口的自动测试也需要 OpenSSL。
+
+```bash
+umask 077
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+    -subj '/CN=192.168.100.198' -addext 'subjectAltName=IP:192.168.100.198' \
+    -keyout private-key.pem -out certificate.pem
+```
+
+## 全屏与分辨率
+
+点击「全屏」放大控制台。可再次点击「退出全屏」退出。浏览器限制全屏时，工作台提供页面内全屏。画面尺寸菜单提供适应窗口、原始像素及显示上限。「客体分辨率」菜单向当前虚拟机申请直接切换。控制台以收到的实际帧缓冲尺寸确认是否生效。同一台虚拟机的浏览器共用客体分辨率，各浏览器可独立调整画面尺寸。
+
+如果客体暂未应用请求，可先解锁后重试。Windows WDDM 也可在登录后点击控制台的「Windows 设置」，进入「系统 → 显示 → 显示器分辨率」切换。
 
 对 Windows WDDM 客体，按 [vgpu3d 上游安装说明](https://github.com/fastchain/vgpu3d/blob/24abf2cee71fa129d88e71e4e6283c3de156db88/README.md#-install-on-the-guest-step-by-step)，在客体的管理员终端运行 `powercfg /hibernate off`，关闭快速启动和休眠。这样下次开机时 Windows 会重新初始化当前 QEMU 实例的图形资源。
 
@@ -34,4 +62,4 @@ noVNC 显示 QEMU 客体桌面。使用 Weston 直显的游戏画面在 Ubuntu �
 WORKBENCH_AGENT="$PWD/temp/web-build/qemu-workbench-agent" npm --prefix web test
 ```
 
-自动测试覆盖现有 JSON 库、状态约束、同源电源请求、事件流和双向 RFB 代理。实机可用已安装 WDDM 的独立 qcow2 子盘按序验证列表、启动、noVNC 像素与键盘、刷新、暂停、恢复、正常关机和实时日志。
+自动测试覆盖现有 JSON 库、状态约束、同源电源请求、事件流、双向 RFB 代理和 HTTPS 局域网入口。实机可用已安装 WDDM 的独立 qcow2 子盘按序验证列表、启动、noVNC 像素与键盘、刷新、暂停、恢复、正常关机和实时日志。

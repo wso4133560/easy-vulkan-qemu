@@ -47,7 +47,10 @@ if(EASY_VULKAN_QEMU_BUILD_WEB)
     add_executable(qemu-workbench-agent src/web_workbench_agent.cpp)
     target_link_libraries(qemu-workbench-agent PRIVATE qemu-manager-core)
     install(TARGETS qemu-workbench-agent RUNTIME DESTINATION .)
-    install(FILES web/cli.mjs web/server.mjs web/agent.mjs web/package.json web/package-lock.json DESTINATION web)
+    install(FILES
+        web/cli.mjs web/server.mjs web/agent.mjs web/lan-cli.mjs web/lan.mjs
+        web/package.json web/package-lock.json
+        DESTINATION web)
     install(DIRECTORY web/public DESTINATION web)
 endif()
 

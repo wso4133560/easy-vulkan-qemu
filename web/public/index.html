@@ -33,20 +33,43 @@
           <button type="button" data-action="pause">暂停</button>
           <button type="button" data-action="resume">恢复</button>
           <button type="button" data-action="shutdown">关机</button>
+          <button type="button" data-action="force-stop" class="danger" disabled>强制停止…</button>
         </div>
         <p id="error" role="alert" hidden></p>
-        <section class="panel" aria-labelledby="console-title">
+        <section class="panel" id="console-panel" aria-labelledby="console-title">
           <header class="panel-header">
             <h2 id="console-title">控制台</h2>
             <div class="panel-actions">
               <span id="console-state" role="status">等待虚拟机启动</span>
+              <span id="guest-resolution" class="guest-resolution" aria-label="客体实际分辨率" hidden></span>
+              <label for="guest-size">客体分辨率
+                <select id="guest-size" disabled>
+                  <option value="">选择分辨率</option>
+                  <option value="1024x768">1024 × 768</option>
+                  <option value="1280x720">1280 × 720</option>
+                  <option value="1600x900">1600 × 900</option>
+                  <option value="1920x1080">1920 × 1080</option>
+                </select>
+              </label>
+              <label for="console-size">画面尺寸
+                <select id="console-size" disabled>
+                  <option value="fit">适应窗口</option>
+                  <option value="native">原始像素 1:1</option>
+                  <option value="1024x768">1024 × 768 上限</option>
+                  <option value="1280x720">1280 × 720 上限</option>
+                  <option value="1920x1080">1920 × 1080 上限</option>
+                </select>
+              </label>
+              <button type="button" id="windows-settings" title="打开 Windows 设置，然后选择系统 → 显示" hidden disabled>Windows 设置</button>
+              <button type="button" id="fullscreen" aria-pressed="false" disabled>全屏</button>
               <button type="button" id="reconnect" hidden>重新连接</button>
             </div>
           </header>
-          <div class="screen">
+          <div class="screen" id="console-screen">
             <div id="rfb-screen" aria-label="虚拟机屏幕"></div>
             <p id="screen-message">启动虚拟机后显示客体画面</p>
           </div>
+          <p id="console-help" class="console-help" role="status" hidden></p>
         </section>
         <section class="panel log-panel" aria-labelledby="log-title">
           <header class="panel-header">
@@ -58,5 +81,15 @@
       </section>
     </main>
   </div>
+  <dialog id="force-stop-dialog" aria-labelledby="force-stop-title" aria-describedby="force-stop-description">
+    <form method="dialog">
+      <h2 id="force-stop-title">强制停止虚拟机</h2>
+      <p id="force-stop-description">立即结束 <strong id="force-stop-name"></strong>。客体中未保存的内容可能丢失。</p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" autofocus>取消</button>
+        <button type="submit" value="confirm" class="danger">强制停止</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

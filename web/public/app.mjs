@@ -9,11 +9,21 @@ const error = byId('error');
 const reconnect = byId('reconnect');
 const screenMessage = byId('screen-message');
 const consoleState = byId('console-state');
+const consolePanel = byId('console-panel');
+const rfbScreen = byId('rfb-screen');
+const fullscreen = byId('fullscreen');
+const consoleSize = byId('console-size');
+const guestResolution = byId('guest-resolution');
+const guestSize = byId('guest-size');
+const windowsSettings = byId('windows-settings');
+const consoleHelp = byId('console-help');
 const toolbar = [...document.querySelectorAll('[data-action]')];
+const forceStopDialog = byId('force-stop-dialog');
+let forceStopTarget;
 
 const stateNames = {
   Stopped: '已关机', Preparing: '正在准备', Starting: '正在启动', Running: '运行中',
-  Paused: '已暂停', ShuttingDown: '正在关机', Error: '异常'
+  Paused: '已暂停', ShuttingDown: '正在关机', Stopping: '正在强制停止', Error: '异常'
 };
 const graphicNames = {
   venus: 'VirtIO GPU · Venus / WDDM', installDisplay: '标准 VGA · 安装模式',
@@ -27,6 +37,8 @@ let pending = false;
 let actionError = '';
 let rfb;
 let consoleReady = false;
+let consoleConnected = false;
+let guestResize;
 let logSequence = -1;
 let pendingLogs = [];
 let logRequest = 0;
@@ -68,6 +80,10 @@ function render() {
   }
   error.textContent = actionError || vm.error;
   error.hidden = !error.textContent;
+  if (forceStopDialog.open && (!online || vm.id !== forceStopTarget || !vm.actions.includes('force-stop'))) {
+    forceStopDialog.close('cancel');
+  }
+  windowsSettings.hidden = vm.graphics !== 'venus';
   if (!vm.console) {
     if (rfb) detachConsole();
     consoleReady = false;
@@ -85,9 +101,152 @@ function setConsoleStatus(status, message) {
   screenMessage.hidden = !message;
 }
 
+function updateConsoleControls() {
+  fullscreen.disabled = !consoleConnected && !isFullscreen();
+  consoleSize.disabled = !consoleConnected;
+  windowsSettings.disabled = !consoleConnected;
+  guestSize.disabled = !consoleConnected || Boolean(guestResize);
+  if (!consoleConnected) consoleHelp.hidden = true;
+  const canvas = consoleConnected && rfbScreen.querySelector('canvas');
+  guestResolution.hidden = !canvas;
+  if (!canvas) return;
+  const resolution = `${canvas.width} × ${canvas.height}`;
+  guestResolution.textContent = resolution;
+  if (guestResize?.value === `${canvas.width}x${canvas.height}`) {
+    stopGuestResize();
+    showConsoleHelp('客体分辨率已切换为 ' + resolution + '。');
+  }
+}
+
+const framebufferObserver = new MutationObserver(updateConsoleControls);
+framebufferObserver.observe(rfbScreen, {
+  childList: true, subtree: true, attributes: true, attributeFilter: ['width', 'height']
+});
+
+function setConsoleConnected(connected) {
+  consoleConnected = connected;
+  if (!connected) stopGuestResize();
+  updateConsoleControls();
+}
+
+function applyConsoleSize() {
+  const size = consoleSize.value;
+  const [width, height] = size.split('x');
+  rfbScreen.style.setProperty('--view-width', height ? width + 'px' : '100%');
+  rfbScreen.style.setProperty('--view-height', height ? height + 'px' : '100%');
+  if (rfb) rfb.scaleViewport = size !== 'native';
+}
+consoleSize.addEventListener('change', applyConsoleSize);
+
+function isFullscreen() {
+  return document.fullscreenElement === consolePanel || consolePanel.classList.contains('console-expanded');
+}
+
+function syncFullscreen() {
+  const expanded = isFullscreen();
+  fullscreen.textContent = expanded ? '退出全屏' : '全屏';
+  fullscreen.setAttribute('aria-pressed', String(expanded));
+  updateConsoleControls();
+}
+document.addEventListener('fullscreenchange', syncFullscreen);
+
+fullscreen.addEventListener('click', async () => {
+  if (document.fullscreenElement === consolePanel) {
+    await document.exitFullscreen();
+  } else if (consolePanel.classList.contains('console-expanded')) {
+    consolePanel.classList.remove('console-expanded');
+  } else {
+    try {
+      await consolePanel.requestFullscreen();
+    } catch {
+      consolePanel.classList.add('console-expanded');
+    }
+  }
+  syncFullscreen();
+  rfb?.focus();
+});
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && consolePanel.classList.contains('console-expanded')) {
+    event.stopPropagation();
+    event.preventDefault();
+    consolePanel.classList.remove('console-expanded');
+    syncFullscreen();
+    fullscreen.focus();
+  }
+}, true);
+
+function showConsoleHelp(text) {
+  consoleHelp.textContent = text;
+  consoleHelp.hidden = false;
+}
+
+function consoleUrl() {
+  const url = new URL(`/api/vms/${selected}/console`, location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url.href;
+}
+
+function stopGuestResize() {
+  if (!guestResize) return;
+  const { client, target, timeout } = guestResize;
+  guestResize = undefined;
+  clearTimeout(timeout);
+  client.disconnect();
+  target.remove();
+  guestSize.disabled = !consoleConnected;
+  guestSize.value = '';
+}
+
+guestSize.addEventListener('change', () => {
+  const value = guestSize.value;
+  if (!value || !consoleConnected || guestResize) return;
+  const [width, height] = value.split('x').map(Number);
+  const canvas = rfbScreen.querySelector('canvas');
+  if (canvas?.width === width && canvas.height === height) {
+    showConsoleHelp(`客体当前已是 ${width} × ${height}。`);
+    guestSize.value = '';
+    return;
+  }
+
+  // noVNC requests the exact size of its container. An off-screen connection
+  // leaves the visible console and its scaling untouched while QEMU applies it.
+  const target = document.createElement('div');
+  target.className = 'resolution-probe';
+  target.setAttribute('aria-hidden', 'true');
+  target.style.width = width + 'px';
+  target.style.height = height + 'px';
+  document.body.append(target);
+  const client = new RFB(target, consoleUrl());
+  const timeout = setTimeout(() => {
+    stopGuestResize();
+    showConsoleHelp('客体暂未应用分辨率。请先解锁客体，或在 Windows 显示设置中切换。');
+  }, 12000);
+  guestResize = { client, target, timeout, value };
+  guestSize.disabled = true;
+  showConsoleHelp(`正在请求客体切换为 ${width} × ${height}…`);
+  client.focusOnClick = false;
+  client.resizeSession = true;
+  client.addEventListener('disconnect', () => {
+    if (guestResize?.client !== client) return;
+    stopGuestResize();
+    showConsoleHelp('客体分辨率请求连接已断开。');
+  });
+});
+
+windowsSettings.addEventListener('click', () => {
+  if (!consoleConnected || !rfb) return;
+  rfb.sendKey(0xffeb, 'MetaLeft', true);
+  rfb.sendKey(0x69, 'KeyI');
+  rfb.sendKey(0xffeb, 'MetaLeft', false);
+  rfb.focus();
+  showConsoleHelp('解锁 Windows 后，在设置中选择「系统 → 显示 → 显示器分辨率」。');
+});
+
 function detachConsole() {
   const current = rfb;
   rfb = undefined;
+  setConsoleConnected(false);
   current?.disconnect();
 }
 
@@ -96,17 +255,18 @@ function attachConsole() {
   detachConsole();
   setConsoleStatus('正在连接', '正在连接控制台');
   reconnect.hidden = true;
-  const url = new URL(`/api/vms/${selected}/console`, location.href);
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const client = new RFB(byId('rfb-screen'), url.href);
+  const client = new RFB(rfbScreen, consoleUrl());
   rfb = client;
-  client.scaleViewport = true;
+  applyConsoleSize();
   client.addEventListener('connect', () => {
-    if (rfb === client) setConsoleStatus('已连接 · noVNC', '');
+    if (rfb !== client) return;
+    setConsoleConnected(true);
+    setConsoleStatus('已连接 · noVNC', '');
   });
   client.addEventListener('disconnect', () => {
     if (rfb !== client) return;
     rfb = undefined;
+    setConsoleConnected(false);
     setConsoleStatus('已断开', '控制台连接已断开');
     reconnect.hidden = !vms.get(selected)?.console;
   });
@@ -185,25 +345,44 @@ function setOnline(value) {
   render();
 }
 
+async function performAction(id, action) {
+  pending = true;
+  actionError = '';
+  render();
+  try {
+    await request(`/api/vms/${id}/actions/${action}`, { method: 'POST' });
+  } catch (reason) {
+    if (selected === id) actionError = reason.message;
+  } finally {
+    if (selected === id) {
+      pending = false;
+      render();
+    }
+  }
+}
+
 for (const button of toolbar) {
-  button.addEventListener('click', async () => {
-    const id = selected;
+  button.addEventListener('click', () => {
     const action = button.dataset.action;
-    pending = true;
-    actionError = '';
-    render();
-    try {
-      await request(`/api/vms/${id}/actions/${action}`, { method: 'POST' });
-    } catch (reason) {
-      if (selected === id) actionError = reason.message;
-    } finally {
-      if (selected === id) {
-        pending = false;
-        render();
-      }
+    if (action === 'force-stop') {
+      forceStopTarget = selected;
+      byId('force-stop-name').textContent = vms.get(selected).name;
+      forceStopDialog.returnValue = 'cancel';
+      forceStopDialog.showModal();
+    } else {
+      void performAction(selected, action);
     }
   });
 }
+
+forceStopDialog.addEventListener('close', () => {
+  const id = forceStopTarget;
+  forceStopTarget = undefined;
+  if (forceStopDialog.returnValue === 'confirm' && id === selected && online
+      && !pending && vms.get(id)?.actions.includes('force-stop')) {
+    void performAction(id, 'force-stop');
+  }
+});
 
 const stream = new EventSource('/api/events');
 stream.addEventListener('open', refresh);

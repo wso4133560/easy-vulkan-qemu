@@ -5,8 +5,8 @@ import { createWebSocketStream, WebSocketServer } from 'ws';
 
 const appRoot = new URL('./public/', import.meta.url);
 const novncRoot = new URL('./node_modules/@novnc/novnc/', import.meta.url);
-const actions = new Set(['start', 'pause', 'resume', 'shutdown']);
-const route = /^\/api\/vms\/([a-f0-9-]{36})\/(log|console|actions\/([a-z]+))$/;
+const actions = new Set(['start', 'pause', 'resume', 'shutdown', 'force-stop']);
+const route = /^\/api\/vms\/([a-f0-9-]{36})\/(log|console|actions\/([a-z-]+))$/;
 const contentTypes = {
   '.html': 'text/html; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
