@@ -1,0 +1,18 @@
+#version 450
+// Fixed limited-range conversion for the verification workload. This is not
+// intended to choose the color space for arbitrary user media.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform sampler2D yImage;
+layout(binding = 1) uniform sampler2D uvImage;
+layout(std430, binding = 2) writeonly buffer Pixels { uint bgra[]; };
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(yImage, 0);
+    if (any(greaterThanEqual(p, size))) return;
+    int y = int(round(texelFetch(yImage, p, 0).r * 255.0)) - 16;
+    ivec2 uv = ivec2(round(texelFetch(uvImage, p / 2, 0).rg * 255.0)) - 128;
+    ivec3 bgr = ivec3(298*y + 541*uv.x, 298*y - 55*uv.x - 136*uv.y, 298*y + 459*uv.y);
+    uvec3 v = uvec3(clamp((bgr + 128) >> 8, 0, 255));
+    bgra[p.x + p.y * size.x] = 0xff000000U | (v.z << 16) | (v.y << 8) | v.x;
+}

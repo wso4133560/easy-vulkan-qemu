@@ -81,6 +81,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 include(CTest)
+option(EASY_VULKAN_QEMU_BUILD_VIDEO "Build the optional video pipeline and tests" OFF)
+if(EASY_VULKAN_QEMU_BUILD_VIDEO)
+    add_subdirectory(video)
+endif()
+
 if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 QUIET COMPONENTS Interpreter)
