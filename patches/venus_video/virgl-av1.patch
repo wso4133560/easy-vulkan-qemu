@@ -1,0 +1,1689 @@
+--- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
+@@ -3108,6 +3108,96 @@
+     } while (pnext);
+ }
+
++/* struct StdVideoDecodeAV1ReferenceInfo */
++
++static inline void
++vn_decode_StdVideoDecodeAV1ReferenceInfo_temp(struct vn_cs_decoder *dec, StdVideoDecodeAV1ReferenceInfo *val)
++{
++    vn_decode_StdVideoDecodeAV1ReferenceInfoFlags_temp(dec, &val->flags);
++    vn_decode_uint8_t(dec, &val->frame_type);
++    vn_decode_uint8_t(dec, &val->RefFrameSignBias);
++    vn_decode_uint8_t(dec, &val->OrderHint);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint8_t_array(dec, val->SavedOrderHints, array_size);
++    }
++}
++
++static inline void
++vn_replace_StdVideoDecodeAV1ReferenceInfo_handle(StdVideoDecodeAV1ReferenceInfo *val)
++{
++    vn_replace_StdVideoDecodeAV1ReferenceInfoFlags_handle(&val->flags);
++    /* skip val->frame_type */
++    /* skip val->RefFrameSignBias */
++    /* skip val->OrderHint */
++    /* skip val->SavedOrderHints */
++}
++
++/* struct VkVideoDecodeAV1DpbSlotInfoKHR chain */
++
++static inline void *
++vn_decode_VkVideoDecodeAV1DpbSlotInfoKHR_pnext_temp(struct vn_cs_decoder *dec)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        vn_cs_decoder_set_fatal(dec);
++    return NULL;
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1DpbSlotInfoKHR_self_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1DpbSlotInfoKHR *val)
++{
++    /* skip val->{sType,pNext} */
++    if (vn_decode_simple_pointer(dec)) {
++        val->pStdReferenceInfo = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pStdReferenceInfo));
++        if (!val->pStdReferenceInfo) return;
++        vn_decode_StdVideoDecodeAV1ReferenceInfo_temp(dec, (StdVideoDecodeAV1ReferenceInfo *)val->pStdReferenceInfo);
++    } else {
++        val->pStdReferenceInfo = NULL;
++        vn_cs_decoder_set_fatal(dec);
++    }
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1DpbSlotInfoKHR_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1DpbSlotInfoKHR *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    if (stype != VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR)
++        vn_cs_decoder_set_fatal(dec);
++
++    val->sType = stype;
++    val->pNext = vn_decode_VkVideoDecodeAV1DpbSlotInfoKHR_pnext_temp(dec);
++    vn_decode_VkVideoDecodeAV1DpbSlotInfoKHR_self_temp(dec, val);
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1DpbSlotInfoKHR_handle_self(VkVideoDecodeAV1DpbSlotInfoKHR *val)
++{
++    /* skip val->sType */
++    /* skip val->pNext */
++    if (val->pStdReferenceInfo)
++        vn_replace_StdVideoDecodeAV1ReferenceInfo_handle((StdVideoDecodeAV1ReferenceInfo *)val->pStdReferenceInfo);
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1DpbSlotInfoKHR_handle(VkVideoDecodeAV1DpbSlotInfoKHR *val)
++{
++    struct VkBaseOutStructure *pnext = (struct VkBaseOutStructure *)val;
++
++    do {
++        switch ((int32_t)pnext->sType) {
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1DpbSlotInfoKHR_handle_self((VkVideoDecodeAV1DpbSlotInfoKHR *)pnext);
++            break;
++        default:
++            /* ignore unknown/unsupported struct */
++            break;
++        }
++        pnext = pnext->pNext;
++    } while (pnext);
++}
++
+ /* struct VkVideoReferenceSlotInfoKHR chain */
+
+ static inline void *
+@@ -3129,6 +3219,14 @@
+             vn_decode_VkVideoDecodeH264DpbSlotInfoKHR_self_temp(dec, (VkVideoDecodeH264DpbSlotInfoKHR *)pnext);
+         }
+         break;
++    case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR:
++        pnext = vn_cs_decoder_alloc_temp(dec, sizeof(VkVideoDecodeAV1DpbSlotInfoKHR));
++        if (pnext) {
++            pnext->sType = stype;
++            ((VkVideoDecodeAV1DpbSlotInfoKHR *)pnext)->pNext = vn_decode_VkVideoReferenceSlotInfoKHR_pnext_temp(dec);
++            vn_decode_VkVideoDecodeAV1DpbSlotInfoKHR_self_temp(dec, (VkVideoDecodeAV1DpbSlotInfoKHR *)pnext);
++        }
++        break;
+     default:
+         /* unexpected struct */
+         pnext = NULL;
+@@ -3188,6 +3286,9 @@
+             break;
+         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR:
+             vn_replace_VkVideoDecodeH264DpbSlotInfoKHR_handle_self((VkVideoDecodeH264DpbSlotInfoKHR *)pnext);
++            break;
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1DpbSlotInfoKHR_handle_self((VkVideoDecodeAV1DpbSlotInfoKHR *)pnext);
+             break;
+         default:
+             /* ignore unknown/unsupported struct */
+@@ -3309,6 +3410,511 @@
+     } while (pnext);
+ }
+
++/* struct StdVideoAV1TileInfo */
++
++static inline void
++vn_decode_StdVideoAV1TileInfo_temp(struct vn_cs_decoder *dec, StdVideoAV1TileInfo *val)
++{
++    vn_decode_StdVideoAV1TileInfoFlags_temp(dec, &val->flags);
++    vn_decode_uint8_t(dec, &val->TileCols);
++    vn_decode_uint8_t(dec, &val->TileRows);
++    vn_decode_uint16_t(dec, &val->context_update_tile_id);
++    vn_decode_uint8_t(dec, &val->tile_size_bytes_minus_1);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 7);
++        vn_decode_uint8_t_array(dec, val->reserved1, array_size);
++    }
++    if (vn_peek_array_size(dec)) {
++        const size_t array_size = vn_decode_array_size(dec, val->TileCols);
++        if (array_size > 64) {
++            vn_cs_decoder_set_fatal(dec);
++            return;
++        }
++        val->pMiColStarts = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pMiColStarts), array_size);
++        if (!val->pMiColStarts) return;
++        vn_decode_uint16_t_array(dec, (uint16_t *)val->pMiColStarts, array_size);
++    } else {
++        vn_decode_array_size_unchecked(dec);
++        val->pMiColStarts = NULL;
++    }
++    if (vn_peek_array_size(dec)) {
++        const size_t array_size = vn_decode_array_size(dec, val->TileRows);
++        if (array_size > 64) {
++            vn_cs_decoder_set_fatal(dec);
++            return;
++        }
++        val->pMiRowStarts = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pMiRowStarts), array_size);
++        if (!val->pMiRowStarts) return;
++        vn_decode_uint16_t_array(dec, (uint16_t *)val->pMiRowStarts, array_size);
++    } else {
++        vn_decode_array_size_unchecked(dec);
++        val->pMiRowStarts = NULL;
++    }
++    if (vn_peek_array_size(dec)) {
++        const size_t array_size = vn_decode_array_size(dec, val->TileCols);
++        if (array_size > 64) {
++            vn_cs_decoder_set_fatal(dec);
++            return;
++        }
++        val->pWidthInSbsMinus1 = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pWidthInSbsMinus1), array_size);
++        if (!val->pWidthInSbsMinus1) return;
++        vn_decode_uint16_t_array(dec, (uint16_t *)val->pWidthInSbsMinus1, array_size);
++    } else {
++        vn_decode_array_size_unchecked(dec);
++        val->pWidthInSbsMinus1 = NULL;
++    }
++    if (vn_peek_array_size(dec)) {
++        const size_t array_size = vn_decode_array_size(dec, val->TileRows);
++        if (array_size > 64) {
++            vn_cs_decoder_set_fatal(dec);
++            return;
++        }
++        val->pHeightInSbsMinus1 = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pHeightInSbsMinus1), array_size);
++        if (!val->pHeightInSbsMinus1) return;
++        vn_decode_uint16_t_array(dec, (uint16_t *)val->pHeightInSbsMinus1, array_size);
++    } else {
++        vn_decode_array_size_unchecked(dec);
++        val->pHeightInSbsMinus1 = NULL;
++    }
++}
++
++static inline void
++vn_replace_StdVideoAV1TileInfo_handle(StdVideoAV1TileInfo *val)
++{
++    vn_replace_StdVideoAV1TileInfoFlags_handle(&val->flags);
++    /* skip val->TileCols */
++    /* skip val->TileRows */
++    /* skip val->context_update_tile_id */
++    /* skip val->tile_size_bytes_minus_1 */
++    /* skip val->reserved1 */
++    /* skip val->pMiColStarts */
++    /* skip val->pMiRowStarts */
++    /* skip val->pWidthInSbsMinus1 */
++    /* skip val->pHeightInSbsMinus1 */
++}
++
++/* struct StdVideoAV1Quantization */
++
++static inline void
++vn_decode_StdVideoAV1Quantization_temp(struct vn_cs_decoder *dec, StdVideoAV1Quantization *val)
++{
++    vn_decode_StdVideoAV1QuantizationFlags_temp(dec, &val->flags);
++    vn_decode_uint8_t(dec, &val->base_q_idx);
++    vn_decode_int8_t(dec, &val->DeltaQYDc);
++    vn_decode_int8_t(dec, &val->DeltaQUDc);
++    vn_decode_int8_t(dec, &val->DeltaQUAc);
++    vn_decode_int8_t(dec, &val->DeltaQVDc);
++    vn_decode_int8_t(dec, &val->DeltaQVAc);
++    vn_decode_uint8_t(dec, &val->qm_y);
++    vn_decode_uint8_t(dec, &val->qm_u);
++    vn_decode_uint8_t(dec, &val->qm_v);
++}
++
++static inline void
++vn_replace_StdVideoAV1Quantization_handle(StdVideoAV1Quantization *val)
++{
++    vn_replace_StdVideoAV1QuantizationFlags_handle(&val->flags);
++    /* skip val->base_q_idx */
++    /* skip val->DeltaQYDc */
++    /* skip val->DeltaQUDc */
++    /* skip val->DeltaQUAc */
++    /* skip val->DeltaQVDc */
++    /* skip val->DeltaQVAc */
++    /* skip val->qm_y */
++    /* skip val->qm_u */
++    /* skip val->qm_v */
++}
++
++/* struct StdVideoAV1LoopFilter */
++
++static inline void
++vn_decode_StdVideoAV1LoopFilter_temp(struct vn_cs_decoder *dec, StdVideoAV1LoopFilter *val)
++{
++    vn_decode_StdVideoAV1LoopFilterFlags_temp(dec, &val->flags);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 4);
++        vn_decode_uint8_t_array(dec, val->loop_filter_level, array_size);
++    }
++    vn_decode_uint8_t(dec, &val->loop_filter_sharpness);
++    vn_decode_uint8_t(dec, &val->update_ref_delta);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_int8_t_array(dec, val->loop_filter_ref_deltas, array_size);
++    }
++    vn_decode_uint8_t(dec, &val->update_mode_delta);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 2);
++        vn_decode_int8_t_array(dec, val->loop_filter_mode_deltas, array_size);
++    }
++}
++
++static inline void
++vn_replace_StdVideoAV1LoopFilter_handle(StdVideoAV1LoopFilter *val)
++{
++    vn_replace_StdVideoAV1LoopFilterFlags_handle(&val->flags);
++    /* skip val->loop_filter_level */
++    /* skip val->loop_filter_sharpness */
++    /* skip val->update_ref_delta */
++    /* skip val->loop_filter_ref_deltas */
++    /* skip val->update_mode_delta */
++    /* skip val->loop_filter_mode_deltas */
++}
++
++/* struct StdVideoAV1CDEF */
++
++static inline void
++vn_decode_StdVideoAV1CDEF_temp(struct vn_cs_decoder *dec, StdVideoAV1CDEF *val)
++{
++    vn_decode_uint8_t(dec, &val->cdef_damping_minus_3);
++    vn_decode_uint8_t(dec, &val->cdef_bits);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint8_t_array(dec, val->cdef_y_pri_strength, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint8_t_array(dec, val->cdef_y_sec_strength, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint8_t_array(dec, val->cdef_uv_pri_strength, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint8_t_array(dec, val->cdef_uv_sec_strength, array_size);
++    }
++}
++
++static inline void
++vn_replace_StdVideoAV1CDEF_handle(StdVideoAV1CDEF *val)
++{
++    /* skip val->cdef_damping_minus_3 */
++    /* skip val->cdef_bits */
++    /* skip val->cdef_y_pri_strength */
++    /* skip val->cdef_y_sec_strength */
++    /* skip val->cdef_uv_pri_strength */
++    /* skip val->cdef_uv_sec_strength */
++}
++
++/* struct StdVideoAV1FilmGrain */
++
++static inline void
++vn_decode_StdVideoAV1FilmGrain_temp(struct vn_cs_decoder *dec, StdVideoAV1FilmGrain *val)
++{
++    vn_decode_StdVideoAV1FilmGrainFlags_temp(dec, &val->flags);
++    vn_decode_uint8_t(dec, &val->grain_scaling_minus_8);
++    vn_decode_uint8_t(dec, &val->ar_coeff_lag);
++    vn_decode_uint8_t(dec, &val->ar_coeff_shift_minus_6);
++    vn_decode_uint8_t(dec, &val->grain_scale_shift);
++    vn_decode_uint16_t(dec, &val->grain_seed);
++    vn_decode_uint8_t(dec, &val->film_grain_params_ref_idx);
++    vn_decode_uint8_t(dec, &val->num_y_points);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 14);
++        vn_decode_uint8_t_array(dec, val->point_y_value, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 14);
++        vn_decode_uint8_t_array(dec, val->point_y_scaling, array_size);
++    }
++    vn_decode_uint8_t(dec, &val->num_cb_points);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 10);
++        vn_decode_uint8_t_array(dec, val->point_cb_value, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 10);
++        vn_decode_uint8_t_array(dec, val->point_cb_scaling, array_size);
++    }
++    vn_decode_uint8_t(dec, &val->num_cr_points);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 10);
++        vn_decode_uint8_t_array(dec, val->point_cr_value, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 10);
++        vn_decode_uint8_t_array(dec, val->point_cr_scaling, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 24);
++        vn_decode_int8_t_array(dec, val->ar_coeffs_y_plus_128, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 25);
++        vn_decode_int8_t_array(dec, val->ar_coeffs_cb_plus_128, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 25);
++        vn_decode_int8_t_array(dec, val->ar_coeffs_cr_plus_128, array_size);
++    }
++    vn_decode_uint8_t(dec, &val->cb_mult);
++    vn_decode_uint8_t(dec, &val->cb_luma_mult);
++    vn_decode_uint16_t(dec, &val->cb_offset);
++    vn_decode_uint8_t(dec, &val->cr_mult);
++    vn_decode_uint8_t(dec, &val->cr_luma_mult);
++    vn_decode_uint16_t(dec, &val->cr_offset);
++}
++
++static inline void
++vn_replace_StdVideoAV1FilmGrain_handle(StdVideoAV1FilmGrain *val)
++{
++    vn_replace_StdVideoAV1FilmGrainFlags_handle(&val->flags);
++    /* skip val->grain_scaling_minus_8 */
++    /* skip val->ar_coeff_lag */
++    /* skip val->ar_coeff_shift_minus_6 */
++    /* skip val->grain_scale_shift */
++    /* skip val->grain_seed */
++    /* skip val->film_grain_params_ref_idx */
++    /* skip val->num_y_points */
++    /* skip val->point_y_value */
++    /* skip val->point_y_scaling */
++    /* skip val->num_cb_points */
++    /* skip val->point_cb_value */
++    /* skip val->point_cb_scaling */
++    /* skip val->num_cr_points */
++    /* skip val->point_cr_value */
++    /* skip val->point_cr_scaling */
++    /* skip val->ar_coeffs_y_plus_128 */
++    /* skip val->ar_coeffs_cb_plus_128 */
++    /* skip val->ar_coeffs_cr_plus_128 */
++    /* skip val->cb_mult */
++    /* skip val->cb_luma_mult */
++    /* skip val->cb_offset */
++    /* skip val->cr_mult */
++    /* skip val->cr_luma_mult */
++    /* skip val->cr_offset */
++}
++
++/* struct StdVideoDecodeAV1PictureInfo */
++
++static inline void
++vn_decode_StdVideoDecodeAV1PictureInfo_temp(struct vn_cs_decoder *dec, StdVideoDecodeAV1PictureInfo *val)
++{
++    vn_decode_StdVideoDecodeAV1PictureInfoFlags_temp(dec, &val->flags);
++    vn_decode_StdVideoAV1FrameType(dec, &val->frame_type);
++    vn_decode_uint32_t(dec, &val->current_frame_id);
++    vn_decode_uint8_t(dec, &val->OrderHint);
++    vn_decode_uint8_t(dec, &val->primary_ref_frame);
++    vn_decode_uint8_t(dec, &val->refresh_frame_flags);
++    vn_decode_uint8_t(dec, &val->reserved1);
++    vn_decode_StdVideoAV1InterpolationFilter(dec, &val->interpolation_filter);
++    vn_decode_StdVideoAV1TxMode(dec, &val->TxMode);
++    vn_decode_uint8_t(dec, &val->delta_q_res);
++    vn_decode_uint8_t(dec, &val->delta_lf_res);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 2);
++        vn_decode_uint8_t_array(dec, val->SkipModeFrame, array_size);
++    }
++    vn_decode_uint8_t(dec, &val->coded_denom);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 3);
++        vn_decode_uint8_t_array(dec, val->reserved2, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint8_t_array(dec, val->OrderHints, array_size);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, 8);
++        vn_decode_uint32_t_array(dec, val->expectedFrameId, array_size);
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pTileInfo = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pTileInfo));
++        if (!val->pTileInfo) return;
++        vn_decode_StdVideoAV1TileInfo_temp(dec, (StdVideoAV1TileInfo *)val->pTileInfo);
++    } else {
++        val->pTileInfo = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pQuantization = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pQuantization));
++        if (!val->pQuantization) return;
++        vn_decode_StdVideoAV1Quantization_temp(dec, (StdVideoAV1Quantization *)val->pQuantization);
++    } else {
++        val->pQuantization = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pSegmentation = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pSegmentation));
++        if (!val->pSegmentation) return;
++        vn_decode_StdVideoAV1Segmentation_temp(dec, (StdVideoAV1Segmentation *)val->pSegmentation);
++    } else {
++        val->pSegmentation = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pLoopFilter = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pLoopFilter));
++        if (!val->pLoopFilter) return;
++        vn_decode_StdVideoAV1LoopFilter_temp(dec, (StdVideoAV1LoopFilter *)val->pLoopFilter);
++    } else {
++        val->pLoopFilter = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pCDEF = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pCDEF));
++        if (!val->pCDEF) return;
++        vn_decode_StdVideoAV1CDEF_temp(dec, (StdVideoAV1CDEF *)val->pCDEF);
++    } else {
++        val->pCDEF = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pLoopRestoration = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pLoopRestoration));
++        if (!val->pLoopRestoration) return;
++        vn_decode_StdVideoAV1LoopRestoration_temp(dec, (StdVideoAV1LoopRestoration *)val->pLoopRestoration);
++    } else {
++        val->pLoopRestoration = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pGlobalMotion = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pGlobalMotion));
++        if (!val->pGlobalMotion) return;
++        vn_decode_StdVideoAV1GlobalMotion_temp(dec, (StdVideoAV1GlobalMotion *)val->pGlobalMotion);
++    } else {
++        val->pGlobalMotion = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pFilmGrain = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pFilmGrain));
++        if (!val->pFilmGrain) return;
++        vn_decode_StdVideoAV1FilmGrain_temp(dec, (StdVideoAV1FilmGrain *)val->pFilmGrain);
++    } else {
++        val->pFilmGrain = NULL;
++    }
++}
++
++static inline void
++vn_replace_StdVideoDecodeAV1PictureInfo_handle(StdVideoDecodeAV1PictureInfo *val)
++{
++    vn_replace_StdVideoDecodeAV1PictureInfoFlags_handle(&val->flags);
++    /* skip val->frame_type */
++    /* skip val->current_frame_id */
++    /* skip val->OrderHint */
++    /* skip val->primary_ref_frame */
++    /* skip val->refresh_frame_flags */
++    /* skip val->reserved1 */
++    /* skip val->interpolation_filter */
++    /* skip val->TxMode */
++    /* skip val->delta_q_res */
++    /* skip val->delta_lf_res */
++    /* skip val->SkipModeFrame */
++    /* skip val->coded_denom */
++    /* skip val->reserved2 */
++    /* skip val->OrderHints */
++    /* skip val->expectedFrameId */
++    if (val->pTileInfo)
++        vn_replace_StdVideoAV1TileInfo_handle((StdVideoAV1TileInfo *)val->pTileInfo);
++    if (val->pQuantization)
++        vn_replace_StdVideoAV1Quantization_handle((StdVideoAV1Quantization *)val->pQuantization);
++    if (val->pSegmentation)
++        vn_replace_StdVideoAV1Segmentation_handle((StdVideoAV1Segmentation *)val->pSegmentation);
++    if (val->pLoopFilter)
++        vn_replace_StdVideoAV1LoopFilter_handle((StdVideoAV1LoopFilter *)val->pLoopFilter);
++    if (val->pCDEF)
++        vn_replace_StdVideoAV1CDEF_handle((StdVideoAV1CDEF *)val->pCDEF);
++    if (val->pLoopRestoration)
++        vn_replace_StdVideoAV1LoopRestoration_handle((StdVideoAV1LoopRestoration *)val->pLoopRestoration);
++    if (val->pGlobalMotion)
++        vn_replace_StdVideoAV1GlobalMotion_handle((StdVideoAV1GlobalMotion *)val->pGlobalMotion);
++    if (val->pFilmGrain)
++        vn_replace_StdVideoAV1FilmGrain_handle((StdVideoAV1FilmGrain *)val->pFilmGrain);
++}
++
++/* struct VkVideoDecodeAV1PictureInfoKHR chain */
++
++static inline void *
++vn_decode_VkVideoDecodeAV1PictureInfoKHR_pnext_temp(struct vn_cs_decoder *dec)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        vn_cs_decoder_set_fatal(dec);
++    return NULL;
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1PictureInfoKHR_self_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1PictureInfoKHR *val)
++{
++    /* skip val->{sType,pNext} */
++    if (vn_decode_simple_pointer(dec)) {
++        val->pStdPictureInfo = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pStdPictureInfo));
++        if (!val->pStdPictureInfo) return;
++        vn_decode_StdVideoDecodeAV1PictureInfo_temp(dec, (StdVideoDecodeAV1PictureInfo *)val->pStdPictureInfo);
++    } else {
++        val->pStdPictureInfo = NULL;
++        vn_cs_decoder_set_fatal(dec);
++    }
++    {
++        const size_t array_size = vn_decode_array_size(dec, VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR);
++        vn_decode_int32_t_array(dec, val->referenceNameSlotIndices, array_size);
++    }
++    vn_decode_uint32_t(dec, &val->frameHeaderOffset);
++    vn_decode_uint32_t(dec, &val->tileCount);
++    if (vn_peek_array_size(dec)) {
++        const size_t array_size = vn_decode_array_size(dec, val->tileCount);
++        if (array_size > 512) {
++            vn_cs_decoder_set_fatal(dec);
++            return;
++        }
++        val->pTileOffsets = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pTileOffsets), array_size);
++        if (!val->pTileOffsets) return;
++        vn_decode_uint32_t_array(dec, (uint32_t *)val->pTileOffsets, array_size);
++    } else {
++        vn_decode_array_size(dec, val->tileCount);
++        val->pTileOffsets = NULL;
++    }
++    if (vn_peek_array_size(dec)) {
++        const size_t array_size = vn_decode_array_size(dec, val->tileCount);
++        if (array_size > 512) {
++            vn_cs_decoder_set_fatal(dec);
++            return;
++        }
++        val->pTileSizes = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pTileSizes), array_size);
++        if (!val->pTileSizes) return;
++        vn_decode_uint32_t_array(dec, (uint32_t *)val->pTileSizes, array_size);
++    } else {
++        vn_decode_array_size(dec, val->tileCount);
++        val->pTileSizes = NULL;
++    }
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1PictureInfoKHR_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1PictureInfoKHR *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    if (stype != VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR)
++        vn_cs_decoder_set_fatal(dec);
++
++    val->sType = stype;
++    val->pNext = vn_decode_VkVideoDecodeAV1PictureInfoKHR_pnext_temp(dec);
++    vn_decode_VkVideoDecodeAV1PictureInfoKHR_self_temp(dec, val);
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1PictureInfoKHR_handle_self(VkVideoDecodeAV1PictureInfoKHR *val)
++{
++    /* skip val->sType */
++    /* skip val->pNext */
++    if (val->pStdPictureInfo)
++        vn_replace_StdVideoDecodeAV1PictureInfo_handle((StdVideoDecodeAV1PictureInfo *)val->pStdPictureInfo);
++    /* skip val->referenceNameSlotIndices */
++    /* skip val->frameHeaderOffset */
++    /* skip val->tileCount */
++    /* skip val->pTileOffsets */
++    /* skip val->pTileSizes */
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1PictureInfoKHR_handle(VkVideoDecodeAV1PictureInfoKHR *val)
++{
++    struct VkBaseOutStructure *pnext = (struct VkBaseOutStructure *)val;
++
++    do {
++        switch ((int32_t)pnext->sType) {
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1PictureInfoKHR_handle_self((VkVideoDecodeAV1PictureInfoKHR *)pnext);
++            break;
++        default:
++            /* ignore unknown/unsupported struct */
++            break;
++        }
++        pnext = pnext->pNext;
++    } while (pnext);
++}
++
+ /* struct VkVideoDecodeInfoKHR chain */
+
+ static inline void *
+@@ -3328,6 +3934,14 @@
+             pnext->sType = stype;
+             ((VkVideoDecodeH264PictureInfoKHR *)pnext)->pNext = vn_decode_VkVideoDecodeInfoKHR_pnext_temp(dec);
+             vn_decode_VkVideoDecodeH264PictureInfoKHR_self_temp(dec, (VkVideoDecodeH264PictureInfoKHR *)pnext);
++        }
++        break;
++    case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR:
++        pnext = vn_cs_decoder_alloc_temp(dec, sizeof(VkVideoDecodeAV1PictureInfoKHR));
++        if (pnext) {
++            pnext->sType = stype;
++            ((VkVideoDecodeAV1PictureInfoKHR *)pnext)->pNext = vn_decode_VkVideoDecodeInfoKHR_pnext_temp(dec);
++            vn_decode_VkVideoDecodeAV1PictureInfoKHR_self_temp(dec, (VkVideoDecodeAV1PictureInfoKHR *)pnext);
+         }
+         break;
+     default:
+@@ -3417,6 +4031,9 @@
+             break;
+         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR:
+             vn_replace_VkVideoDecodeH264PictureInfoKHR_handle_self((VkVideoDecodeH264PictureInfoKHR *)pnext);
++            break;
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PICTURE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1PictureInfoKHR_handle_self((VkVideoDecodeAV1PictureInfoKHR *)pnext);
+             break;
+         default:
+             /* ignore unknown/unsupported struct */
+--- a/src/venus/venus-protocol/vn_protocol_renderer_device.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_device.h
+@@ -26123,6 +26123,60 @@
+     vn_decode_VkVideoDecodeH264CapabilitiesKHR_self_partial_temp(dec, val);
+ }
+
++/* struct VkVideoDecodeAV1CapabilitiesKHR chain */
++
++static inline void
++vn_encode_VkVideoDecodeAV1CapabilitiesKHR_pnext(struct vn_cs_encoder *enc, const void *val)
++{
++    /* no known/supported struct */
++    vn_encode_simple_pointer(enc, NULL);
++}
++
++static inline void
++vn_encode_VkVideoDecodeAV1CapabilitiesKHR_self(struct vn_cs_encoder *enc, const VkVideoDecodeAV1CapabilitiesKHR *val)
++{
++    /* skip val->{sType,pNext} */
++    vn_encode_StdVideoAV1Level(enc, &val->maxLevel);
++}
++
++static inline void
++vn_encode_VkVideoDecodeAV1CapabilitiesKHR(struct vn_cs_encoder *enc, const VkVideoDecodeAV1CapabilitiesKHR *val)
++{
++    assert(val->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR);
++    vn_encode_VkStructureType(enc, &(VkStructureType){ VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR });
++    vn_encode_VkVideoDecodeAV1CapabilitiesKHR_pnext(enc, val->pNext);
++    vn_encode_VkVideoDecodeAV1CapabilitiesKHR_self(enc, val);
++}
++
++static inline void *
++vn_decode_VkVideoDecodeAV1CapabilitiesKHR_pnext_partial_temp(struct vn_cs_decoder *dec)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        vn_cs_decoder_set_fatal(dec);
++    return NULL;
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1CapabilitiesKHR_self_partial_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1CapabilitiesKHR *val)
++{
++    /* skip val->{sType,pNext} */
++    /* skip val->maxLevel */
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1CapabilitiesKHR_partial_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1CapabilitiesKHR *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    if (stype != VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR)
++        vn_cs_decoder_set_fatal(dec);
++
++    val->sType = stype;
++    val->pNext = vn_decode_VkVideoDecodeAV1CapabilitiesKHR_pnext_partial_temp(dec);
++    vn_decode_VkVideoDecodeAV1CapabilitiesKHR_self_partial_temp(dec, val);
++}
++
+ /* struct VkVideoCapabilitiesKHR chain */
+
+ static inline void
+@@ -26144,6 +26198,12 @@
+             vn_encode_VkVideoCapabilitiesKHR_pnext(enc, ((const VkVideoDecodeH264CapabilitiesKHR *)pnext)->pNext);
+             vn_encode_VkVideoDecodeH264CapabilitiesKHR_self(enc, (const VkVideoDecodeH264CapabilitiesKHR *)pnext);
+             return;
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR:
++            vn_encode_simple_pointer(enc, pnext);
++            vn_encode_VkStructureType(enc, &pnext->sType);
++            vn_encode_VkVideoCapabilitiesKHR_pnext(enc, ((const VkVideoDecodeAV1CapabilitiesKHR *)pnext)->pNext);
++            vn_encode_VkVideoDecodeAV1CapabilitiesKHR_self(enc, (const VkVideoDecodeAV1CapabilitiesKHR *)pnext);
++            return;
+         default:
+             /* ignore unknown/unsupported struct */
+             break;
+@@ -26203,6 +26263,14 @@
+             pnext->sType = stype;
+             ((VkVideoDecodeH264CapabilitiesKHR *)pnext)->pNext = vn_decode_VkVideoCapabilitiesKHR_pnext_partial_temp(dec);
+             vn_decode_VkVideoDecodeH264CapabilitiesKHR_self_partial_temp(dec, (VkVideoDecodeH264CapabilitiesKHR *)pnext);
++        }
++        break;
++    case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR:
++        pnext = vn_cs_decoder_alloc_temp(dec, sizeof(VkVideoDecodeAV1CapabilitiesKHR));
++        if (pnext) {
++            pnext->sType = stype;
++            ((VkVideoDecodeAV1CapabilitiesKHR *)pnext)->pNext = vn_decode_VkVideoCapabilitiesKHR_pnext_partial_temp(dec);
++            vn_decode_VkVideoDecodeAV1CapabilitiesKHR_self_partial_temp(dec, (VkVideoDecodeAV1CapabilitiesKHR *)pnext);
+         }
+         break;
+     default:
+--- a/src/venus/venus-protocol/vn_protocol_renderer_info.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_info.h
+@@ -12,7 +12,7 @@
+
+ struct vn_info_extension_table {
+    union {
+-      bool enabled[190];
++      bool enabled[191];
+       struct {
+          bool ARM_rasterization_order_attachment_access;
+          bool EXT_4444_formats;
+@@ -195,6 +195,7 @@
+          bool KHR_uniform_buffer_standard_layout;
+          bool KHR_variable_pointers;
+          bool KHR_vertex_attribute_divisor;
++         bool KHR_video_decode_av1;
+          bool KHR_video_decode_h264;
+          bool KHR_video_decode_queue;
+          bool KHR_video_queue;
+@@ -217,8 +218,8 @@
+ };
+
+ /* sorted by extension names for bsearch */
+-static const uint32_t _vn_info_extension_count = 190;
+-static const struct vn_info_extension _vn_info_extensions[190] = {
++static const uint32_t _vn_info_extension_count = 191;
++static const struct vn_info_extension _vn_info_extensions[191] = {
+    { "VK_ARM_rasterization_order_attachment_access", 343, 1 },
+    { "VK_EXT_4444_formats", 341, 1 },
+    { "VK_EXT_attachment_feedback_loop_dynamic_state", 525, 1 },
+@@ -400,6 +401,7 @@
+    { "VK_KHR_uniform_buffer_standard_layout", 254, 1 },
+    { "VK_KHR_variable_pointers", 121, 1 },
+    { "VK_KHR_vertex_attribute_divisor", 526, 1 },
++   { "VK_KHR_video_decode_av1", 513, 1 },
+    { "VK_KHR_video_decode_h264", 41, 9 },
+    { "VK_KHR_video_decode_queue", 25, 8 },
+    { "VK_KHR_video_queue", 24, 8 },
+--- a/src/venus/venus-protocol/vn_protocol_renderer_query_pool.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_query_pool.h
+@@ -54,6 +54,14 @@
+             vn_decode_VkVideoDecodeH264ProfileInfoKHR_self_temp(dec, (VkVideoDecodeH264ProfileInfoKHR *)pnext);
+         }
+         break;
++    case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR:
++        pnext = vn_cs_decoder_alloc_temp(dec, sizeof(VkVideoDecodeAV1ProfileInfoKHR));
++        if (pnext) {
++            pnext->sType = stype;
++            ((VkVideoDecodeAV1ProfileInfoKHR *)pnext)->pNext = vn_decode_VkQueryPoolCreateInfo_pnext_temp(dec);
++            vn_decode_VkVideoDecodeAV1ProfileInfoKHR_self_temp(dec, (VkVideoDecodeAV1ProfileInfoKHR *)pnext);
++        }
++        break;
+     default:
+         /* unexpected struct */
+         pnext = NULL;
+@@ -116,6 +124,9 @@
+             break;
+         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR:
+             vn_replace_VkVideoDecodeH264ProfileInfoKHR_handle_self((VkVideoDecodeH264ProfileInfoKHR *)pnext);
++            break;
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1ProfileInfoKHR_handle_self((VkVideoDecodeAV1ProfileInfoKHR *)pnext);
+             break;
+         default:
+             /* ignore unknown/unsupported struct */
+--- a/src/venus/venus-protocol/vn_protocol_renderer_structs.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_structs.h
+@@ -351,6 +351,65 @@
+         switch ((int32_t)pnext->sType) {
+         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR:
+             vn_replace_VkVideoDecodeH264ProfileInfoKHR_handle_self((VkVideoDecodeH264ProfileInfoKHR *)pnext);
++            break;
++        default:
++            /* ignore unknown/unsupported struct */
++            break;
++        }
++        pnext = pnext->pNext;
++    } while (pnext);
++}
++
++/* struct VkVideoDecodeAV1ProfileInfoKHR chain */
++
++static inline void *
++vn_decode_VkVideoDecodeAV1ProfileInfoKHR_pnext_temp(struct vn_cs_decoder *dec)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        vn_cs_decoder_set_fatal(dec);
++    return NULL;
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1ProfileInfoKHR_self_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1ProfileInfoKHR *val)
++{
++    /* skip val->{sType,pNext} */
++    vn_decode_StdVideoAV1Profile(dec, &val->stdProfile);
++    vn_decode_VkBool32(dec, &val->filmGrainSupport);
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1ProfileInfoKHR_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1ProfileInfoKHR *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    if (stype != VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR)
++        vn_cs_decoder_set_fatal(dec);
++
++    val->sType = stype;
++    val->pNext = vn_decode_VkVideoDecodeAV1ProfileInfoKHR_pnext_temp(dec);
++    vn_decode_VkVideoDecodeAV1ProfileInfoKHR_self_temp(dec, val);
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1ProfileInfoKHR_handle_self(VkVideoDecodeAV1ProfileInfoKHR *val)
++{
++    /* skip val->sType */
++    /* skip val->pNext */
++    /* skip val->stdProfile */
++    /* skip val->filmGrainSupport */
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1ProfileInfoKHR_handle(VkVideoDecodeAV1ProfileInfoKHR *val)
++{
++    struct VkBaseOutStructure *pnext = (struct VkBaseOutStructure *)val;
++
++    do {
++        switch ((int32_t)pnext->sType) {
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1ProfileInfoKHR_handle_self((VkVideoDecodeAV1ProfileInfoKHR *)pnext);
+             break;
+         default:
+             /* ignore unknown/unsupported struct */
+@@ -389,6 +448,14 @@
+             vn_decode_VkVideoDecodeH264ProfileInfoKHR_self_temp(dec, (VkVideoDecodeH264ProfileInfoKHR *)pnext);
+         }
+         break;
++    case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR:
++        pnext = vn_cs_decoder_alloc_temp(dec, sizeof(VkVideoDecodeAV1ProfileInfoKHR));
++        if (pnext) {
++            pnext->sType = stype;
++            ((VkVideoDecodeAV1ProfileInfoKHR *)pnext)->pNext = vn_decode_VkVideoProfileInfoKHR_pnext_temp(dec);
++            vn_decode_VkVideoDecodeAV1ProfileInfoKHR_self_temp(dec, (VkVideoDecodeAV1ProfileInfoKHR *)pnext);
++        }
++        break;
+     default:
+         /* unexpected struct */
+         pnext = NULL;
+@@ -448,6 +515,9 @@
+             break;
+         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR:
+             vn_replace_VkVideoDecodeH264ProfileInfoKHR_handle_self((VkVideoDecodeH264ProfileInfoKHR *)pnext);
++            break;
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1ProfileInfoKHR_handle_self((VkVideoDecodeAV1ProfileInfoKHR *)pnext);
+             break;
+         default:
+             /* ignore unknown/unsupported struct */
+--- a/src/venus/venus-protocol/vn_protocol_renderer_transport.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_transport.h
+@@ -492,6 +492,178 @@
+     } while (pnext);
+ }
+
++/* struct StdVideoAV1ColorConfig */
++
++static inline void
++vn_decode_StdVideoAV1ColorConfig_temp(struct vn_cs_decoder *dec, StdVideoAV1ColorConfig *val)
++{
++    vn_decode_StdVideoAV1ColorConfigFlags_temp(dec, &val->flags);
++    vn_decode_uint8_t(dec, &val->BitDepth);
++    vn_decode_uint8_t(dec, &val->subsampling_x);
++    vn_decode_uint8_t(dec, &val->subsampling_y);
++    vn_decode_uint8_t(dec, &val->reserved1);
++    vn_decode_StdVideoAV1ColorPrimaries(dec, &val->color_primaries);
++    vn_decode_StdVideoAV1TransferCharacteristics(dec, &val->transfer_characteristics);
++    vn_decode_StdVideoAV1MatrixCoefficients(dec, &val->matrix_coefficients);
++    vn_decode_StdVideoAV1ChromaSamplePosition(dec, &val->chroma_sample_position);
++}
++
++static inline void
++vn_replace_StdVideoAV1ColorConfig_handle(StdVideoAV1ColorConfig *val)
++{
++    vn_replace_StdVideoAV1ColorConfigFlags_handle(&val->flags);
++    /* skip val->BitDepth */
++    /* skip val->subsampling_x */
++    /* skip val->subsampling_y */
++    /* skip val->reserved1 */
++    /* skip val->color_primaries */
++    /* skip val->transfer_characteristics */
++    /* skip val->matrix_coefficients */
++    /* skip val->chroma_sample_position */
++}
++
++/* struct StdVideoAV1TimingInfo */
++
++static inline void
++vn_decode_StdVideoAV1TimingInfo_temp(struct vn_cs_decoder *dec, StdVideoAV1TimingInfo *val)
++{
++    vn_decode_StdVideoAV1TimingInfoFlags_temp(dec, &val->flags);
++    vn_decode_uint32_t(dec, &val->num_units_in_display_tick);
++    vn_decode_uint32_t(dec, &val->time_scale);
++    vn_decode_uint32_t(dec, &val->num_ticks_per_picture_minus_1);
++}
++
++static inline void
++vn_replace_StdVideoAV1TimingInfo_handle(StdVideoAV1TimingInfo *val)
++{
++    vn_replace_StdVideoAV1TimingInfoFlags_handle(&val->flags);
++    /* skip val->num_units_in_display_tick */
++    /* skip val->time_scale */
++    /* skip val->num_ticks_per_picture_minus_1 */
++}
++
++/* struct StdVideoAV1SequenceHeader */
++
++static inline void
++vn_decode_StdVideoAV1SequenceHeader_temp(struct vn_cs_decoder *dec, StdVideoAV1SequenceHeader *val)
++{
++    vn_decode_StdVideoAV1SequenceHeaderFlags_temp(dec, &val->flags);
++    vn_decode_StdVideoAV1Profile(dec, &val->seq_profile);
++    vn_decode_uint8_t(dec, &val->frame_width_bits_minus_1);
++    vn_decode_uint8_t(dec, &val->frame_height_bits_minus_1);
++    vn_decode_uint16_t(dec, &val->max_frame_width_minus_1);
++    vn_decode_uint16_t(dec, &val->max_frame_height_minus_1);
++    vn_decode_uint8_t(dec, &val->delta_frame_id_length_minus_2);
++    vn_decode_uint8_t(dec, &val->additional_frame_id_length_minus_1);
++    vn_decode_uint8_t(dec, &val->order_hint_bits_minus_1);
++    vn_decode_uint8_t(dec, &val->seq_force_integer_mv);
++    vn_decode_uint8_t(dec, &val->seq_force_screen_content_tools);
++    {
++        const size_t array_size = vn_decode_array_size(dec, 5);
++        vn_decode_uint8_t_array(dec, val->reserved1, array_size);
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pColorConfig = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pColorConfig));
++        if (!val->pColorConfig) return;
++        vn_decode_StdVideoAV1ColorConfig_temp(dec, (StdVideoAV1ColorConfig *)val->pColorConfig);
++    } else {
++        val->pColorConfig = NULL;
++    }
++    if (vn_decode_simple_pointer(dec)) {
++        val->pTimingInfo = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pTimingInfo));
++        if (!val->pTimingInfo) return;
++        vn_decode_StdVideoAV1TimingInfo_temp(dec, (StdVideoAV1TimingInfo *)val->pTimingInfo);
++    } else {
++        val->pTimingInfo = NULL;
++    }
++}
++
++static inline void
++vn_replace_StdVideoAV1SequenceHeader_handle(StdVideoAV1SequenceHeader *val)
++{
++    vn_replace_StdVideoAV1SequenceHeaderFlags_handle(&val->flags);
++    /* skip val->seq_profile */
++    /* skip val->frame_width_bits_minus_1 */
++    /* skip val->frame_height_bits_minus_1 */
++    /* skip val->max_frame_width_minus_1 */
++    /* skip val->max_frame_height_minus_1 */
++    /* skip val->delta_frame_id_length_minus_2 */
++    /* skip val->additional_frame_id_length_minus_1 */
++    /* skip val->order_hint_bits_minus_1 */
++    /* skip val->seq_force_integer_mv */
++    /* skip val->seq_force_screen_content_tools */
++    /* skip val->reserved1 */
++    if (val->pColorConfig)
++        vn_replace_StdVideoAV1ColorConfig_handle((StdVideoAV1ColorConfig *)val->pColorConfig);
++    if (val->pTimingInfo)
++        vn_replace_StdVideoAV1TimingInfo_handle((StdVideoAV1TimingInfo *)val->pTimingInfo);
++}
++
++/* struct VkVideoDecodeAV1SessionParametersCreateInfoKHR chain */
++
++static inline void *
++vn_decode_VkVideoDecodeAV1SessionParametersCreateInfoKHR_pnext_temp(struct vn_cs_decoder *dec)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        vn_cs_decoder_set_fatal(dec);
++    return NULL;
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1SessionParametersCreateInfoKHR_self_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1SessionParametersCreateInfoKHR *val)
++{
++    /* skip val->{sType,pNext} */
++    if (vn_decode_simple_pointer(dec)) {
++        val->pStdSequenceHeader = vn_cs_decoder_alloc_temp(dec, sizeof(*val->pStdSequenceHeader));
++        if (!val->pStdSequenceHeader) return;
++        vn_decode_StdVideoAV1SequenceHeader_temp(dec, (StdVideoAV1SequenceHeader *)val->pStdSequenceHeader);
++    } else {
++        val->pStdSequenceHeader = NULL;
++        vn_cs_decoder_set_fatal(dec);
++    }
++}
++
++static inline void
++vn_decode_VkVideoDecodeAV1SessionParametersCreateInfoKHR_temp(struct vn_cs_decoder *dec, VkVideoDecodeAV1SessionParametersCreateInfoKHR *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    if (stype != VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR)
++        vn_cs_decoder_set_fatal(dec);
++
++    val->sType = stype;
++    val->pNext = vn_decode_VkVideoDecodeAV1SessionParametersCreateInfoKHR_pnext_temp(dec);
++    vn_decode_VkVideoDecodeAV1SessionParametersCreateInfoKHR_self_temp(dec, val);
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1SessionParametersCreateInfoKHR_handle_self(VkVideoDecodeAV1SessionParametersCreateInfoKHR *val)
++{
++    /* skip val->sType */
++    /* skip val->pNext */
++    if (val->pStdSequenceHeader)
++        vn_replace_StdVideoAV1SequenceHeader_handle((StdVideoAV1SequenceHeader *)val->pStdSequenceHeader);
++}
++
++static inline void
++vn_replace_VkVideoDecodeAV1SessionParametersCreateInfoKHR_handle(VkVideoDecodeAV1SessionParametersCreateInfoKHR *val)
++{
++    struct VkBaseOutStructure *pnext = (struct VkBaseOutStructure *)val;
++
++    do {
++        switch ((int32_t)pnext->sType) {
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1SessionParametersCreateInfoKHR_handle_self((VkVideoDecodeAV1SessionParametersCreateInfoKHR *)pnext);
++            break;
++        default:
++            /* ignore unknown/unsupported struct */
++            break;
++        }
++        pnext = pnext->pNext;
++    } while (pnext);
++}
++
+ /* struct VkVideoSessionParametersCreateInfoKHR chain */
+
+ static inline void *
+@@ -513,6 +685,14 @@
+             vn_decode_VkVideoDecodeH264SessionParametersCreateInfoKHR_self_temp(dec, (VkVideoDecodeH264SessionParametersCreateInfoKHR *)pnext);
+         }
+         break;
++    case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR:
++        pnext = vn_cs_decoder_alloc_temp(dec, sizeof(VkVideoDecodeAV1SessionParametersCreateInfoKHR));
++        if (pnext) {
++            pnext->sType = stype;
++            ((VkVideoDecodeAV1SessionParametersCreateInfoKHR *)pnext)->pNext = vn_decode_VkVideoSessionParametersCreateInfoKHR_pnext_temp(dec);
++            vn_decode_VkVideoDecodeAV1SessionParametersCreateInfoKHR_self_temp(dec, (VkVideoDecodeAV1SessionParametersCreateInfoKHR *)pnext);
++        }
++        break;
+     default:
+         /* unexpected struct */
+         pnext = NULL;
+@@ -567,6 +747,9 @@
+             break;
+         case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR:
+             vn_replace_VkVideoDecodeH264SessionParametersCreateInfoKHR_handle_self((VkVideoDecodeH264SessionParametersCreateInfoKHR *)pnext);
++            break;
++        case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR:
++            vn_replace_VkVideoDecodeAV1SessionParametersCreateInfoKHR_handle_self((VkVideoDecodeAV1SessionParametersCreateInfoKHR *)pnext);
+             break;
+         default:
+             /* ignore unknown/unsupported struct */
+--- a/src/venus/venus-protocol/vn_protocol_renderer_types.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_types.h
+@@ -367,29 +367,8 @@
+     vn_decode(dec, 4, val, sizeof(*val));
+ }
+
+-/* uint8_t */
+-
+-static inline size_t
+-vn_sizeof_uint8_t(const uint8_t *val)
+-{
+-    assert(sizeof(*val) == 1);
+-    return 4;
+-}
+-
+-static inline void
+-vn_encode_uint8_t(struct vn_cs_encoder *enc, const uint8_t *val)
+-{
+-    vn_encode(enc, 4, val, sizeof(*val));
+-}
+-
+-static inline void
+-vn_decode_uint8_t(struct vn_cs_decoder *dec, uint8_t *val)
+-{
+-    vn_decode(dec, 4, val, sizeof(*val));
+-}
+-
+-static inline void
+-vn_encode_uint8_t_array(struct vn_cs_encoder *enc, const uint8_t *val, uint32_t count)
++static inline void
++vn_encode_int8_t_array(struct vn_cs_encoder *enc, const int8_t *val, uint32_t count)
+ {
+     const size_t size = sizeof(*val) * count;
+     assert(size >= count);
+@@ -397,13 +376,50 @@
+ }
+
+ static inline void
+-vn_decode_uint8_t_array(struct vn_cs_decoder *dec, uint8_t *val, uint32_t count)
++vn_decode_int8_t_array(struct vn_cs_decoder *dec, int8_t *val, uint32_t count)
+ {
+     const size_t size = sizeof(*val) * count;
+     assert(size >= count);
+     vn_decode(dec, (size + 3) & ~3, val, size);
+ }
+
++/* uint8_t */
++
++static inline size_t
++vn_sizeof_uint8_t(const uint8_t *val)
++{
++    assert(sizeof(*val) == 1);
++    return 4;
++}
++
++static inline void
++vn_encode_uint8_t(struct vn_cs_encoder *enc, const uint8_t *val)
++{
++    vn_encode(enc, 4, val, sizeof(*val));
++}
++
++static inline void
++vn_decode_uint8_t(struct vn_cs_decoder *dec, uint8_t *val)
++{
++    vn_decode(dec, 4, val, sizeof(*val));
++}
++
++static inline void
++vn_encode_uint8_t_array(struct vn_cs_encoder *enc, const uint8_t *val, uint32_t count)
++{
++    const size_t size = sizeof(*val) * count;
++    assert(size >= count);
++    vn_encode(enc, (size + 3) & ~3, val, size);
++}
++
++static inline void
++vn_decode_uint8_t_array(struct vn_cs_decoder *dec, uint8_t *val, uint32_t count)
++{
++    const size_t size = sizeof(*val) * count;
++    assert(size >= count);
++    vn_decode(dec, (size + 3) & ~3, val, size);
++}
++
+ /* uint16_t */
+
+ static inline size_t
+@@ -423,6 +439,22 @@
+ vn_decode_uint16_t(struct vn_cs_decoder *dec, uint16_t *val)
+ {
+     vn_decode(dec, 4, val, sizeof(*val));
++}
++
++static inline void
++vn_encode_uint16_t_array(struct vn_cs_encoder *enc, const uint16_t *val, uint32_t count)
++{
++    const size_t size = sizeof(*val) * count;
++    assert(size >= count);
++    vn_encode(enc, (size + 3) & ~3, val, size);
++}
++
++static inline void
++vn_decode_uint16_t_array(struct vn_cs_decoder *dec, uint16_t *val, uint32_t count)
++{
++    const size_t size = sizeof(*val) * count;
++    assert(size >= count);
++    vn_decode(dec, (size + 3) & ~3, val, size);
+ }
+
+ /* typedef uint32_t VkSampleMask */
+@@ -4173,6 +4205,8 @@
+
+ VN_H264_DEFINE_SCALING_LISTS_SERIALIZERS()
+
++#include "vn_protocol_video_av1.h"
++
+
+ #pragma GCC diagnostic pop
+
+--- /dev/null
++++ b/src/venus/venus-protocol/vn_protocol_video_av1.h
+@@ -0,0 +1,367 @@
++/* SPDX-License-Identifier: Apache-2.0 OR MIT */
++#ifndef VN_PROTOCOL_VIDEO_AV1_H
++#define VN_PROTOCOL_VIDEO_AV1_H
++#include "vk_video/vulkan_video_codec_av1std.h"
++#include "vk_video/vulkan_video_codec_av1std_decode.h"
++/* The H264 helpers only provide the generic typed scalar wrappers. */
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1Profile)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1Level)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1FrameType)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1ReferenceName)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1InterpolationFilter)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1TxMode)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1FrameRestorationType)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1ColorPrimaries)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1TransferCharacteristics)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1MatrixCoefficients)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1ChromaSamplePosition)
++static inline uint32_t vn_pack_StdVideoAV1ColorConfigFlags(const StdVideoAV1ColorConfigFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->mono_chrome << 0;
++   word |= (uint32_t)f->color_range << 1;
++   word |= (uint32_t)f->separate_uv_delta_q << 2;
++   word |= (uint32_t)f->color_description_present_flag << 3;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1ColorConfigFlags(uint32_t word, StdVideoAV1ColorConfigFlags *f)
++{
++   *f = (StdVideoAV1ColorConfigFlags){0};
++   if (word & ~0x0000000fu) return false;
++   f->mono_chrome = (word >> 0) & 1u;
++   f->color_range = (word >> 1) & 1u;
++   f->separate_uv_delta_q = (word >> 2) & 1u;
++   f->color_description_present_flag = (word >> 3) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1ColorConfigFlags)
++static inline uint32_t vn_pack_StdVideoAV1TimingInfoFlags(const StdVideoAV1TimingInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->equal_picture_interval << 0;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1TimingInfoFlags(uint32_t word, StdVideoAV1TimingInfoFlags *f)
++{
++   *f = (StdVideoAV1TimingInfoFlags){0};
++   if (word & ~0x00000001u) return false;
++   f->equal_picture_interval = (word >> 0) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1TimingInfoFlags)
++static inline uint32_t vn_pack_StdVideoAV1LoopFilterFlags(const StdVideoAV1LoopFilterFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->loop_filter_delta_enabled << 0;
++   word |= (uint32_t)f->loop_filter_delta_update << 1;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1LoopFilterFlags(uint32_t word, StdVideoAV1LoopFilterFlags *f)
++{
++   *f = (StdVideoAV1LoopFilterFlags){0};
++   if (word & ~0x00000003u) return false;
++   f->loop_filter_delta_enabled = (word >> 0) & 1u;
++   f->loop_filter_delta_update = (word >> 1) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1LoopFilterFlags)
++static inline uint32_t vn_pack_StdVideoAV1QuantizationFlags(const StdVideoAV1QuantizationFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->using_qmatrix << 0;
++   word |= (uint32_t)f->diff_uv_delta << 1;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1QuantizationFlags(uint32_t word, StdVideoAV1QuantizationFlags *f)
++{
++   *f = (StdVideoAV1QuantizationFlags){0};
++   if (word & ~0x00000003u) return false;
++   f->using_qmatrix = (word >> 0) & 1u;
++   f->diff_uv_delta = (word >> 1) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1QuantizationFlags)
++/* StdVideoAV1Segmentation, fixed element counts */
++static inline size_t vn_sizeof_StdVideoAV1Segmentation(const StdVideoAV1Segmentation *v)
++{
++   (void)v;
++   return 4u * (8 + 8 * 8);
++}
++static inline void vn_encode_StdVideoAV1Segmentation(struct vn_cs_encoder *enc, const StdVideoAV1Segmentation *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      const int32_t value = (int32_t)v->FeatureEnabled[i];
++      vn_encode_int32_t(enc, &value);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 8; ++j) {
++         const int32_t value = (int32_t)v->FeatureData[i][j];
++         vn_encode_int32_t(enc, &value);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1Segmentation(struct vn_cs_decoder *dec, StdVideoAV1Segmentation *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->FeatureEnabled[i] = (uint8_t)value;
++      if ((int32_t)v->FeatureEnabled[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 8; ++j) {
++         int32_t value = 0;
++         vn_decode_int32_t(dec, &value);
++         v->FeatureData[i][j] = (int16_t)value;
++         if ((int32_t)v->FeatureData[i][j] != value) vn_cs_decoder_set_fatal(dec);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1Segmentation_temp(struct vn_cs_decoder *dec, StdVideoAV1Segmentation *v)
++{ vn_decode_StdVideoAV1Segmentation(dec, v); }
++static inline void vn_replace_StdVideoAV1Segmentation_handle(StdVideoAV1Segmentation *v) { (void)v; }
++static inline uint32_t vn_pack_StdVideoAV1TileInfoFlags(const StdVideoAV1TileInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->uniform_tile_spacing_flag << 0;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1TileInfoFlags(uint32_t word, StdVideoAV1TileInfoFlags *f)
++{
++   *f = (StdVideoAV1TileInfoFlags){0};
++   if (word & ~0x00000001u) return false;
++   f->uniform_tile_spacing_flag = (word >> 0) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1TileInfoFlags)
++/* StdVideoAV1LoopRestoration, fixed element counts */
++static inline size_t vn_sizeof_StdVideoAV1LoopRestoration(const StdVideoAV1LoopRestoration *v)
++{
++   (void)v;
++   return 4u * (3 + 3);
++}
++static inline void vn_encode_StdVideoAV1LoopRestoration(struct vn_cs_encoder *enc, const StdVideoAV1LoopRestoration *v)
++{
++   for (unsigned i = 0; i < 3; ++i) {
++      const int32_t value = (int32_t)v->FrameRestorationType[i];
++      vn_encode_int32_t(enc, &value);
++   }
++   for (unsigned i = 0; i < 3; ++i) {
++      const int32_t value = (int32_t)v->LoopRestorationSize[i];
++      vn_encode_int32_t(enc, &value);
++   }
++}
++static inline void vn_decode_StdVideoAV1LoopRestoration(struct vn_cs_decoder *dec, StdVideoAV1LoopRestoration *v)
++{
++   for (unsigned i = 0; i < 3; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->FrameRestorationType[i] = (StdVideoAV1FrameRestorationType)value;
++      if ((int32_t)v->FrameRestorationType[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++   for (unsigned i = 0; i < 3; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->LoopRestorationSize[i] = (uint16_t)value;
++      if ((int32_t)v->LoopRestorationSize[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++}
++static inline void vn_decode_StdVideoAV1LoopRestoration_temp(struct vn_cs_decoder *dec, StdVideoAV1LoopRestoration *v)
++{ vn_decode_StdVideoAV1LoopRestoration(dec, v); }
++static inline void vn_replace_StdVideoAV1LoopRestoration_handle(StdVideoAV1LoopRestoration *v) { (void)v; }
++/* StdVideoAV1GlobalMotion, fixed element counts */
++static inline size_t vn_sizeof_StdVideoAV1GlobalMotion(const StdVideoAV1GlobalMotion *v)
++{
++   (void)v;
++   return 4u * (8 + 8 * 6);
++}
++static inline void vn_encode_StdVideoAV1GlobalMotion(struct vn_cs_encoder *enc, const StdVideoAV1GlobalMotion *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      const int32_t value = (int32_t)v->GmType[i];
++      vn_encode_int32_t(enc, &value);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 6; ++j) {
++         const int32_t value = (int32_t)v->gm_params[i][j];
++         vn_encode_int32_t(enc, &value);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1GlobalMotion(struct vn_cs_decoder *dec, StdVideoAV1GlobalMotion *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->GmType[i] = (uint8_t)value;
++      if ((int32_t)v->GmType[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 6; ++j) {
++         int32_t value = 0;
++         vn_decode_int32_t(dec, &value);
++         v->gm_params[i][j] = (int32_t)value;
++         if ((int32_t)v->gm_params[i][j] != value) vn_cs_decoder_set_fatal(dec);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1GlobalMotion_temp(struct vn_cs_decoder *dec, StdVideoAV1GlobalMotion *v)
++{ vn_decode_StdVideoAV1GlobalMotion(dec, v); }
++static inline void vn_replace_StdVideoAV1GlobalMotion_handle(StdVideoAV1GlobalMotion *v) { (void)v; }
++static inline uint32_t vn_pack_StdVideoAV1FilmGrainFlags(const StdVideoAV1FilmGrainFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->chroma_scaling_from_luma << 0;
++   word |= (uint32_t)f->overlap_flag << 1;
++   word |= (uint32_t)f->clip_to_restricted_range << 2;
++   word |= (uint32_t)f->update_grain << 3;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1FilmGrainFlags(uint32_t word, StdVideoAV1FilmGrainFlags *f)
++{
++   *f = (StdVideoAV1FilmGrainFlags){0};
++   if (word & ~0x0000000fu) return false;
++   f->chroma_scaling_from_luma = (word >> 0) & 1u;
++   f->overlap_flag = (word >> 1) & 1u;
++   f->clip_to_restricted_range = (word >> 2) & 1u;
++   f->update_grain = (word >> 3) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1FilmGrainFlags)
++static inline uint32_t vn_pack_StdVideoAV1SequenceHeaderFlags(const StdVideoAV1SequenceHeaderFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->still_picture << 0;
++   word |= (uint32_t)f->reduced_still_picture_header << 1;
++   word |= (uint32_t)f->use_128x128_superblock << 2;
++   word |= (uint32_t)f->enable_filter_intra << 3;
++   word |= (uint32_t)f->enable_intra_edge_filter << 4;
++   word |= (uint32_t)f->enable_interintra_compound << 5;
++   word |= (uint32_t)f->enable_masked_compound << 6;
++   word |= (uint32_t)f->enable_warped_motion << 7;
++   word |= (uint32_t)f->enable_dual_filter << 8;
++   word |= (uint32_t)f->enable_order_hint << 9;
++   word |= (uint32_t)f->enable_jnt_comp << 10;
++   word |= (uint32_t)f->enable_ref_frame_mvs << 11;
++   word |= (uint32_t)f->frame_id_numbers_present_flag << 12;
++   word |= (uint32_t)f->enable_superres << 13;
++   word |= (uint32_t)f->enable_cdef << 14;
++   word |= (uint32_t)f->enable_restoration << 15;
++   word |= (uint32_t)f->film_grain_params_present << 16;
++   word |= (uint32_t)f->timing_info_present_flag << 17;
++   word |= (uint32_t)f->initial_display_delay_present_flag << 18;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1SequenceHeaderFlags(uint32_t word, StdVideoAV1SequenceHeaderFlags *f)
++{
++   *f = (StdVideoAV1SequenceHeaderFlags){0};
++   if (word & ~0x0007ffffu) return false;
++   f->still_picture = (word >> 0) & 1u;
++   f->reduced_still_picture_header = (word >> 1) & 1u;
++   f->use_128x128_superblock = (word >> 2) & 1u;
++   f->enable_filter_intra = (word >> 3) & 1u;
++   f->enable_intra_edge_filter = (word >> 4) & 1u;
++   f->enable_interintra_compound = (word >> 5) & 1u;
++   f->enable_masked_compound = (word >> 6) & 1u;
++   f->enable_warped_motion = (word >> 7) & 1u;
++   f->enable_dual_filter = (word >> 8) & 1u;
++   f->enable_order_hint = (word >> 9) & 1u;
++   f->enable_jnt_comp = (word >> 10) & 1u;
++   f->enable_ref_frame_mvs = (word >> 11) & 1u;
++   f->frame_id_numbers_present_flag = (word >> 12) & 1u;
++   f->enable_superres = (word >> 13) & 1u;
++   f->enable_cdef = (word >> 14) & 1u;
++   f->enable_restoration = (word >> 15) & 1u;
++   f->film_grain_params_present = (word >> 16) & 1u;
++   f->timing_info_present_flag = (word >> 17) & 1u;
++   f->initial_display_delay_present_flag = (word >> 18) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1SequenceHeaderFlags)
++static inline uint32_t vn_pack_StdVideoDecodeAV1PictureInfoFlags(const StdVideoDecodeAV1PictureInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->error_resilient_mode << 0;
++   word |= (uint32_t)f->disable_cdf_update << 1;
++   word |= (uint32_t)f->use_superres << 2;
++   word |= (uint32_t)f->render_and_frame_size_different << 3;
++   word |= (uint32_t)f->allow_screen_content_tools << 4;
++   word |= (uint32_t)f->is_filter_switchable << 5;
++   word |= (uint32_t)f->force_integer_mv << 6;
++   word |= (uint32_t)f->frame_size_override_flag << 7;
++   word |= (uint32_t)f->buffer_removal_time_present_flag << 8;
++   word |= (uint32_t)f->allow_intrabc << 9;
++   word |= (uint32_t)f->frame_refs_short_signaling << 10;
++   word |= (uint32_t)f->allow_high_precision_mv << 11;
++   word |= (uint32_t)f->is_motion_mode_switchable << 12;
++   word |= (uint32_t)f->use_ref_frame_mvs << 13;
++   word |= (uint32_t)f->disable_frame_end_update_cdf << 14;
++   word |= (uint32_t)f->allow_warped_motion << 15;
++   word |= (uint32_t)f->reduced_tx_set << 16;
++   word |= (uint32_t)f->reference_select << 17;
++   word |= (uint32_t)f->skip_mode_present << 18;
++   word |= (uint32_t)f->delta_q_present << 19;
++   word |= (uint32_t)f->delta_lf_present << 20;
++   word |= (uint32_t)f->delta_lf_multi << 21;
++   word |= (uint32_t)f->segmentation_enabled << 22;
++   word |= (uint32_t)f->segmentation_update_map << 23;
++   word |= (uint32_t)f->segmentation_temporal_update << 24;
++   word |= (uint32_t)f->segmentation_update_data << 25;
++   word |= (uint32_t)f->UsesLr << 26;
++   word |= (uint32_t)f->usesChromaLr << 27;
++   word |= (uint32_t)f->apply_grain << 28;
++   return word;
++}
++static inline bool vn_unpack_StdVideoDecodeAV1PictureInfoFlags(uint32_t word, StdVideoDecodeAV1PictureInfoFlags *f)
++{
++   *f = (StdVideoDecodeAV1PictureInfoFlags){0};
++   if (word & ~0x1fffffffu) return false;
++   f->error_resilient_mode = (word >> 0) & 1u;
++   f->disable_cdf_update = (word >> 1) & 1u;
++   f->use_superres = (word >> 2) & 1u;
++   f->render_and_frame_size_different = (word >> 3) & 1u;
++   f->allow_screen_content_tools = (word >> 4) & 1u;
++   f->is_filter_switchable = (word >> 5) & 1u;
++   f->force_integer_mv = (word >> 6) & 1u;
++   f->frame_size_override_flag = (word >> 7) & 1u;
++   f->buffer_removal_time_present_flag = (word >> 8) & 1u;
++   f->allow_intrabc = (word >> 9) & 1u;
++   f->frame_refs_short_signaling = (word >> 10) & 1u;
++   f->allow_high_precision_mv = (word >> 11) & 1u;
++   f->is_motion_mode_switchable = (word >> 12) & 1u;
++   f->use_ref_frame_mvs = (word >> 13) & 1u;
++   f->disable_frame_end_update_cdf = (word >> 14) & 1u;
++   f->allow_warped_motion = (word >> 15) & 1u;
++   f->reduced_tx_set = (word >> 16) & 1u;
++   f->reference_select = (word >> 17) & 1u;
++   f->skip_mode_present = (word >> 18) & 1u;
++   f->delta_q_present = (word >> 19) & 1u;
++   f->delta_lf_present = (word >> 20) & 1u;
++   f->delta_lf_multi = (word >> 21) & 1u;
++   f->segmentation_enabled = (word >> 22) & 1u;
++   f->segmentation_update_map = (word >> 23) & 1u;
++   f->segmentation_temporal_update = (word >> 24) & 1u;
++   f->segmentation_update_data = (word >> 25) & 1u;
++   f->UsesLr = (word >> 26) & 1u;
++   f->usesChromaLr = (word >> 27) & 1u;
++   f->apply_grain = (word >> 28) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoDecodeAV1PictureInfoFlags)
++static inline uint32_t vn_pack_StdVideoDecodeAV1ReferenceInfoFlags(const StdVideoDecodeAV1ReferenceInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->disable_frame_end_update_cdf << 0;
++   word |= (uint32_t)f->segmentation_enabled << 1;
++   return word;
++}
++static inline bool vn_unpack_StdVideoDecodeAV1ReferenceInfoFlags(uint32_t word, StdVideoDecodeAV1ReferenceInfoFlags *f)
++{
++   *f = (StdVideoDecodeAV1ReferenceInfoFlags){0};
++   if (word & ~0x00000003u) return false;
++   f->disable_frame_end_update_cdf = (word >> 0) & 1u;
++   f->segmentation_enabled = (word >> 1) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoDecodeAV1ReferenceInfoFlags)
++#endif
+--- a/src/venus/vkr_common.c
++++ b/src/venus/vkr_common.c
+@@ -146,6 +146,7 @@
+    .KHR_video_queue = true,
+    .KHR_video_decode_queue = true,
+    .KHR_video_decode_h264 = true,
++   .KHR_video_decode_av1 = true,
+    .KHR_workgroup_memory_explicit_layout = true,
+    /* EXT extensions */
+    .EXT_attachment_feedback_loop_dynamic_state = true,
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -66,6 +66,7 @@
+          "VK_KHR_video_queue",
+          "VK_KHR_video_decode_queue",
+          "VK_KHR_video_decode_h264",
++         "VK_KHR_video_decode_av1",
+       };
+       for (int32_t i = 0; i < (int32_t)_vn_info_extension_count; i++) {
+          const struct vn_info_extension *ext = vn_info_extension_get(i);
+--- a/src/venus/vkr_video.c
++++ b/src/venus/vkr_video.c
+@@ -313,6 +313,35 @@
+       return;
+    }
+
++   /* The decoded pNext nodes belong to this dispatch. A short-lived
++    * pColorConfig produced deterministic UV mismatches on NVIDIA 565.57.01
++    * even though every transmitted AV1 field matched. Keep the sequence
++    * subtree alive until vkDestroyVideoSessionParametersKHR. Do not rely
++    * on the order of extension structures or on a global cache. */
++   for (VkBaseOutStructure *ext = (VkBaseOutStructure *)args->pCreateInfo->pNext;
++        ext; ext = ext->pNext) {
++      if (ext->sType != VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR)
++         continue;
++      VkVideoDecodeAV1SessionParametersCreateInfoKHR *av1 =
++         (VkVideoDecodeAV1SessionParametersCreateInfoKHR *)ext;
++      if (!av1->pStdSequenceHeader) {
++         free(params);
++         vkr_context_set_fatal(ctx);
++         return;
++      }
++      params->av1_sequence = *av1->pStdSequenceHeader;
++      if (params->av1_sequence.pColorConfig) {
++         params->av1_color = *params->av1_sequence.pColorConfig;
++         params->av1_sequence.pColorConfig = &params->av1_color;
++      }
++      if (params->av1_sequence.pTimingInfo) {
++         params->av1_timing = *params->av1_sequence.pTimingInfo;
++         params->av1_sequence.pTimingInfo = &params->av1_timing;
++      }
++      av1->pStdSequenceHeader = &params->av1_sequence;
++      break;
++   }
++
+    vn_replace_vkCreateVideoSessionParametersKHR_args_handle(args);
+    args->ret = vk->CreateVideoSessionParametersKHR(
+       args->device, args->pCreateInfo, NULL,
+--- a/src/venus/vkr_video.h
++++ b/src/venus/vkr_video.h
+@@ -72,6 +72,12 @@
+     * would reject a conformant client whose counter advances by more.
+     */
+    uint32_t update_sequence_count;
++
++   /* Keep the AV1 sequence and both optional children with the Vulkan
++    * parameters object, not in the command decoder's temporary pool. */
++   StdVideoAV1SequenceHeader av1_sequence;
++   StdVideoAV1ColorConfig av1_color;
++   StdVideoAV1TimingInfo av1_timing;
+ };
+ VKR_DEFINE_OBJECT_CAST(video_session_parameters,
+                        VK_OBJECT_TYPE_VIDEO_SESSION_PARAMETERS_KHR,
+--- a/src/venus/vkr_video_scrub.h
++++ b/src/venus/vkr_video_scrub.h
+@@ -94,7 +94,8 @@
+              */
+             ((VkQueueFamilyVideoPropertiesKHR *)pnext)->videoCodecOperations &=
+                (VkVideoCodecOperationFlagsKHR)
+-                  VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
++                  (VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR |
++                   VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR);
+             break;
+          case VK_STRUCTURE_TYPE_QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR:
+             ((VkQueueFamilyQueryResultStatusPropertiesKHR *)pnext)

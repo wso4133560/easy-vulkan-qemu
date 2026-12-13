@@ -2,7 +2,11 @@
 
 这个目录把设备预热、解码会话、帧输出和客体纹理准备分开。只编译通用部分不需要 Qt、显卡或 Windows。根工程的 `EASY_VULKAN_QEMU_BUILD_VIDEO` 默认为 `OFF`，启用后仍须按平台选择后端。工作台不会自动启动服务或安装驱动。
 
-## 数据路径
+## D3D11 与 Venus Vulkan Video
+
+新增可选的 [Windows D3D11 AV1 解码入口](guest/venus/README.md)和[两端运行库补丁](../patches/venus_video/README.md)。实验驱动可按进程选择 Venus 或自动回退，默认仍使用 IV42。新路径已通过样片逐帧校验，当前仍会读回并重新上传 NV12，播放丢帧需单独衡量。
+
+## IV42 数据路径
 
 ```text
 Windows 客体                                           Ubuntu 宿主

@@ -1,0 +1,89 @@
+{
+  "mesa": {
+    "commit": "848ed88cbbfa14438185a504f2a09c4eb66d5bb2",
+    "upstream": "https://github.com/vicondoa/mesa-venus-vulkan-video.git",
+    "files": {
+      "src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h": "2991ad4b0958e851870e02d7846e05909d78243caf8e51330f7b2c4db3b88a6b",
+      "src/virtio/venus-protocol/vn_protocol_driver_device.h": "9502bc5a2fdfc94bb3acc7f9211ce22b81e10ed7c3ab372c58883878bf29978b",
+      "src/virtio/venus-protocol/vn_protocol_driver_info.h": "166526c9f9e1af7ec02d0c8139165447c31c7981d722af4a5ea3760aece2035b",
+      "src/virtio/venus-protocol/vn_protocol_driver_query_pool.h": "c337c02aa2ec882e3db212b92a938f0a26af3072c4de3a21afadaca5009556e2",
+      "src/virtio/venus-protocol/vn_protocol_driver_structs.h": "b9722e46810597b64ed2a39f48b6b2bb24590fd7ffc31de8f606d963a635502f",
+      "src/virtio/venus-protocol/vn_protocol_driver_transport.h": "f9c50c8dc3db192c20fd2632f25c2837b971cc023bc72404df3fd3565639f54c",
+      "src/virtio/venus-protocol/vn_protocol_driver_types.h": "4330280365c2bf46142e9fc0f7d8736838b50acc14305a70b2fd5de015415090",
+      "src/virtio/venus-protocol/vn_protocol_video_av1.h": "68a4c6b79062b89f96d6e50bf5b599f558822e4397a81b3f35d78209cbfa8473",
+      "src/virtio/vulkan/vn_physical_device.c": "e362d89dda242134b8158c335276cbc79dd38a50c331b3533e24a93b20e1cd1c"
+    }
+  },
+  "virgl": {
+    "commit": "add87c05362359bf4d82067f2e9e37cd8705dc63",
+    "upstream": "https://github.com/vicondoa/virglrenderer-venus-vulkan-video.git",
+    "files": {
+      "src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h": "76f5bde2202533ddab79f86307921adeb145ae482777a32b9728786d05391bf7",
+      "src/venus/venus-protocol/vn_protocol_renderer_device.h": "a194e82c40486de961ef7bfb2e1ebea028f7308225d49acdf0dd8e1cfe69619d",
+      "src/venus/venus-protocol/vn_protocol_renderer_info.h": "ea962434bd3b4ae31b98911e86dc075342efa776ac84727300d6ce6f31296311",
+      "src/venus/venus-protocol/vn_protocol_renderer_query_pool.h": "dcf8224860e36c04b49db56414a9eda78d8adafaec904c38d1e76723627d96ff",
+      "src/venus/venus-protocol/vn_protocol_renderer_structs.h": "1affdec28812ccc70fbc4c9c9390ea76e96d5b38022643bc4c47c99310ecff18",
+      "src/venus/venus-protocol/vn_protocol_renderer_transport.h": "53668c16c69e9cc5be7920d544858ba837801f9fe01456d8bf9ff8965726dcf7",
+      "src/venus/venus-protocol/vn_protocol_renderer_types.h": "4178df6324c9f06c6e753fd51f07c1f371ff676e4b3581e1de108542c7ea21ca",
+      "src/venus/venus-protocol/vn_protocol_video_av1.h": "68a4c6b79062b89f96d6e50bf5b599f558822e4397a81b3f35d78209cbfa8473",
+      "src/venus/vkr_common.c": "7bb437f5813ac4c21d8aa56755e45a50f8ebb8a0f521482d449501d17249ad47",
+      "src/venus/vkr_renderer.c": "b3a2aff2cdd10173b1d23e8727086dfcfeeead23e8eaea2c37c369de9552adf7",
+      "src/venus/vkr_video.c": "560b27c56d55a1811803e3c2a1a9a43876988aff70475fcd93cd58c13770f400",
+      "src/venus/vkr_video.h": "6383c40aaa363b4a462a3f06a3fa35164aab32f62f2cde935c0576b26a8fd968",
+      "src/venus/vkr_video_scrub.h": "791941672db3f677d02fcf2e97092df11db62b100ca6fcceedf3c2737ea7f7ba"
+    }
+  },
+  "proto": {
+    "commit": "f81cb9634ffac0527bc6cef1dc483e0e2a666438",
+    "upstream": "https://github.com/vicondoa/venus-protocol-vulkan-video.git",
+    "files": {
+      "include/vn_protocol_video_av1.h": "68a4c6b79062b89f96d6e50bf5b599f558822e4397a81b3f35d78209cbfa8473",
+      "meson.build": "162d028e33044e8c5c5758e8a4e098340bcb58552c77e53d181413586b20d9d0",
+      "templates/types_custom.h": "0a72cc8bba72ce53404b45bed243be2faa4195f4b5a509767908ab6a825753d5",
+      "vkxml.py": "618ff2cbd9b9fa0d5be3ef07d1ae9ae6f8d95d28548db7dead381ff673ef4ecd",
+      "vn_protocol.py": "86bd5578f8b2c6928165e37b15b6b696fd8e3f13b32b33f6647a796c6a2396d3",
+      "xmls/VK_VIDEO_std_av1.xml": "e3b1a242eca822dcb30f8aaf0c858a10a58bbd9d7adcbb4b3234d699a2ea81b6"
+    }
+  },
+  "windows": {
+    "commit": "68b837cda82b83e4778f60dc40b471b0545ea9c3",
+    "upstream": "https://github.com/utmapp/mesa",
+    "archive_sha256": "4b6fdef9e97903842940d8190856af1583e21cc0843a5f9957cdc34010357f7f",
+    "files": {
+      "src/virtio/venus-protocol/vn_protocol_driver.h": "697c652129bd9cd24f03b6dfc1b4af78e0f2b4b5dca65b7353574a87aa975978",
+      "src/virtio/venus-protocol/vn_protocol_driver_buffer.h": "ed32f270ece11b3747c649158bf589c423599f8e3778015d5bd8d7187d789052",
+      "src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h": "2991ad4b0958e851870e02d7846e05909d78243caf8e51330f7b2c4db3b88a6b",
+      "src/virtio/venus-protocol/vn_protocol_driver_defines.h": "4c8b1f1f785fe04ceb5ef86e5b1f230c931855e1521f4d5f3e8a0e990f5f6f26",
+      "src/virtio/venus-protocol/vn_protocol_driver_device.h": "9502bc5a2fdfc94bb3acc7f9211ce22b81e10ed7c3ab372c58883878bf29978b",
+      "src/virtio/venus-protocol/vn_protocol_driver_handles.h": "ec669a1a7e00bf18116daec77e5e1dff6ad599de4cfefb1bde38c302175daaee",
+      "src/virtio/venus-protocol/vn_protocol_driver_image.h": "7a25ce42d9111663a35bbebf9a5bbbe40a6097aaaf76dae4170e6cd9ef74f3c5",
+      "src/virtio/venus-protocol/vn_protocol_driver_info.h": "166526c9f9e1af7ec02d0c8139165447c31c7981d722af4a5ea3760aece2035b",
+      "src/virtio/venus-protocol/vn_protocol_driver_query_pool.h": "c337c02aa2ec882e3db212b92a938f0a26af3072c4de3a21afadaca5009556e2",
+      "src/virtio/venus-protocol/vn_protocol_driver_structs.h": "b9722e46810597b64ed2a39f48b6b2bb24590fd7ffc31de8f606d963a635502f",
+      "src/virtio/venus-protocol/vn_protocol_driver_transport.h": "f9c50c8dc3db192c20fd2632f25c2837b971cc023bc72404df3fd3565639f54c",
+      "src/virtio/venus-protocol/vn_protocol_driver_types.h": "4330280365c2bf46142e9fc0f7d8736838b50acc14305a70b2fd5de015415090",
+      "src/virtio/venus-protocol/vn_protocol_video_av1.h": "68a4c6b79062b89f96d6e50bf5b599f558822e4397a81b3f35d78209cbfa8473",
+      "src/virtio/venus-protocol/vn_protocol_video_h264_flags.h": "eefb958cbf3eb751917bfaaabdba267e9853e38706c0385c72327d36669aa0c0",
+      "src/virtio/virtio-gpu/wddm_hw.h": "b1e1bd8bb8961121dc899a8a65a8e9ba98f0cfdf4981f7156b3904d42fe08b76",
+      "src/virtio/vulkan/meson.build": "39fc05d7895734409417f8f56dea61869634894a2d1e3833131935453f51b661",
+      "src/virtio/vulkan/vn_command_buffer.c": "2e2cfce91c43b30853c5ae80ad1a1a2aa80bcef9805ed78f9df0c97799a9c312",
+      "src/virtio/vulkan/vn_common.c": "6daec52952ca486e4e3a46ef2d9638809d74e0398b6309fd88f14384c00720c6",
+      "src/virtio/vulkan/vn_common.h": "2d81adf1a715f5650bf233c0b27f497887249736b9ff9b5270a2339476868d65",
+      "src/virtio/vulkan/vn_device_memory.c": "9e42ddd04960ed4391937324d86ef5d503622560191aa602bc4a9dd45e16e452",
+      "src/virtio/vulkan/vn_image.c": "9e1d4eecdb1330f55c2b6af0b3d3f9ede3ba5b01654ee701ba89fb0839a50015",
+      "src/virtio/vulkan/vn_image.h": "8033446fa731974e6e0dd9f656d46eb6cd07097d2c76f8321c2c5466ef761903",
+      "src/virtio/vulkan/vn_physical_device.c": "8b3cfb74eb1a0e04200e8e7341e4a0f7a07b28b0d0a2c5fd9020a451eb89b820",
+      "src/virtio/vulkan/vn_physical_device.h": "158c34e740f186f3f246b47ba3c80dab228b0838ab47a2106e2107b692496a9e",
+      "src/virtio/vulkan/vn_query_pool.c": "a837e56309600d2c5570e8323f9321c5663dc8b743658349731c8a4a2783d406",
+      "src/virtio/vulkan/vn_queue.c": "e62be1bfc2ba86e232604235b59cc9a547444478e5a67e1ed1c05cdd98c7e5e7",
+      "src/virtio/vulkan/vn_renderer.h": "3e8e40448860be0a3380db690c3a272635db42ba4858bf4b4a838c642d09e637",
+      "src/virtio/vulkan/vn_renderer_virtgpu_win32.c": "36fead968e54eb742db929bc6c6df4a86ffccd4aa0b2697d88fd6341caa66a71",
+      "src/virtio/vulkan/vn_ring.c": "7453034f7beede0087a7a8e4b640a6b69103cf316ae2677097fb01cc9876399b",
+      "src/virtio/vulkan/vn_video.c": "336bc108f5a08bc4995fea48184af8236558fcc3695206bff60880ea241f1310",
+      "src/virtio/vulkan/vn_video.h": "031f491c32e8e54add516f0cd6795ef2f74b3c5099c4c347bd4d57da3959124a",
+      "src/virtio/vulkan/vn_wsi.c": "8c289668f593586cdd2eb045a88f7bc0e476768dbb3dda470a9032093e4994da",
+      "src/vulkan/wsi/wsi_common.c": "647e9c52bcf8152511d57a9e6632cd6895ec700cbaa87721a7ede5e75ef565ab",
+      "src/vulkan/wsi/wsi_common_win32.cpp": "6414af32172c11c2559f7f43490246229716bff7b72ae671dfa932782642912b"
+    }
+  }
+}

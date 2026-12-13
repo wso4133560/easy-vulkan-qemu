@@ -1,0 +1,653 @@
+--- /dev/null
++++ b/include/vn_protocol_video_av1.h
+@@ -0,0 +1,367 @@
++/* SPDX-License-Identifier: Apache-2.0 OR MIT */
++#ifndef VN_PROTOCOL_VIDEO_AV1_H
++#define VN_PROTOCOL_VIDEO_AV1_H
++#include "vk_video/vulkan_video_codec_av1std.h"
++#include "vk_video/vulkan_video_codec_av1std_decode.h"
++/* The H264 helpers only provide the generic typed scalar wrappers. */
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1Profile)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1Level)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1FrameType)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1ReferenceName)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1InterpolationFilter)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1TxMode)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1FrameRestorationType)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1ColorPrimaries)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1TransferCharacteristics)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1MatrixCoefficients)
++VN_H264_DEFINE_ENUM_SERIALIZERS(StdVideoAV1ChromaSamplePosition)
++static inline uint32_t vn_pack_StdVideoAV1ColorConfigFlags(const StdVideoAV1ColorConfigFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->mono_chrome << 0;
++   word |= (uint32_t)f->color_range << 1;
++   word |= (uint32_t)f->separate_uv_delta_q << 2;
++   word |= (uint32_t)f->color_description_present_flag << 3;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1ColorConfigFlags(uint32_t word, StdVideoAV1ColorConfigFlags *f)
++{
++   *f = (StdVideoAV1ColorConfigFlags){0};
++   if (word & ~0x0000000fu) return false;
++   f->mono_chrome = (word >> 0) & 1u;
++   f->color_range = (word >> 1) & 1u;
++   f->separate_uv_delta_q = (word >> 2) & 1u;
++   f->color_description_present_flag = (word >> 3) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1ColorConfigFlags)
++static inline uint32_t vn_pack_StdVideoAV1TimingInfoFlags(const StdVideoAV1TimingInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->equal_picture_interval << 0;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1TimingInfoFlags(uint32_t word, StdVideoAV1TimingInfoFlags *f)
++{
++   *f = (StdVideoAV1TimingInfoFlags){0};
++   if (word & ~0x00000001u) return false;
++   f->equal_picture_interval = (word >> 0) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1TimingInfoFlags)
++static inline uint32_t vn_pack_StdVideoAV1LoopFilterFlags(const StdVideoAV1LoopFilterFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->loop_filter_delta_enabled << 0;
++   word |= (uint32_t)f->loop_filter_delta_update << 1;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1LoopFilterFlags(uint32_t word, StdVideoAV1LoopFilterFlags *f)
++{
++   *f = (StdVideoAV1LoopFilterFlags){0};
++   if (word & ~0x00000003u) return false;
++   f->loop_filter_delta_enabled = (word >> 0) & 1u;
++   f->loop_filter_delta_update = (word >> 1) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1LoopFilterFlags)
++static inline uint32_t vn_pack_StdVideoAV1QuantizationFlags(const StdVideoAV1QuantizationFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->using_qmatrix << 0;
++   word |= (uint32_t)f->diff_uv_delta << 1;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1QuantizationFlags(uint32_t word, StdVideoAV1QuantizationFlags *f)
++{
++   *f = (StdVideoAV1QuantizationFlags){0};
++   if (word & ~0x00000003u) return false;
++   f->using_qmatrix = (word >> 0) & 1u;
++   f->diff_uv_delta = (word >> 1) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1QuantizationFlags)
++/* StdVideoAV1Segmentation, fixed element counts */
++static inline size_t vn_sizeof_StdVideoAV1Segmentation(const StdVideoAV1Segmentation *v)
++{
++   (void)v;
++   return 4u * (8 + 8 * 8);
++}
++static inline void vn_encode_StdVideoAV1Segmentation(struct vn_cs_encoder *enc, const StdVideoAV1Segmentation *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      const int32_t value = (int32_t)v->FeatureEnabled[i];
++      vn_encode_int32_t(enc, &value);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 8; ++j) {
++         const int32_t value = (int32_t)v->FeatureData[i][j];
++         vn_encode_int32_t(enc, &value);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1Segmentation(struct vn_cs_decoder *dec, StdVideoAV1Segmentation *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->FeatureEnabled[i] = (uint8_t)value;
++      if ((int32_t)v->FeatureEnabled[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 8; ++j) {
++         int32_t value = 0;
++         vn_decode_int32_t(dec, &value);
++         v->FeatureData[i][j] = (int16_t)value;
++         if ((int32_t)v->FeatureData[i][j] != value) vn_cs_decoder_set_fatal(dec);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1Segmentation_temp(struct vn_cs_decoder *dec, StdVideoAV1Segmentation *v)
++{ vn_decode_StdVideoAV1Segmentation(dec, v); }
++static inline void vn_replace_StdVideoAV1Segmentation_handle(StdVideoAV1Segmentation *v) { (void)v; }
++static inline uint32_t vn_pack_StdVideoAV1TileInfoFlags(const StdVideoAV1TileInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->uniform_tile_spacing_flag << 0;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1TileInfoFlags(uint32_t word, StdVideoAV1TileInfoFlags *f)
++{
++   *f = (StdVideoAV1TileInfoFlags){0};
++   if (word & ~0x00000001u) return false;
++   f->uniform_tile_spacing_flag = (word >> 0) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1TileInfoFlags)
++/* StdVideoAV1LoopRestoration, fixed element counts */
++static inline size_t vn_sizeof_StdVideoAV1LoopRestoration(const StdVideoAV1LoopRestoration *v)
++{
++   (void)v;
++   return 4u * (3 + 3);
++}
++static inline void vn_encode_StdVideoAV1LoopRestoration(struct vn_cs_encoder *enc, const StdVideoAV1LoopRestoration *v)
++{
++   for (unsigned i = 0; i < 3; ++i) {
++      const int32_t value = (int32_t)v->FrameRestorationType[i];
++      vn_encode_int32_t(enc, &value);
++   }
++   for (unsigned i = 0; i < 3; ++i) {
++      const int32_t value = (int32_t)v->LoopRestorationSize[i];
++      vn_encode_int32_t(enc, &value);
++   }
++}
++static inline void vn_decode_StdVideoAV1LoopRestoration(struct vn_cs_decoder *dec, StdVideoAV1LoopRestoration *v)
++{
++   for (unsigned i = 0; i < 3; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->FrameRestorationType[i] = (StdVideoAV1FrameRestorationType)value;
++      if ((int32_t)v->FrameRestorationType[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++   for (unsigned i = 0; i < 3; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->LoopRestorationSize[i] = (uint16_t)value;
++      if ((int32_t)v->LoopRestorationSize[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++}
++static inline void vn_decode_StdVideoAV1LoopRestoration_temp(struct vn_cs_decoder *dec, StdVideoAV1LoopRestoration *v)
++{ vn_decode_StdVideoAV1LoopRestoration(dec, v); }
++static inline void vn_replace_StdVideoAV1LoopRestoration_handle(StdVideoAV1LoopRestoration *v) { (void)v; }
++/* StdVideoAV1GlobalMotion, fixed element counts */
++static inline size_t vn_sizeof_StdVideoAV1GlobalMotion(const StdVideoAV1GlobalMotion *v)
++{
++   (void)v;
++   return 4u * (8 + 8 * 6);
++}
++static inline void vn_encode_StdVideoAV1GlobalMotion(struct vn_cs_encoder *enc, const StdVideoAV1GlobalMotion *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      const int32_t value = (int32_t)v->GmType[i];
++      vn_encode_int32_t(enc, &value);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 6; ++j) {
++         const int32_t value = (int32_t)v->gm_params[i][j];
++         vn_encode_int32_t(enc, &value);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1GlobalMotion(struct vn_cs_decoder *dec, StdVideoAV1GlobalMotion *v)
++{
++   for (unsigned i = 0; i < 8; ++i) {
++      int32_t value = 0;
++      vn_decode_int32_t(dec, &value);
++      v->GmType[i] = (uint8_t)value;
++      if ((int32_t)v->GmType[i] != value) vn_cs_decoder_set_fatal(dec);
++   }
++   for (unsigned i = 0; i < 8; ++i) {
++      for (unsigned j = 0; j < 6; ++j) {
++         int32_t value = 0;
++         vn_decode_int32_t(dec, &value);
++         v->gm_params[i][j] = (int32_t)value;
++         if ((int32_t)v->gm_params[i][j] != value) vn_cs_decoder_set_fatal(dec);
++      }
++   }
++}
++static inline void vn_decode_StdVideoAV1GlobalMotion_temp(struct vn_cs_decoder *dec, StdVideoAV1GlobalMotion *v)
++{ vn_decode_StdVideoAV1GlobalMotion(dec, v); }
++static inline void vn_replace_StdVideoAV1GlobalMotion_handle(StdVideoAV1GlobalMotion *v) { (void)v; }
++static inline uint32_t vn_pack_StdVideoAV1FilmGrainFlags(const StdVideoAV1FilmGrainFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->chroma_scaling_from_luma << 0;
++   word |= (uint32_t)f->overlap_flag << 1;
++   word |= (uint32_t)f->clip_to_restricted_range << 2;
++   word |= (uint32_t)f->update_grain << 3;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1FilmGrainFlags(uint32_t word, StdVideoAV1FilmGrainFlags *f)
++{
++   *f = (StdVideoAV1FilmGrainFlags){0};
++   if (word & ~0x0000000fu) return false;
++   f->chroma_scaling_from_luma = (word >> 0) & 1u;
++   f->overlap_flag = (word >> 1) & 1u;
++   f->clip_to_restricted_range = (word >> 2) & 1u;
++   f->update_grain = (word >> 3) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1FilmGrainFlags)
++static inline uint32_t vn_pack_StdVideoAV1SequenceHeaderFlags(const StdVideoAV1SequenceHeaderFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->still_picture << 0;
++   word |= (uint32_t)f->reduced_still_picture_header << 1;
++   word |= (uint32_t)f->use_128x128_superblock << 2;
++   word |= (uint32_t)f->enable_filter_intra << 3;
++   word |= (uint32_t)f->enable_intra_edge_filter << 4;
++   word |= (uint32_t)f->enable_interintra_compound << 5;
++   word |= (uint32_t)f->enable_masked_compound << 6;
++   word |= (uint32_t)f->enable_warped_motion << 7;
++   word |= (uint32_t)f->enable_dual_filter << 8;
++   word |= (uint32_t)f->enable_order_hint << 9;
++   word |= (uint32_t)f->enable_jnt_comp << 10;
++   word |= (uint32_t)f->enable_ref_frame_mvs << 11;
++   word |= (uint32_t)f->frame_id_numbers_present_flag << 12;
++   word |= (uint32_t)f->enable_superres << 13;
++   word |= (uint32_t)f->enable_cdef << 14;
++   word |= (uint32_t)f->enable_restoration << 15;
++   word |= (uint32_t)f->film_grain_params_present << 16;
++   word |= (uint32_t)f->timing_info_present_flag << 17;
++   word |= (uint32_t)f->initial_display_delay_present_flag << 18;
++   return word;
++}
++static inline bool vn_unpack_StdVideoAV1SequenceHeaderFlags(uint32_t word, StdVideoAV1SequenceHeaderFlags *f)
++{
++   *f = (StdVideoAV1SequenceHeaderFlags){0};
++   if (word & ~0x0007ffffu) return false;
++   f->still_picture = (word >> 0) & 1u;
++   f->reduced_still_picture_header = (word >> 1) & 1u;
++   f->use_128x128_superblock = (word >> 2) & 1u;
++   f->enable_filter_intra = (word >> 3) & 1u;
++   f->enable_intra_edge_filter = (word >> 4) & 1u;
++   f->enable_interintra_compound = (word >> 5) & 1u;
++   f->enable_masked_compound = (word >> 6) & 1u;
++   f->enable_warped_motion = (word >> 7) & 1u;
++   f->enable_dual_filter = (word >> 8) & 1u;
++   f->enable_order_hint = (word >> 9) & 1u;
++   f->enable_jnt_comp = (word >> 10) & 1u;
++   f->enable_ref_frame_mvs = (word >> 11) & 1u;
++   f->frame_id_numbers_present_flag = (word >> 12) & 1u;
++   f->enable_superres = (word >> 13) & 1u;
++   f->enable_cdef = (word >> 14) & 1u;
++   f->enable_restoration = (word >> 15) & 1u;
++   f->film_grain_params_present = (word >> 16) & 1u;
++   f->timing_info_present_flag = (word >> 17) & 1u;
++   f->initial_display_delay_present_flag = (word >> 18) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoAV1SequenceHeaderFlags)
++static inline uint32_t vn_pack_StdVideoDecodeAV1PictureInfoFlags(const StdVideoDecodeAV1PictureInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->error_resilient_mode << 0;
++   word |= (uint32_t)f->disable_cdf_update << 1;
++   word |= (uint32_t)f->use_superres << 2;
++   word |= (uint32_t)f->render_and_frame_size_different << 3;
++   word |= (uint32_t)f->allow_screen_content_tools << 4;
++   word |= (uint32_t)f->is_filter_switchable << 5;
++   word |= (uint32_t)f->force_integer_mv << 6;
++   word |= (uint32_t)f->frame_size_override_flag << 7;
++   word |= (uint32_t)f->buffer_removal_time_present_flag << 8;
++   word |= (uint32_t)f->allow_intrabc << 9;
++   word |= (uint32_t)f->frame_refs_short_signaling << 10;
++   word |= (uint32_t)f->allow_high_precision_mv << 11;
++   word |= (uint32_t)f->is_motion_mode_switchable << 12;
++   word |= (uint32_t)f->use_ref_frame_mvs << 13;
++   word |= (uint32_t)f->disable_frame_end_update_cdf << 14;
++   word |= (uint32_t)f->allow_warped_motion << 15;
++   word |= (uint32_t)f->reduced_tx_set << 16;
++   word |= (uint32_t)f->reference_select << 17;
++   word |= (uint32_t)f->skip_mode_present << 18;
++   word |= (uint32_t)f->delta_q_present << 19;
++   word |= (uint32_t)f->delta_lf_present << 20;
++   word |= (uint32_t)f->delta_lf_multi << 21;
++   word |= (uint32_t)f->segmentation_enabled << 22;
++   word |= (uint32_t)f->segmentation_update_map << 23;
++   word |= (uint32_t)f->segmentation_temporal_update << 24;
++   word |= (uint32_t)f->segmentation_update_data << 25;
++   word |= (uint32_t)f->UsesLr << 26;
++   word |= (uint32_t)f->usesChromaLr << 27;
++   word |= (uint32_t)f->apply_grain << 28;
++   return word;
++}
++static inline bool vn_unpack_StdVideoDecodeAV1PictureInfoFlags(uint32_t word, StdVideoDecodeAV1PictureInfoFlags *f)
++{
++   *f = (StdVideoDecodeAV1PictureInfoFlags){0};
++   if (word & ~0x1fffffffu) return false;
++   f->error_resilient_mode = (word >> 0) & 1u;
++   f->disable_cdf_update = (word >> 1) & 1u;
++   f->use_superres = (word >> 2) & 1u;
++   f->render_and_frame_size_different = (word >> 3) & 1u;
++   f->allow_screen_content_tools = (word >> 4) & 1u;
++   f->is_filter_switchable = (word >> 5) & 1u;
++   f->force_integer_mv = (word >> 6) & 1u;
++   f->frame_size_override_flag = (word >> 7) & 1u;
++   f->buffer_removal_time_present_flag = (word >> 8) & 1u;
++   f->allow_intrabc = (word >> 9) & 1u;
++   f->frame_refs_short_signaling = (word >> 10) & 1u;
++   f->allow_high_precision_mv = (word >> 11) & 1u;
++   f->is_motion_mode_switchable = (word >> 12) & 1u;
++   f->use_ref_frame_mvs = (word >> 13) & 1u;
++   f->disable_frame_end_update_cdf = (word >> 14) & 1u;
++   f->allow_warped_motion = (word >> 15) & 1u;
++   f->reduced_tx_set = (word >> 16) & 1u;
++   f->reference_select = (word >> 17) & 1u;
++   f->skip_mode_present = (word >> 18) & 1u;
++   f->delta_q_present = (word >> 19) & 1u;
++   f->delta_lf_present = (word >> 20) & 1u;
++   f->delta_lf_multi = (word >> 21) & 1u;
++   f->segmentation_enabled = (word >> 22) & 1u;
++   f->segmentation_update_map = (word >> 23) & 1u;
++   f->segmentation_temporal_update = (word >> 24) & 1u;
++   f->segmentation_update_data = (word >> 25) & 1u;
++   f->UsesLr = (word >> 26) & 1u;
++   f->usesChromaLr = (word >> 27) & 1u;
++   f->apply_grain = (word >> 28) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoDecodeAV1PictureInfoFlags)
++static inline uint32_t vn_pack_StdVideoDecodeAV1ReferenceInfoFlags(const StdVideoDecodeAV1ReferenceInfoFlags *f)
++{
++   uint32_t word = 0;
++   word |= (uint32_t)f->disable_frame_end_update_cdf << 0;
++   word |= (uint32_t)f->segmentation_enabled << 1;
++   return word;
++}
++static inline bool vn_unpack_StdVideoDecodeAV1ReferenceInfoFlags(uint32_t word, StdVideoDecodeAV1ReferenceInfoFlags *f)
++{
++   *f = (StdVideoDecodeAV1ReferenceInfoFlags){0};
++   if (word & ~0x00000003u) return false;
++   f->disable_frame_end_update_cdf = (word >> 0) & 1u;
++   f->segmentation_enabled = (word >> 1) & 1u;
++   return true;
++}
++VN_H264_DEFINE_FLAG_SERIALIZERS(StdVideoDecodeAV1ReferenceInfoFlags)
++#endif
+--- a/meson.build
++++ b/meson.build
+@@ -29,6 +29,7 @@
+   # change to the wire schema does not trigger regeneration, and the build
+   # silently compiles stale serializers against the new schema.
+   'xmls/VK_VIDEO_std_h264.xml',
++  'xmls/VK_VIDEO_std_av1.xml',
+ )
+
+ vn_template_banner = vcs_tag(
+--- a/templates/types_custom.h
++++ b/templates/types_custom.h
+@@ -201,4 +201,6 @@
+
+ VN_H264_DEFINE_SCALING_LISTS_SERIALIZERS()
+
+-</%def>
++#include "vn_protocol_video_av1.h"
++
++</%def>
+--- a/vkxml.py
++++ b/vkxml.py
+@@ -181,6 +181,11 @@
+     'StdVideoDecodeH264PictureInfo',
+     'StdVideoDecodeH264ReferenceInfoFlags',
+     'StdVideoDecodeH264ReferenceInfo',
++    'StdVideoAV1Profile',
++    'StdVideoAV1Level',
++    'StdVideoAV1SequenceHeader',
++    'StdVideoDecodeAV1PictureInfo',
++    'StdVideoDecodeAV1ReferenceInfo',
+ ]
+
+ class VkType:
+@@ -502,7 +507,7 @@
+                 # extract "thisFoo->thatBar"
+                 begin = 0
+                 while begin < len(l):
+-                    if l[begin].islower():
++                    if l[begin].islower() or (begin == 0 and l in ('TileRows', 'TileCols')):
+                         break
+                     begin += 1
+
+--- a/vn_protocol.py
++++ b/vn_protocol.py
+@@ -27,6 +27,7 @@
+     # them out of the pNext chains -- generation succeeds, the video commands
+     # look complete, and the codec payload never crosses the wire.
+     VN_PROTOCOL_DIR.joinpath('xmls/VK_VIDEO_std_h264.xml'),
++    VN_PROTOCOL_DIR.joinpath('xmls/VK_VIDEO_std_av1.xml'),
+ ]
+
+ # This is bumped whenever a backward-incompatible change is made, and please
+@@ -166,6 +167,7 @@
+     'VK_KHR_video_queue',
+     'VK_KHR_video_decode_queue',
+     'VK_KHR_video_decode_h264',
++    'VK_KHR_video_decode_av1',
+     'VK_KHR_workgroup_memory_explicit_layout',
+     # EXT extensions
+     'VK_EXT_attachment_feedback_loop_dynamic_state',
+@@ -297,6 +299,18 @@
+         # single extent, so it would emit `..., val->ScalingList4x4, 6][16)`.
+         # Both extents are fixed, so the custom serializer is exactly bounded.
+         'StdVideoH264ScalingLists',
++        'StdVideoAV1ColorConfigFlags',
++        'StdVideoAV1TimingInfoFlags',
++        'StdVideoAV1LoopFilterFlags',
++        'StdVideoAV1QuantizationFlags',
++        'StdVideoAV1Segmentation',
++        'StdVideoAV1TileInfoFlags',
++        'StdVideoAV1LoopRestoration',
++        'StdVideoAV1GlobalMotion',
++        'StdVideoAV1FilmGrainFlags',
++        'StdVideoAV1SequenceHeaderFlags',
++        'StdVideoDecodeAV1PictureInfoFlags',
++        'StdVideoDecodeAV1ReferenceInfoFlags',
+     ]
+
+     # Maximum element counts for guest-controlled arrays, keyed by member name.
+@@ -344,6 +358,12 @@
+         'pStdPPSs': 256,
+         'pOffsetForRefFrame': 255,
+         'pSliceOffsets': 65536,
++        'pTileOffsets': 512,
++        'pTileSizes': 512,
++        'pMiColStarts': 64,
++        'pMiRowStarts': 64,
++        'pWidthInSbsMinus1': 64,
++        'pHeightInSbsMinus1': 64,
+         'pProfiles': 16,
+         'pReferenceSlots': 64,
+         'pBindSessionMemoryInfos': 64,
+--- /dev/null
++++ b/xmls/VK_VIDEO_std_av1.xml
+@@ -0,0 +1,187 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<registry>
++  <comment>AV1 decoding only. Field names and extents from Khronos Vulkan video headers, Apache-2.0. Flag bits and matrix fields use typed custom serializers.</comment>
++  <types>
++    <type category="enum" name="StdVideoAV1Profile"/>
++    <type category="enum" name="StdVideoAV1Level"/>
++    <type category="enum" name="StdVideoAV1FrameType"/>
++    <type category="enum" name="StdVideoAV1ReferenceName"/>
++    <type category="enum" name="StdVideoAV1InterpolationFilter"/>
++    <type category="enum" name="StdVideoAV1TxMode"/>
++    <type category="enum" name="StdVideoAV1FrameRestorationType"/>
++    <type category="enum" name="StdVideoAV1ColorPrimaries"/>
++    <type category="enum" name="StdVideoAV1TransferCharacteristics"/>
++    <type category="enum" name="StdVideoAV1MatrixCoefficients"/>
++    <type category="enum" name="StdVideoAV1ChromaSamplePosition"/>
++    <type category="struct" name="StdVideoAV1ColorConfigFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1ColorConfig">
++      <member><type>StdVideoAV1ColorConfigFlags</type> <name>flags</name></member>
++      <member><type>uint8_t</type> <name>BitDepth</name></member>
++      <member><type>uint8_t</type> <name>subsampling_x</name></member>
++      <member><type>uint8_t</type> <name>subsampling_y</name></member>
++      <member><type>uint8_t</type> <name>reserved1</name></member>
++      <member><type>StdVideoAV1ColorPrimaries</type> <name>color_primaries</name></member>
++      <member><type>StdVideoAV1TransferCharacteristics</type> <name>transfer_characteristics</name></member>
++      <member><type>StdVideoAV1MatrixCoefficients</type> <name>matrix_coefficients</name></member>
++      <member><type>StdVideoAV1ChromaSamplePosition</type> <name>chroma_sample_position</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1TimingInfoFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1TimingInfo">
++      <member><type>StdVideoAV1TimingInfoFlags</type> <name>flags</name></member>
++      <member><type>uint32_t</type> <name>num_units_in_display_tick</name></member>
++      <member><type>uint32_t</type> <name>time_scale</name></member>
++      <member><type>uint32_t</type> <name>num_ticks_per_picture_minus_1</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1LoopFilterFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1LoopFilter">
++      <member><type>StdVideoAV1LoopFilterFlags</type> <name>flags</name></member>
++      <member><type>uint8_t</type> <name>loop_filter_level</name>[4]</member>
++      <member><type>uint8_t</type> <name>loop_filter_sharpness</name></member>
++      <member><type>uint8_t</type> <name>update_ref_delta</name></member>
++      <member><type>int8_t</type> <name>loop_filter_ref_deltas</name>[8]</member>
++      <member><type>uint8_t</type> <name>update_mode_delta</name></member>
++      <member><type>int8_t</type> <name>loop_filter_mode_deltas</name>[2]</member>
++    </type>
++    <type category="struct" name="StdVideoAV1QuantizationFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1Quantization">
++      <member><type>StdVideoAV1QuantizationFlags</type> <name>flags</name></member>
++      <member><type>uint8_t</type> <name>base_q_idx</name></member>
++      <member><type>int8_t</type> <name>DeltaQYDc</name></member>
++      <member><type>int8_t</type> <name>DeltaQUDc</name></member>
++      <member><type>int8_t</type> <name>DeltaQUAc</name></member>
++      <member><type>int8_t</type> <name>DeltaQVDc</name></member>
++      <member><type>int8_t</type> <name>DeltaQVAc</name></member>
++      <member><type>uint8_t</type> <name>qm_y</name></member>
++      <member><type>uint8_t</type> <name>qm_u</name></member>
++      <member><type>uint8_t</type> <name>qm_v</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1Segmentation">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1TileInfoFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1TileInfo">
++      <member><type>StdVideoAV1TileInfoFlags</type> <name>flags</name></member>
++      <member><type>uint8_t</type> <name>TileCols</name></member>
++      <member><type>uint8_t</type> <name>TileRows</name></member>
++      <member><type>uint16_t</type> <name>context_update_tile_id</name></member>
++      <member><type>uint8_t</type> <name>tile_size_bytes_minus_1</name></member>
++      <member><type>uint8_t</type> <name>reserved1</name>[7]</member>
++      <member optional="true" len="TileCols">const <type>uint16_t</type>* <name>pMiColStarts</name></member>
++      <member optional="true" len="TileRows">const <type>uint16_t</type>* <name>pMiRowStarts</name></member>
++      <member optional="true" len="TileCols">const <type>uint16_t</type>* <name>pWidthInSbsMinus1</name></member>
++      <member optional="true" len="TileRows">const <type>uint16_t</type>* <name>pHeightInSbsMinus1</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1CDEF">
++      <member><type>uint8_t</type> <name>cdef_damping_minus_3</name></member>
++      <member><type>uint8_t</type> <name>cdef_bits</name></member>
++      <member><type>uint8_t</type> <name>cdef_y_pri_strength</name>[8]</member>
++      <member><type>uint8_t</type> <name>cdef_y_sec_strength</name>[8]</member>
++      <member><type>uint8_t</type> <name>cdef_uv_pri_strength</name>[8]</member>
++      <member><type>uint8_t</type> <name>cdef_uv_sec_strength</name>[8]</member>
++    </type>
++    <type category="struct" name="StdVideoAV1LoopRestoration">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1GlobalMotion">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1FilmGrainFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1FilmGrain">
++      <member><type>StdVideoAV1FilmGrainFlags</type> <name>flags</name></member>
++      <member><type>uint8_t</type> <name>grain_scaling_minus_8</name></member>
++      <member><type>uint8_t</type> <name>ar_coeff_lag</name></member>
++      <member><type>uint8_t</type> <name>ar_coeff_shift_minus_6</name></member>
++      <member><type>uint8_t</type> <name>grain_scale_shift</name></member>
++      <member><type>uint16_t</type> <name>grain_seed</name></member>
++      <member><type>uint8_t</type> <name>film_grain_params_ref_idx</name></member>
++      <member><type>uint8_t</type> <name>num_y_points</name></member>
++      <member><type>uint8_t</type> <name>point_y_value</name>[14]</member>
++      <member><type>uint8_t</type> <name>point_y_scaling</name>[14]</member>
++      <member><type>uint8_t</type> <name>num_cb_points</name></member>
++      <member><type>uint8_t</type> <name>point_cb_value</name>[10]</member>
++      <member><type>uint8_t</type> <name>point_cb_scaling</name>[10]</member>
++      <member><type>uint8_t</type> <name>num_cr_points</name></member>
++      <member><type>uint8_t</type> <name>point_cr_value</name>[10]</member>
++      <member><type>uint8_t</type> <name>point_cr_scaling</name>[10]</member>
++      <member><type>int8_t</type> <name>ar_coeffs_y_plus_128</name>[24]</member>
++      <member><type>int8_t</type> <name>ar_coeffs_cb_plus_128</name>[25]</member>
++      <member><type>int8_t</type> <name>ar_coeffs_cr_plus_128</name>[25]</member>
++      <member><type>uint8_t</type> <name>cb_mult</name></member>
++      <member><type>uint8_t</type> <name>cb_luma_mult</name></member>
++      <member><type>uint16_t</type> <name>cb_offset</name></member>
++      <member><type>uint8_t</type> <name>cr_mult</name></member>
++      <member><type>uint8_t</type> <name>cr_luma_mult</name></member>
++      <member><type>uint16_t</type> <name>cr_offset</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1SequenceHeaderFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoAV1SequenceHeader">
++      <member><type>StdVideoAV1SequenceHeaderFlags</type> <name>flags</name></member>
++      <member><type>StdVideoAV1Profile</type> <name>seq_profile</name></member>
++      <member><type>uint8_t</type> <name>frame_width_bits_minus_1</name></member>
++      <member><type>uint8_t</type> <name>frame_height_bits_minus_1</name></member>
++      <member><type>uint16_t</type> <name>max_frame_width_minus_1</name></member>
++      <member><type>uint16_t</type> <name>max_frame_height_minus_1</name></member>
++      <member><type>uint8_t</type> <name>delta_frame_id_length_minus_2</name></member>
++      <member><type>uint8_t</type> <name>additional_frame_id_length_minus_1</name></member>
++      <member><type>uint8_t</type> <name>order_hint_bits_minus_1</name></member>
++      <member><type>uint8_t</type> <name>seq_force_integer_mv</name></member>
++      <member><type>uint8_t</type> <name>seq_force_screen_content_tools</name></member>
++      <member><type>uint8_t</type> <name>reserved1</name>[5]</member>
++      <member optional="true">const <type>StdVideoAV1ColorConfig</type>* <name>pColorConfig</name></member>
++      <member optional="true">const <type>StdVideoAV1TimingInfo</type>* <name>pTimingInfo</name></member>
++    </type>
++    <type category="struct" name="StdVideoDecodeAV1PictureInfoFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoDecodeAV1PictureInfo">
++      <member><type>StdVideoDecodeAV1PictureInfoFlags</type> <name>flags</name></member>
++      <member><type>StdVideoAV1FrameType</type> <name>frame_type</name></member>
++      <member><type>uint32_t</type> <name>current_frame_id</name></member>
++      <member><type>uint8_t</type> <name>OrderHint</name></member>
++      <member><type>uint8_t</type> <name>primary_ref_frame</name></member>
++      <member><type>uint8_t</type> <name>refresh_frame_flags</name></member>
++      <member><type>uint8_t</type> <name>reserved1</name></member>
++      <member><type>StdVideoAV1InterpolationFilter</type> <name>interpolation_filter</name></member>
++      <member><type>StdVideoAV1TxMode</type> <name>TxMode</name></member>
++      <member><type>uint8_t</type> <name>delta_q_res</name></member>
++      <member><type>uint8_t</type> <name>delta_lf_res</name></member>
++      <member><type>uint8_t</type> <name>SkipModeFrame</name>[2]</member>
++      <member><type>uint8_t</type> <name>coded_denom</name></member>
++      <member><type>uint8_t</type> <name>reserved2</name>[3]</member>
++      <member><type>uint8_t</type> <name>OrderHints</name>[8]</member>
++      <member><type>uint32_t</type> <name>expectedFrameId</name>[8]</member>
++      <member optional="true">const <type>StdVideoAV1TileInfo</type>* <name>pTileInfo</name></member>
++      <member optional="true">const <type>StdVideoAV1Quantization</type>* <name>pQuantization</name></member>
++      <member optional="true">const <type>StdVideoAV1Segmentation</type>* <name>pSegmentation</name></member>
++      <member optional="true">const <type>StdVideoAV1LoopFilter</type>* <name>pLoopFilter</name></member>
++      <member optional="true">const <type>StdVideoAV1CDEF</type>* <name>pCDEF</name></member>
++      <member optional="true">const <type>StdVideoAV1LoopRestoration</type>* <name>pLoopRestoration</name></member>
++      <member optional="true">const <type>StdVideoAV1GlobalMotion</type>* <name>pGlobalMotion</name></member>
++      <member optional="true">const <type>StdVideoAV1FilmGrain</type>* <name>pFilmGrain</name></member>
++    </type>
++    <type category="struct" name="StdVideoDecodeAV1ReferenceInfoFlags">
++      <member><type>uint32_t</type> <name>packed</name></member>
++    </type>
++    <type category="struct" name="StdVideoDecodeAV1ReferenceInfo">
++      <member><type>StdVideoDecodeAV1ReferenceInfoFlags</type> <name>flags</name></member>
++      <member><type>uint8_t</type> <name>frame_type</name></member>
++      <member><type>uint8_t</type> <name>RefFrameSignBias</name></member>
++      <member><type>uint8_t</type> <name>OrderHint</name></member>
++      <member><type>uint8_t</type> <name>SavedOrderHints</name>[8]</member>
++    </type>
++  </types>
++</registry>

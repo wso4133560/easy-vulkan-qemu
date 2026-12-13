@@ -61,6 +61,12 @@ if(EVQ_ENABLE_NVDEC)
     endif()
 endif()
 
+option(EVQ_ENABLE_VENUS_AV1 "Build the optional DXVA AV1 / Vulkan Video bridge" OFF)
+if(EVQ_ENABLE_VENUS_AV1)
+    enable_language(C)
+    add_subdirectory(guest/venus)
+endif()
+
 option(EVQ_ENABLE_VK_LAYER "Build the Windows NV12 explicit layer" OFF)
 if(EVQ_ENABLE_VK_LAYER)
     if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
