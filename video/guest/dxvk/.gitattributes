@@ -1,0 +1,4 @@
+# DXVK context and removed lines must retain their original spaces.
+# prepare.py validates added lines with git apply --whitespace=error-all.
+dxvk-video.patch text eol=lf whitespace=-blank-at-eol
+dxvk-libraries.patch text eol=lf whitespace=-blank-at-eol

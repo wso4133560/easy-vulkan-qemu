@@ -1,0 +1,96 @@
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_vidpn.cpp
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_vidpn.cpp
+@@ -2896,6 +2896,29 @@
+     return rate;
+ }
+
++// Read once per display-thread start at PASSIVE_LEVEL. The two diagnostic
++// values let the test harness verify that a rebind created a new thread
++// and that the requested policy was accepted before starting playback.
++static BOOLEAN ReadPhaseLockedVSync()
++{
++    const WCHAR key[] = L"VioGpu3D\\Parameters";
++    ULONG mode = 0;
++    ULONG fallback = 0;
++    RTL_QUERY_REGISTRY_TABLE query[2] = {};
++    query[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
++    query[0].Name = (PWSTR)L"PhaseLockedVSync";
++    query[0].EntryContext = &mode;
++    query[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
++    query[0].DefaultData = &fallback;
++    query[0].DefaultLength = sizeof(fallback);
++    NTSTATUS status = RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, key, query, NULL, NULL);
++    mode = NT_SUCCESS(status) && mode == 1 ? 1 : 0;
++    LARGE_INTEGER started = KeQueryPerformanceCounter(NULL);
++    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, key, L"ActivePhaseLockedVSync", REG_DWORD, &mode, sizeof(mode));
++    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, key, L"VSyncThreadStartQpc", REG_QWORD, &started, sizeof(started));
++    return mode == 1;
++}
++
+ void VioGpuVidPN::FlipThread(void *ctx)
+ {
+     VIOGPU_ASSERT_CHK(KeGetCurrentIrql() < DISPATCH_LEVEL);
+@@ -2909,16 +2932,19 @@
+     // closest a system thread gets is the realtime band, where it preempts
+     // any time-sharing workload thread but still yields to DPCs and other
+     // realtime work.
++    const BOOLEAN phaseLocked = ReadPhaseLockedVSync();
+     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+     // Force the first loop iteration to program the timer (the thread can be
+     // restarted after ReleasePostDisplayOwnership, and the previous run
+     // cancelled it on exit).
+     vidpn->m_vsyncTimerPeriod100ns = 0;
++    LONGLONG deadline = 0;
++    ULONGLONG qpc;
+
+     for (;;)
+     {
+-        // The vsync tick comes from a PERIODIC timer, not from a wait
++        // The default vsync tick comes from a periodic timer, not from a wait
+         // timeout.  A relative timeout restarts the full period on every
+         // wake, and m_flipReadyEvent fires on every present-fence completion
+         // adapter-wide (one per ID3D11Fence::SetEventOnCompletion, from
+@@ -2939,7 +2965,11 @@
+         if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
+         {
+             vidpn->m_vsyncTimerPeriod100ns = period100ns;
+-            ExSetTimer(vidpn->m_vsyncTimer, -period100ns, period100ns, NULL);
++            if (phaseLocked)
++            {
++                deadline = (LONGLONG)KeQueryInterruptTimePrecise(&qpc) + period100ns;
++            }
++            ExSetTimer(vidpn->m_vsyncTimer, -period100ns, phaseLocked ? 0 : period100ns, NULL);
+         }
+
+         // Timer tick -> Flip() (vsync interrupt + promote).  Fence-retire
+@@ -2962,6 +2992,29 @@
+         }
+         if (wait == STATUS_WAIT_0)
+         {
++            if (phaseLocked)
++            {
++                // Only the flip thread owns and re-arms this one-shot. Fence
++                // wakes leave it alone. A stale event from an earlier mode
++                // or adapter start must never create an early notification.
++                const LONGLONG now = (LONGLONG)KeQueryInterruptTimePrecise(&qpc);
++                if (now < deadline)
++                {
++                    ExSetTimer(vidpn->m_vsyncTimer, now - deadline, 0, NULL);
++                    continue;
++                }
++                // Preserve the original phase even when service is late.
++                // Skip elapsed deadlines and ensure >= half a real period
++                // until the next tick, avoiding a burst after a long stall.
++                const LONGLONG elapsed = now - deadline;
++                deadline += (elapsed / period100ns + 1) * period100ns;
++                if (deadline - now < period100ns / 2)
++                {
++                    deadline += period100ns;
++                }
++                // Arm BEFORE any potentially blocking scanout operation.
++                ExSetTimer(vidpn->m_vsyncTimer, now - deadline, 0, NULL);
++            }
+             vidpn->Flip();
+         }
+         else

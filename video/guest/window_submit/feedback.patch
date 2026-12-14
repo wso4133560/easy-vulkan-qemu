@@ -1,0 +1,45 @@
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -280,6 +280,22 @@
+ #define vn_relax_sleep_us(us) os_time_sleep(us)
+ #endif
+ 
++#ifdef _WIN32
++#include "evq_feedback_wait.h"
++
++static bool
++evq_feedback_enabled(void)
++{
++   static __thread int mode;
++   if (!mode) {
++      WCHAR opt[4];
++      mode = GetEnvironmentVariableW(L"EVQ_VN_FEEDBACK", opt, 4) == 1 &&
++             opt[0] == L'1' ? 2 : 1;
++   }
++   return mode == 2;
++}
++#endif
++
+ /* Returns false when the device is lost; the caller stops waiting. */
+ bool
+ vn_relax(struct vn_relax_state *state)
+@@ -339,7 +355,18 @@
+    }
+ 
+    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+-   vn_relax_sleep_us(base_sleep_us << shift);
++   uint32_t delay = base_sleep_us << shift;
++#ifdef _WIN32
++   /* Only shorten initial waits for GPU completion. Leave ring, query,
++    * timeouts and the long-wait watchdog paths untouched. */
++   if (*iter < 128 && evq_feedback_enabled()) {
++      const bool completion =
++         !strcmp(state->reason_str, vn_relax_reason_string(VN_RELAX_REASON_FENCE)) ||
++         !strcmp(state->reason_str, vn_relax_reason_string(VN_RELAX_REASON_SEMAPHORE));
++      delay = evq_feedback_delay_us(completion, *iter, delay);
++   }
++#endif
++   vn_relax_sleep_us(delay);
+    return true;
+ }
+ 

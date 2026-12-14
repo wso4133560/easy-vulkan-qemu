@@ -1,10 +1,14 @@
 #include <windows.h>
 #include <dxva.h>
 #include "av1.h"
+#define VK_NO_PROTOTYPES
+#include "av1_gpu.h"
 #include <stdio.h>
 
 enum evq_mode { EVQ_IV42, EVQ_VENUS, EVQ_AUTO };
 static enum evq_mode process_mode;
+static enum evq_av1_output output_mode;
+static BOOL trace_enabled, track_images, queue_ready;
 static BOOL CALLBACK init_mode(PINIT_ONCE once, PVOID parameter, PVOID *context)
 {
     (void)once;
@@ -16,6 +20,21 @@ static BOOL CALLBACK init_mode(PINIT_ONCE once, PVOID parameter, PVOID *context)
         if (!wcscmp(value, L"venus")) process_mode = EVQ_VENUS;
         if (!wcscmp(value, L"auto")) process_mode = EVQ_AUTO;
     }
+    n = GetEnvironmentVariableW(L"EVQ_AV1_OUTPUT", value, ARRAYSIZE(value));
+    /* Keep auto on the eager compatibility probe, including IV42 fallback. */
+    if (process_mode == EVQ_VENUS && n && n < ARRAYSIZE(value)) {
+        if (!wcscmp(value, L"copy")) output_mode = EVQ_OUTPUT_COPY;
+        if (!wcscmp(value, L"async")) output_mode = EVQ_OUTPUT_ASYNC;
+        if (!wcscmp(value, L"direct")) output_mode = EVQ_OUTPUT_DIRECT;
+        queue_ready = !wcscmp(value, L"queued");
+        if (queue_ready || !wcscmp(value, L"tracked")) {
+            output_mode = EVQ_OUTPUT_DIRECT;
+            track_images = TRUE;
+        }
+    }
+    BOOL trace = GetEnvironmentVariableW(L"EVQ_AV1_TRACE", value, ARRAYSIZE(value)) == 1 &&
+                 value[0] == L'1';
+    __atomic_store_n(&trace_enabled, trace, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -34,6 +53,7 @@ static enum evq_mode backend_mode(void)
 
 #include "iv_transport.h"
 #include "triton.h"
+#include "av1_trace.h"
 #include "vgpu_av1_protocol.h"
 
 #define VGPU_AV1_BITSTREAM_BYTES (4 * 1024 * 1024)
@@ -45,8 +65,10 @@ static const GUID no_encryption = {0x1b81bed0, 0xa0c7, 0x11d3,
                                       {0xb9,0x84,0x00,0xc0,0x4f,0x2e,0x73,0xc5}};
 
 typedef struct VGPU_AV1_VIEW {
+    struct av1_reader *reader;
     ID3D11Resource *resource;
-    UINT subresource;
+    UINT subresource, id;
+    evq_av1_target target;
 } VGPU_AV1_VIEW;
 
 typedef struct VGPU_AV1_DECODER {
@@ -61,14 +83,40 @@ typedef struct VGPU_AV1_DECODER {
     UINT height;
     UINT frame_bytes;
     VGPU_AV1_VIEW *view;
-    BOOL submitted;
+    BOOL submitted, failed, tracked;
+    ID3D11Fence *timeline, *producer;
+    VkSemaphore semaphore, producer_semaphore;
+    UINT64 serial;
+    UINT trace_session, trace_seq;
+    UINT64 stamp;
 } VGPU_AV1_DECODER;
+
+static void trace_frame(VGPU_AV1_DECODER *decoder, UINT64 start, UINT kind, UINT info, UINT aux)
+{
+    if (start)
+        vgpuAv1TraceEnd(start, kind, decoder->trace_session, decoder->trace_seq,
+                        decoder->view ? decoder->view->id : 0, info, aux);
+}
+
+static void observe_core(void *user, enum evq_av1_event event, int begin)
+{
+    VGPU_AV1_DECODER *decoder = user;
+    if (begin)
+        decoder->stamp = vgpuAv1TraceBegin();
+    else
+        trace_frame(decoder, decoder->stamp, event,
+                    event == EVQ_INPUT ? (UINT)evq_av1_input_bytes(decoder->venus) : 0, 0);
+}
+
+#include "av1_gpu_bridge.h"
+#include "av1_planes.h"
 
 BOOL vgpuAv1HostSupported(void);
 
 BOOL vgpuAv1Configure(PTRITON_DEVICE d)
 {
     const enum evq_mode mode = backend_mode();
+    d->Av1Bridge = NULL;
     if (mode != EVQ_IV42) {
         evq_av1_adapter adapter = {0};
         BOOL borrowed = vgpuAv1Adapter(d, &adapter.instance, &adapter.physical);
@@ -78,6 +126,10 @@ BOOL vgpuAv1Configure(PTRITON_DEVICE d)
             d->Av1Physical = adapter.physical;
         }
     }
+    if (d->Av1Venus && output_mode != EVQ_OUTPUT_CPU) {
+        if (d->Av1Instance) d->Av1Bridge = video_open(d);
+        if (!d->Av1Bridge) d->Av1Venus = FALSE;
+    }
     d->Av1Enabled = d->Av1Venus || (mode != EVQ_VENUS && vgpuAv1HostSupported());
     return d->Av1Enabled;
 }
@@ -85,6 +137,9 @@ BOOL vgpuAv1Configure(PTRITON_DEVICE d)
 void vgpuAv1Release(PTRITON_DEVICE d)
 {
     evq_av1_close(InterlockedExchangePointer(&d->Av1Idle, NULL));
+    plane_release_bindings(d);
+    video_close(d->Av1Bridge);
+    d->Av1Bridge = NULL;
     d->Av1Instance = d->Av1Physical = NULL;
     d->Av1Venus = d->Av1Enabled = FALSE;
 }
@@ -96,6 +151,7 @@ static BOOL claim_idle(PTRITON_DEVICE d, VGPU_AV1_DECODER *decoder)
     if (idle && evq_av1_restart(idle, decoder->width, decoder->height)) {
         evq_av1_close(decoder->venus); /* unmaterialized capability probe, if any */
         decoder->venus = idle;
+        trace_frame(decoder, vgpuAv1TraceBegin(), 21, 0, 0);
         REPORT("venus_idle_hit=1\n");
         return TRUE;
     }
@@ -116,10 +172,17 @@ static BOOL venus_open(PTRITON_DEVICE d, VGPU_AV1_DECODER *decoder, evq_av1_erro
     } else if (claim_idle(d, decoder)) {
         return TRUE;
     }
-    /* Auto must realize the session at creation so failures can still select
-     * IV42 before this decoder accepts any bitstream. */
-    return evq_av1_open_on(&decoder->venus, decoder->width, decoder->height, flags,
-                           adapter.instance ? &adapter : NULL, err);
+    /* Legacy auto probes its private session eagerly. A shared image cannot
+     * be selected until the application's first output view is known. */
+    if (!evq_av1_open_on(&decoder->venus, decoder->width, decoder->height, flags,
+                          adapter.instance ? &adapter : NULL, err)) return FALSE;
+    video_bridge *bridge = d->Av1Bridge;
+    if (bridge && !evq_av1_attach(decoder->venus, &bridge->gpu, output_mode, err)) {
+        evq_av1_close(decoder->venus);
+        decoder->venus = NULL;
+        return FALSE;
+    }
+    return TRUE;
 }
 
 void APIENTRY vgpuAv1FormatSupport(D3D10DDI_HDEVICE device, DXGI_FORMAT format, UINT *support)
@@ -180,8 +243,12 @@ static void APIENTRY config(D3D10DDI_HDEVICE device, const D3D11_1DDI_VIDEO_DECO
     result->guidConfigResidDiffEncryption = no_encryption;
     result->ConfigBitstreamRaw = 1;
     result->ConfigMinRenderTargetBuffCount = 8;
-    /* Chromium can decode into individual NV12 textures without a large shader-readable array. */
-    result->ConfigDecoderSpecific = 1u << 14;
+    /* Bit 14 recommends single-texture output to Chromium. Only the opt-in
+     * direct path can benefit from a single layered DPB. The application
+     * owns the final choice; check format, usage and sharing on submission. */
+    PTRITON_DEVICE d = device.pDrvPrivate;
+    BOOL array = d->Av1Bridge && backend_mode() == EVQ_VENUS && output_mode == EVQ_OUTPUT_DIRECT;
+    result->ConfigDecoderSpecific = array ? 0 : 1u << 14;
 }
 
 /* Windows maps compressed buffers for CPU writes before submitting them. */
@@ -255,9 +322,16 @@ static HRESULT APIENTRY decoder_create(D3D10DDI_HDEVICE device, const D3D11_1DDI
     decoder->height = args->Desc.SampleHeight;
     decoder->frame_bytes = vgpu_av1_nv12_size(decoder->width, decoder->height);
     const enum evq_mode mode = backend_mode();
+    if (__atomic_load_n(&trace_enabled, __ATOMIC_ACQUIRE)) {
+        iv42_acquire(3);
+        decoder->trace_session = vgpuAv1TraceId();
+    }
+    UINT64 stamp = vgpuAv1TraceBegin();
     if (mode != EVQ_IV42) {
         evq_av1_error error = {"no Venus AV1 queue", -1};
         if (venus_open(device.pDrvPrivate, decoder, &error)) {
+            video_prepare_decoder(((PTRITON_DEVICE)device.pDrvPrivate)->Av1Bridge, decoder);
+            trace_frame(decoder, stamp, 20, decoder->width, decoder->height);
             REPORT("backend=venus adapter=%s\n", evq_av1_device(decoder->venus));
             return S_OK;
         }
@@ -300,12 +374,14 @@ static void APIENTRY decoder_destroy(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE
     VGPU_AV1_DECODER *decoder = handle.pDrvPrivate;
     /* Never retain active, failed, oversized or partially submitted work.
      * Interlocked exchange grants exclusive ownership to a single consumer. */
-    if (decoder->venus && !decoder->view && decoder->width == 1280 && decoder->height == 720 &&
+    if (decoder->venus && !decoder->failed && !decoder->view && decoder->width == 1280 && decoder->height == 720 &&
         evq_av1_restart(decoder->venus, decoder->width, decoder->height) &&
         !InterlockedCompareExchangePointer(&d->Av1Idle, decoder->venus, NULL))
         decoder->venus = NULL;
     evq_av1_close(decoder->venus);
     decoder->venus = NULL;
+    if (decoder->timeline) ID3D11Fence_Release(decoder->timeline);
+    if (decoder->producer) ID3D11Fence_Release(decoder->producer);
     if (decoder->ctl) transact(decoder,IV_CLOSE);
     abandon(decoder);
 }
@@ -330,6 +406,11 @@ static HRESULT APIENTRY view_create(D3D10DDI_HDEVICE device, const D3D11_1DDIARG
         return E_INVALIDARG;
 
     VGPU_AV1_VIEW *view = handle.pDrvPrivate;
+    ZeroMemory(view, sizeof(*view));
+    view->id = resource->Av1Id;
+    view->reader = resource->Av1Reader;
+    if (view->reader) InterlockedIncrement(&view->reader->refs);
+    view->target.shared = resource->IsShared || resource->IsOpened;
     view->resource = resource->pResource;
     view->subresource = args->MipSlice + args->FirstArraySlice * resource->MipLevels;
     ID3D11Resource_AddRef(view->resource);
@@ -342,6 +423,7 @@ static void APIENTRY view_destroy(D3D10DDI_HDEVICE device, D3D11_1DDI_HVIDEODECO
     VGPU_AV1_VIEW *view = handle.pDrvPrivate;
     if (view->resource)
         ID3D11Resource_Release(view->resource);
+    vgpuAv1ReaderRelease(view->reader);
 }
 
 static HRESULT APIENTRY begin_frame(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE handle,
@@ -349,6 +431,7 @@ static HRESULT APIENTRY begin_frame(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE 
 {
     (void)device;
     VGPU_AV1_DECODER *decoder = handle.pDrvPrivate;
+    if (decoder->failed) return E_FAIL;
     if (!args->hOutputView.pDrvPrivate || args->ContentKeySize || decoder->view)
         return E_INVALIDARG;
     decoder->view = args->hOutputView.pDrvPrivate;
@@ -360,6 +443,7 @@ static HRESULT APIENTRY submit(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE handl
                                const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *desc)
 {
     VGPU_AV1_DECODER *decoder = handle.pDrvPrivate;
+    if (decoder->failed) return E_FAIL;
     if (!desc || !decoder->view || decoder->submitted || count != ARRAYSIZE(buffers))
         return E_INVALIDARG;
     const BYTE *data[ARRAYSIZE(buffers)] = {0};
@@ -382,17 +466,34 @@ static HRESULT APIENTRY submit(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE handl
         length[2] > VGPU_AV1_BITSTREAM_BYTES)
         return E_INVALIDARG;
 
+    UINT64 stamp = vgpuAv1TraceBegin();
+    ++decoder->trace_seq;
+    const DXVA_PicParams_AV1 *picture = (const DXVA_PicParams_AV1 *)data[0];
+    UINT flags = picture->CurrPicTextureIndex | (picture->order_hint << 8) |
+                 (picture->format.show_frame << 16) | (picture->format.frame_type << 17);
     if (decoder->venus) {
         if (decoder->claim_idle_on_submit) {
             decoder->claim_idle_on_submit = FALSE;
             claim_idle(device.pDrvPrivate, decoder);
         }
         evq_av1_error error = {0};
-        if (!evq_av1_submit(decoder->venus, data[0], length[0], data[1], length[1],
-                            data[2], length[2], &decoder->pixels, &error)) {
-            REPORT("venus_submit_error=%s result=%d\n", error.where, (int)error.result);
-            return E_FAIL;
+        if (stamp) evq_av1_observe(decoder->venus, observe_core, decoder);
+        video_bridge *bridge = ((PTRITON_DEVICE)device.pDrvPrivate)->Av1Bridge;
+        HRESULT hr = S_OK;
+        if (bridge) {
+            hr = video_submit(bridge, decoder, data, length, &error);
+        } else if (!evq_av1_submit(decoder->venus, data[0], length[0], data[1], length[1],
+                                   data[2], length[2], &decoder->pixels, &error)) {
+            hr = E_FAIL;
         }
+        if (FAILED(hr)) {
+            decoder->failed = TRUE;
+            trace_frame(decoder, stamp, 13, error.where ? (UINT)error.result : (UINT)hr, flags);
+            REPORT("venus_submit_error=%s result=%d hr=%08lx\n", error.where ? error.where : "bridge",
+                    (int)error.result, (unsigned long)hr);
+            return hr;
+        }
+        trace_frame(decoder, stamp, 1, flags, length[2]);
         decoder->submitted = TRUE;
         return S_OK;
     }
@@ -409,6 +510,7 @@ static HRESULT APIENTRY submit(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE handl
     decoder->ctl->bit_bytes = length[2];
     if (!transact(decoder,IV_PICTURE) || decoder->ctl->result_bytes != decoder->frame_bytes)
         return E_FAIL;
+    trace_frame(decoder, stamp, 1, flags, length[2]);
     decoder->submitted = TRUE;
     return S_OK;
 }
@@ -434,11 +536,15 @@ static void APIENTRY end_frame(D3D10DDI_HDEVICE device, D3D11_1DDI_HDECODE handl
 {
     PTRITON_DEVICE d = device.pDrvPrivate;
     VGPU_AV1_DECODER *decoder = handle.pDrvPrivate;
-    if (decoder->view && decoder->submitted) {
+    if (decoder->view && decoder->submitted && !decoder->pixels) {
+        trace_frame(decoder, vgpuAv1TraceBegin(), 15, decoder->view->subresource, 0);
+    } else if (decoder->view && decoder->submitted) {
+        UINT64 stamp = vgpuAv1TraceBegin();
         D3D11_BOX box = {0, 0, 0, decoder->width, decoder->height, 1};
         ID3D11DeviceContext1_UpdateSubresource(d->pCtx1, decoder->view->resource,
                                                decoder->view->subresource, &box, decoder->pixels,
                                                decoder->width, decoder->frame_bytes);
+        trace_frame(decoder, stamp, 5, decoder->view->subresource, decoder->frame_bytes);
     }
     decoder->view = NULL;
     decoder->submitted = FALSE;
@@ -544,6 +650,7 @@ static HRESULT APIENTRY processor_create(D3D10DDI_HDEVICE device, const D3D11_1D
 {
     (void)runtime;
     PTRITON_DEVICE d = device.pDrvPrivate;
+    UINT64 stamp = vgpuAv1TraceBegin();
     VGPU_PROCESSOR *processor = handle.pDrvPrivate;
     ZeroMemory(processor, sizeof(*processor));
     ID3D11VideoDevice *video = NULL;
@@ -560,6 +667,7 @@ static HRESULT APIENTRY processor_create(D3D10DDI_HDEVICE device, const D3D11_1D
         ID3D11VideoProcessor_Release(processor->value);
         processor->value = NULL;
     }
+    vgpuAv1TraceEnd(stamp, 14, 0, 0, 0, (UINT)hr, 0);
     return hr;
 }
 
@@ -571,12 +679,56 @@ static void APIENTRY processor_destroy(D3D10DDI_HDEVICE device, D3D11_1DDI_HVIDE
     ID3D11VideoProcessor_Release(proc->value);
 }
 
+typedef struct {
+    ID3D11VideoProcessorInputView *view;
+    UINT id, layer;
+} VGPU_VP_INPUT;
+
+/* A browser can create a fresh VP input view for every decoded frame.
+ * The cache belongs to the exact DDI resource; no view outlives it, even
+ * if an underlying physical allocation is later reused by the NV12 pool. */
+typedef struct {
+    ID3D11VideoProcessorEnumerator *enumerator;
+    ID3D11Resource *texture;
+    ID3D11VideoProcessorInputView *volatile layers[16];
+} VGPU_VP_VIEWS;
+
+void vgpuAv1ReleaseViews(void *private_data)
+{
+    VGPU_VP_VIEWS *cache = private_data;
+    if (!cache) return;
+    for (UINT i = 0; i < ARRAYSIZE(cache->layers); ++i)
+        if (cache->layers[i]) ID3D11VideoProcessorInputView_Release(cache->layers[i]);
+    ID3D11VideoProcessorEnumerator_Release(cache->enumerator);
+    ID3D11Resource_Release(cache->texture);
+    free(cache);
+}
+
+static VGPU_VP_VIEWS *processor_views(PTRITON_RESOURCE r, ID3D11VideoProcessorEnumerator *enumerator)
+{
+    if (r->IsShared || r->IsOpened || r->MipLevels != 1 || r->ArraySize < 9 || r->ArraySize > 16)
+        return NULL;
+    VGPU_VP_VIEWS *cache = InterlockedCompareExchangePointer(&r->Av1Views, NULL, NULL);
+    if (!cache) {
+        VGPU_VP_VIEWS *next = calloc(1, sizeof(*next));
+        if (!next) return NULL;
+        next->enumerator = enumerator;
+        next->texture = r->pResource;
+        ID3D11VideoProcessorEnumerator_AddRef(enumerator);
+        ID3D11Resource_AddRef(next->texture);
+        cache = InterlockedCompareExchangePointer(&r->Av1Views, next, NULL);
+        if (cache) vgpuAv1ReleaseViews(next);
+        else cache = next;
+    }
+    return cache->enumerator == enumerator && cache->texture == r->pResource ? cache : NULL;
+}
+
 static SIZE_T APIENTRY processor_input_size(D3D10DDI_HDEVICE device,
                                             const D3D11_1DDIARG_CREATEVIDEOPROCESSORINPUTVIEW *args)
 {
     (void)device;
     (void)args;
-    return sizeof(ID3D11VideoProcessorInputView *);
+    return sizeof(VGPU_VP_INPUT);
 }
 
 static HRESULT APIENTRY processor_input_create(D3D10DDI_HDEVICE device,
@@ -585,7 +737,7 @@ static HRESULT APIENTRY processor_input_create(D3D10DDI_HDEVICE device,
                                                  D3D11_1DDI_HRTVIDEOPROCESSORINPUTVIEW runtime)
 {
     (void)runtime;
-    const TRITON_RESOURCE *resource = args->hDrvResource.pDrvPrivate;
+    PTRITON_RESOURCE resource = args->hDrvResource.pDrvPrivate;
     if (!resource || !resource->pResource || resource->Format != DXGI_FORMAT_NV12 ||
         args->FourCC || args->FirstArraySlice >= resource->ArraySize || args->MipSlice >= resource->MipLevels)
         return E_INVALIDARG;
@@ -594,12 +746,33 @@ static HRESULT APIENTRY processor_input_create(D3D10DDI_HDEVICE device,
         .ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D,
         .Texture2D = { .MipSlice = args->MipSlice, .ArraySlice = args->FirstArraySlice },
     };
+    ID3D11VideoProcessorEnumerator *enumerator = *(ID3D11VideoProcessorEnumerator **)args->hDrvVideoProcessorEnum.pDrvPrivate;
+    VGPU_VP_INPUT *input = handle.pDrvPrivate;
+    input->id = resource->Av1Id;
+    input->layer = args->FirstArraySlice;
+    UINT64 stamp = vgpuAv1TraceBegin();
+    VGPU_VP_VIEWS *cache = ((PTRITON_DEVICE)device.pDrvPrivate)->Av1Bridge && enumerator
+                           ? processor_views(resource, enumerator) : NULL;
+    if (cache) {
+        input->view = __atomic_load_n(&cache->layers[args->FirstArraySlice], __ATOMIC_ACQUIRE);
+        if (input->view) {
+            ID3D11VideoProcessorInputView_AddRef(input->view);
+            vgpuAv1TraceEnd(stamp, 26, 0, 0, input->id, 0, args->FirstArraySlice);
+            return S_OK;
+        }
+    }
     ID3D11VideoDevice *video = NULL;
     HRESULT hr = vp_device(device, &video);
-    if (FAILED(hr))
-        return hr;
-    ID3D11VideoProcessorEnumerator *enumerator = *(ID3D11VideoProcessorEnumerator **)args->hDrvVideoProcessorEnum.pDrvPrivate;
-    hr = ID3D11VideoDevice_CreateVideoProcessorInputView(video, resource->pResource, enumerator, &desc, handle.pDrvPrivate);
+    if (FAILED(hr)) return hr;
+    hr = ID3D11VideoDevice_CreateVideoProcessorInputView(video, resource->pResource, enumerator, &desc, &input->view);
+    if (cache && SUCCEEDED(hr)) {
+        ID3D11VideoProcessorInputView *empty = NULL;
+        ID3D11VideoProcessorInputView_AddRef(input->view);
+        if (!__atomic_compare_exchange_n(&cache->layers[args->FirstArraySlice], &empty, input->view,
+                                         FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            ID3D11VideoProcessorInputView_Release(input->view);
+    }
+    vgpuAv1TraceEnd(stamp, 17, 0, 0, input->id, (UINT)hr, args->FirstArraySlice);
     ID3D11VideoDevice_Release(video);
     return hr;
 }
@@ -608,7 +781,7 @@ static void APIENTRY processor_input_destroy(D3D10DDI_HDEVICE device,
                                               D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW handle)
 {
     (void)device;
-    ID3D11VideoProcessorInputView_Release(*(ID3D11VideoProcessorInputView **)handle.pDrvPrivate);
+    ID3D11VideoProcessorInputView_Release(((VGPU_VP_INPUT *)handle.pDrvPrivate)->view);
 }
 
 typedef struct {
@@ -775,17 +948,22 @@ static HRESULT APIENTRY processor_blt(D3D10DDI_HDEVICE device, D3D11_1DDI_HVIDEO
     if (count != 1 || !streams || !streams->Enable || streams->PastFrames ||
         streams->FutureFrames || !streams->hInputSurface.pDrvPrivate)
         return E_INVALIDARG;
+    VGPU_VP_INPUT *input = streams->hInputSurface.pDrvPrivate;
+    UINT64 stamp = vgpuAv1TraceBegin();
     const D3D11_VIDEO_PROCESSOR_STREAM stream = {
         .Enable = TRUE,
         .OutputIndex = streams->OutputIndex,
         .InputFrameOrField = streams->InputFrameOrField,
-        .pInputSurface = *(ID3D11VideoProcessorInputView **)streams->hInputSurface.pDrvPrivate,
+        .pInputSurface = input->view,
     };
     ID3D11VideoProcessorOutputView *view = NULL;
     HRESULT hr = processor_output_for_texture(device, out.pDrvPrivate, &view);
     if (FAILED(hr))
         return hr;
-    return ID3D11VideoContext_VideoProcessorBlt(proc->context, proc->value, view, frame, 1, &stream);
+    hr = ID3D11VideoContext_VideoProcessorBlt(proc->context, proc->value, view, frame, 1, &stream);
+    /* Zero means that a previous driver did not record the consumer layer. */
+    vgpuAv1TraceEnd(stamp, 6, 0, frame, input->id, (UINT)hr, input->layer + 1);
+    return hr;
 }
 
 static void APIENTRY processor_background(D3D10DDI_HDEVICE device, D3D11_1DDI_HVIDEOPROCESSOR handle,

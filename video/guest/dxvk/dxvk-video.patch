@@ -1,0 +1,1312 @@
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -199,6 +199,34 @@
+   }
+
+
++  HRESULT D3D11ImmediateContext::PrepareNv12() {
++    D3D10DeviceLock lock = LockContext();
++    return m_videoContext.PrepareNv12();
++  }
++
++  HRESULT D3D11ImmediateContext::AcquireVideo(
++      const Rc<DxvkImage>& image, VkSemaphore* timeline, uint64_t* ready) {
++    D3D10DeviceLock lock = LockContext();
++    *timeline = VK_NULL_HANDLE;
++    *ready = 0;
++
++    // Tracking IDs are command-stream state. Consume initialization and
++    // previously recorded uses, but do not wait here for GPU completion.
++    EmitCs([image, timeline, ready] (DxvkContext* ctx) {
++      *timeline = ctx->videoDependency(*image, *ready);
++    });
++    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    return *timeline && *ready ? S_OK : E_FAIL;
++  }
++
++  void D3D11ImmediateContext::PublishVideo(
++      const Rc<DxvkImage>& image, const Rc<DxvkFence>& fence, uint64_t done) {
++    D3D10DeviceLock lock = LockContext();
++    EmitCs([image, fence, done] (DxvkContext*) {
++      image->publishVideo(fence, done);
++    });
++  }
++
+   HRESULT STDMETHODCALLTYPE D3D11ImmediateContext::Signal(
+           ID3D11Fence*                pFence,
+           UINT64                      Value) {
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -47,6 +47,10 @@
+             D3D11_CONTEXT_TYPE          ContextType,
+             HANDLE                      hEvent);
+
++    HRESULT PrepareNv12();
++    HRESULT AcquireVideo(const Rc<DxvkImage>& image, VkSemaphore* timeline, uint64_t* ready);
++    void PublishVideo(const Rc<DxvkImage>& image, const Rc<DxvkFence>& fence, uint64_t done);
++
+     HRESULT STDMETHODCALLTYPE Signal(
+             ID3D11Fence*                pFence,
+             UINT64                      Value);
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -3973,6 +3973,21 @@
+       return S_OK;
+     }
+     
++    if (riid == IID_EvqVideo3) {
++      *ppvObject = ref(static_cast<IEvqVideo3*>(&m_d3d11Interop));
++      return S_OK;
++    }
++
++    if (riid == IID_EvqVideo2) {
++      *ppvObject = ref(static_cast<IEvqVideo2*>(&m_d3d11Interop));
++      return S_OK;
++    }
++
++    if (riid == IID_EvqVideo1) {
++      *ppvObject = ref(static_cast<IEvqVideo1*>(&m_d3d11Interop));
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IDXGIVkInteropDevice)
+      || riid == __uuidof(IDXGIVkInteropDevice1)) {
+       *ppvObject = ref(&m_d3d11Interop);
+--- a/src/d3d11/d3d11_interop.cpp
++++ b/src/d3d11/d3d11_interop.cpp
+@@ -1,5 +1,6 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_interop.h"
++#include "d3d11_fence.h"
+ #include "d3d11_device.h"
+
+ #include "../dxvk/dxvk_adapter.h"
+@@ -37,6 +38,73 @@
+   }
+   
+   
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::GetVideoQueue(
++          VkDevice* device, VkQueue* queue, uint32_t* family) {
++    if (!device || !queue || !family) return E_INVALIDARG;
++    const auto& dxvk = m_device->GetDXVKDevice();
++    const auto& video = dxvk->queues().video;
++    if (!video.queueHandle) return DXGI_ERROR_UNSUPPORTED;
++    *device = dxvk->handle();
++    *queue = video.queueHandle;
++    *family = video.queueFamily;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::PrepareNv12() {
++    if (!m_device->GetDXVKDevice()->queues().videoDescriptors)
++      return DXGI_ERROR_UNSUPPORTED;
++    return m_device->GetContext()->PrepareNv12();
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::CreateTimeline(
++          ID3D11Fence** fence, VkSemaphore* semaphore) {
++    if (!fence || !semaphore) return E_INVALIDARG;
++    *semaphore = VK_NULL_HANDLE;
++    HRESULT hr = m_device->CreateFence(0, D3D11_FENCE_FLAG_NONE,
++        __uuidof(ID3D11Fence), reinterpret_cast<void**>(fence));
++    if (SUCCEEDED(hr)) {
++      const auto& timeline = static_cast<D3D11Fence*>(*fence)->GetFence();
++      timeline->markVideoTimeline();
++      *semaphore = timeline->handle();
++    }
++    return hr;
++  }
++
++  void STDMETHODCALLTYPE D3D11VkInterop::LockVideo() {
++    m_device->GetDXVKDevice()->lockVideoSubmission();
++  }
++
++  void STDMETHODCALLTYPE D3D11VkInterop::UnlockVideo() {
++    m_device->GetDXVKDevice()->unlockSubmission();
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::AcquireVideo(
++      ID3D11Resource* resource, VkImage image, VkSemaphore* timeline, uint64_t* ready) {
++    if (!resource || !image || !timeline || !ready)
++      return E_INVALIDARG;
++
++    auto texture = GetCommonTexture(resource);
++    if (!texture || !texture->GetImage()->info().videoFamilyCount
++     || texture->GetImage()->handle() != image)
++      return E_INVALIDARG;
++
++    return m_device->GetContext()->AcquireVideo(texture->GetImage(), timeline, ready);
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::PublishVideo(
++      ID3D11Resource* resource, ID3D11Fence* fence, uint64_t done) {
++    if (!resource || !fence || !done)
++      return E_INVALIDARG;
++
++    auto texture = GetCommonTexture(resource);
++    if (!texture || !texture->GetImage()->info().videoFamilyCount)
++      return E_INVALIDARG;
++
++    auto dxFence = static_cast<D3D11Fence*>(fence)->GetFence();
++    m_device->GetContext()->PublishVideo(texture->GetImage(), dxFence, done);
++    return S_OK;
++  }
++
+   void STDMETHODCALLTYPE D3D11VkInterop::GetVulkanHandles(
+           VkInstance*           pInstance,
+           VkPhysicalDevice*     pPhysDev,
+--- a/src/d3d11/d3d11_interop.h
++++ b/src/d3d11/d3d11_interop.h
+@@ -8,7 +8,33 @@
+
+   class D3D11Device;
+   
+-  class D3D11VkInterop : public ComObject<IDXGIVkInteropDevice1> {
++  // Private versioned COM interface. The public DXVK ABI is unchanged.
++  inline constexpr GUID IID_EvqVideo1 = { 0x69ee92bf, 0x9d47, 0x4d1c,
++    { 0x93, 0x7d, 0x33, 0x86, 0x31, 0x0a, 0x6d, 0x07 } };
++
++  struct IEvqVideo1 : public IUnknown {
++    virtual HRESULT STDMETHODCALLTYPE GetVideoQueue(VkDevice*, VkQueue*, uint32_t*) = 0;
++    virtual HRESULT STDMETHODCALLTYPE CreateTimeline(ID3D11Fence**, VkSemaphore*) = 0;
++    virtual void STDMETHODCALLTYPE LockVideo() = 0;
++    virtual void STDMETHODCALLTYPE UnlockVideo() = 0;
++  };
++
++  inline constexpr GUID IID_EvqVideo2 = { 0x7697b81a, 0x9d53, 0x4c27,
++    { 0x92, 0x0e, 0x6a, 0x9d, 0xfb, 0x40, 0x38, 0x63 } };
++
++  struct IEvqVideo2 : public IEvqVideo1 {
++    virtual HRESULT STDMETHODCALLTYPE AcquireVideo(ID3D11Resource*, VkImage, VkSemaphore*, uint64_t*) = 0;
++    virtual HRESULT STDMETHODCALLTYPE PublishVideo(ID3D11Resource*, ID3D11Fence*, uint64_t) = 0;
++  };
++
++  inline constexpr GUID IID_EvqVideo3 = { 0xe9622535, 0xffc5, 0x4bed,
++    { 0x85, 0x77, 0xe3, 0x9f, 0x2b, 0x9a, 0x1c, 0x32 } };
++
++  struct IEvqVideo3 : public IEvqVideo2 {
++    virtual HRESULT STDMETHODCALLTYPE PrepareNv12() = 0;
++  };
++
++  class D3D11VkInterop : public ComObject<IDXGIVkInteropDevice1>, public IEvqVideo3 {
+     
+   public:
+     
+@@ -26,6 +52,14 @@
+             REFIID                riid,
+             void**                ppvObject);
+     
++    HRESULT STDMETHODCALLTYPE PrepareNv12() override;
++    HRESULT STDMETHODCALLTYPE GetVideoQueue(VkDevice*, VkQueue*, uint32_t*) override;
++    HRESULT STDMETHODCALLTYPE CreateTimeline(ID3D11Fence**, VkSemaphore*) override;
++    void STDMETHODCALLTYPE LockVideo() override;
++    void STDMETHODCALLTYPE UnlockVideo() override;
++    HRESULT STDMETHODCALLTYPE AcquireVideo(ID3D11Resource*, VkImage, VkSemaphore*, uint64_t*) override;
++    HRESULT STDMETHODCALLTYPE PublishVideo(ID3D11Resource*, ID3D11Fence*, uint64_t) override;
++
+     void STDMETHODCALLTYPE GetVulkanHandles(
+             VkInstance*           pInstance,
+             VkPhysicalDevice*     pPhysDev,
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -5,6 +5,8 @@
+
+ #include "../util/util_shared_res.h"
+ #include "../util/util_win32_compat.h"
++
++#include "../dxvk/evq_video.h"
+
+ namespace dxvk {
+   
+@@ -238,6 +240,33 @@
+
+     if (m_11on12.Resource != nullptr)
+       vkImage = VkImage(m_11on12.VulkanHandle);
++
++    const auto& queues = m_device->GetDXVKDevice()->queues();
++    if (queues.video.queueHandle && !vkImage && !m_11on12.Resource &&
++        m_desc.Format == DXGI_FORMAT_NV12 && (m_desc.BindFlags & D3D11_BIND_DECODER) &&
++        m_desc.Usage == D3D11_USAGE_DEFAULT && m_desc.MipLevels == 1 &&
++        !m_desc.CPUAccessFlags && m_desc.SampleDesc.Count == 1 &&
++        imageInfo.sharing.mode != DxvkSharedHandleMode::Import) {
++      imageInfo.videoFamilies[0] = queues.graphics.queueFamily;
++      imageInfo.videoFamilies[1] = queues.video.queueFamily;
++      imageInfo.videoFamilyCount = 2;
++      if (queues.transfer.queueHandle && queues.transfer.queueFamily != queues.graphics.queueFamily &&
++          queues.transfer.queueFamily != queues.video.queueFamily)
++        imageInfo.videoFamilies[imageInfo.videoFamilyCount++] = queues.transfer.queueFamily;
++      if (queues.videoDescriptors && m_desc.ArraySize >= 9 && !m_desc.MiscFlags &&
++          !(m_desc.BindFlags & ~(D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE)) &&
++          evq::canReplacePlaneViews(imageInfo.flags) &&
++          imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && evq::directExtent(m_desc.Width, m_desc.Height)) {
++        // D3D11 decoder arrays cannot have plane SRVs. Their sampled VP
++        // view uses a YCbCr conversion, and the decoder view is video-only.
++        imageInfo.flags = 0;
++        imageInfo.viewFormatCount = 0;
++        imageInfo.viewFormats = nullptr;
++        imageInfo.usage = evq::directUsage;
++        imageInfo.stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
++      }
++    }
+
+     if (!vkImage)
+       m_image = m_device->GetDXVKDevice()->createImage(imageInfo, memoryProperties);
+@@ -1253,7 +1282,7 @@
+        || pInfo->pNext != nullptr)
+         return E_INVALIDARG;
+
+-      pInfo->flags          = 0;
++      pInfo->flags          = info.videoFamilyCount ? info.flags : 0;
+       pInfo->imageType      = info.type;
+       pInfo->format         = info.format;
+       pInfo->extent         = info.extent;
+@@ -1262,8 +1291,9 @@
+       pInfo->samples        = info.sampleCount;
+       pInfo->tiling         = info.tiling;
+       pInfo->usage          = info.usage;
+-      pInfo->sharingMode    = VK_SHARING_MODE_EXCLUSIVE;
+-      pInfo->queueFamilyIndexCount = 0;
++      pInfo->sharingMode    = info.videoFamilyCount ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
++      pInfo->queueFamilyIndexCount = info.videoFamilyCount;
++      pInfo->pQueueFamilyIndices = info.videoFamilyCount ? info.videoFamilies : nullptr;
+       pInfo->initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
+     }
+     
+--- a/src/d3d11/d3d11_video.cpp
++++ b/src/d3d11/d3d11_video.cpp
+@@ -4,11 +4,35 @@
+ #include "d3d11_video.h"
+
+ #include <d3d11_video_blit_frag.h>
+-#include <d3d11_video_blit_vert.h>
++#include "evq_nv12.h"
+
+ #include "../dxvk/dxvk_shader_spirv.h"
+
+ namespace dxvk {
++
++  class EvqNv12Pipeline : public RcObject {
++  public:
++    Rc<vk::DeviceFn> api;
++    evq::Nv12Pipeline<vk::DeviceFn> renderer;
++
++    explicit EvqNv12Pipeline(const Rc<DxvkDevice>& device)
++    : api(device->vkd()), renderer(api.ptr(), device->queues().videoDescriptors) { }
++  };
++
++  // Keep the descriptor, conversion and source alive through GPU retirement.
++  class EvqNv12Binding : public RcObject {
++  public:
++    Rc<EvqNv12Pipeline> pipeline;
++    Rc<DxvkImage> image;
++    evq::Nv12Layer layer;
++
++    EvqNv12Binding(const Rc<EvqNv12Pipeline>& owner, const Rc<DxvkImage>& src)
++    : pipeline(owner), image(src) { }
++
++    ~EvqNv12Binding() {
++      pipeline->renderer.release(layer);
++    }
++  };
+
+   D3D11VideoProcessorEnumerator::D3D11VideoProcessorEnumerator(
+           D3D11Device*            pDevice,
+@@ -211,6 +235,14 @@
+     m_layers.baseArrayLayer = viewInfo.layerIndex;
+     m_layers.layerCount = viewInfo.layerCount;
+     m_layers.mipLevel = viewInfo.mipIndex;
++
++    // Immutable decoder arrays have one combined sampled view. Creating
++    // the normal pair of R8 / RG8 image views would require mutable format.
++    if (viewInfo.usage == VK_IMAGE_USAGE_SAMPLED_BIT
++     && (m_image->info().usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) {
++      m_isYCbCr = true;
++      return;
++    }
+
+     // Create shadow image if we know that the base image is incompatible
+     // with the required usage flags and cannot be relocated.
+@@ -1206,6 +1238,25 @@
+     const D3D11_VIDEO_PROCESSOR_STREAM*   pStreams) {
+     D3D10DeviceLock lock = m_ctx->LockContext();
+
++    if (!pVideoProcessor || !pOutputView || (StreamCount && !pStreams))
++      return E_INVALIDARG;
++
++    for (uint32_t i = 0; i < StreamCount; i++) {
++      if (!pStreams[i].Enable)
++        continue;
++      if (!pStreams[i].pInputSurface)
++        return E_INVALIDARG;
++      auto& input = static_cast<D3D11VideoProcessorInputView*>(pStreams[i].pInputSurface)->GetCommon();
++      if (input.GetImage()->info().usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) {
++        auto state = static_cast<D3D11VideoProcessor*>(pVideoProcessor)->GetStreamState(i);
++        if (!state || StreamCount != 1 || pStreams[i].PastFrames || pStreams[i].FutureFrames ||
++            pStreams[i].OutputIndex || pStreams[i].InputFrameOrField)
++          return E_INVALIDARG;
++        auto& output = static_cast<D3D11VideoProcessorOutputView*>(pOutputView)->GetCommon();
++        return BlitNv12(input, output, *state);
++      }
++    }
++
+     m_ctx->EmitCs([] (DxvkContext* ctx) {
+       ctx->beginDebugLabel(vk::makeLabel(0x59eaff, "Video blit"));
+     });
+@@ -1396,6 +1447,96 @@
+
+     ApplyColorMatrix(pColorMatrix, pretransform);
+     ApplyColorMatrix(pColorMatrix, UseBt709 ? bt709 : bt601);
++  }
++
++
++  // No image, descriptor allocation, CS emission or GPU synchronization.
++  // Publish only complete objects. A failed hint leaves the lazy path intact.
++  HRESULT D3D11VideoContext::PrepareNv12() {
++    if (m_nv12)
++      return S_FALSE;
++    try {
++      Rc<EvqNv12Pipeline> pipe = new EvqNv12Pipeline(m_device);
++      VkResult vr = pipe->renderer.init();
++      if (vr != VK_SUCCESS) {
++        Logger::warn(str::format("D3D11: Failed to initialize NV12 pipeline: ", vr));
++        return E_FAIL;
++      }
++      m_nv12 = std::move(pipe);
++      return S_OK;
++    } catch (const std::bad_alloc&) {
++      return E_OUTOFMEMORY;
++    } catch (const DxvkError&) {
++      return E_FAIL;
++    }
++  }
++
++  HRESULT D3D11VideoContext::BlitNv12(
++      const D3D11VideoProcessorView& input,
++      const D3D11VideoProcessorView& output,
++      const D3D11VideoProcessorStreamState& state) {
++    auto target = output.GetViews()[0];
++    if (!target || target->info().format != VK_FORMAT_B8G8R8A8_UNORM ||
++        target->image()->info().sampleCount != VK_SAMPLE_COUNT_1_BIT ||
++        (state.rotationEnabled && state.rotation != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY) ||
++        state.frameFormat != D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE)
++      return E_INVALIDARG;
++
++    auto image = input.GetImage();
++    auto layer = input.GetImageSubresource().baseArrayLayer;
++    auto extent = image->info().extent;
++    auto dest = target->mipLevelExtent(0);
++    auto valid = [] (RECT r, VkExtent3D e) {
++      return r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top
++          && uint32_t(r.right) <= e.width && uint32_t(r.bottom) <= e.height;
++    };
++    RECT src = state.srcRectEnabled ? state.srcRect : RECT{0, 0, LONG(extent.width), LONG(extent.height)};
++    RECT dst = state.dstRectEnabled ? state.dstRect : RECT{0, 0, LONG(dest.width), LONG(dest.height)};
++    if (!valid(src, extent) || !valid(dst, dest))
++      return E_INVALIDARG;
++
++    evq::Nv12Params params = {
++      { float(src.left), float(src.top), float(src.right - src.left), float(src.bottom - src.top) },
++      { 1.f / extent.width, 1.f / extent.height,
++        state.colorSpace.Nominal_Range == D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235 ? 1.f : 0.f,
++        state.colorSpace.YCbCr_Matrix ? 1.f : 0.f },
++    };
++    VkViewport viewport = { float(dst.left), float(dst.top),
++      float(dst.right - dst.left), float(dst.bottom - dst.top), 0.f, 1.f };
++    VkExtent2D size = { dest.width, dest.height };
++
++    if (!m_nv12) {
++      HRESULT hr = PrepareNv12();
++      if (FAILED(hr))
++        return hr;
++    }
++    if (!input.m_nv12) {
++      Rc<EvqNv12Binding> binding = new EvqNv12Binding(m_nv12, image);
++      VkResult vr = m_nv12->renderer.bind(binding->layer, image->handle(), layer);
++      if (vr != VK_SUCCESS) {
++        Logger::err(str::format("D3D11: Failed to bind NV12 layer: ", vr));
++        return E_FAIL;
++      }
++      input.m_nv12 = std::move(binding);
++    }
++
++    CopyBaseImageToShadow(output);
++    m_ctx->EmitCs([binding = input.m_nv12, layer, target, params, viewport, size] (DxvkContext* ctx) {
++      DxvkImageUsageInfo usage = { };
++      usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++      usage.stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++      usage.access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++      if (!ctx->ensureImageCompatibility(target->image(), usage)) {
++        Logger::err("D3D11: Failed to relocate NV12 output");
++        return;
++      }
++      auto commands = ctx->prepareVideoDraw(binding->image, layer, target);
++      binding->pipeline->renderer.draw(commands->videoBuffer(), binding->layer, target->handle(),
++        target->getLayout(), size, viewport, params);
++      commands->track(binding);
++    });
++    CopyShadowToBaseImage(output);
++    return S_OK;
+   }
+
+
+@@ -1518,8 +1659,18 @@
+       uboData.isPlanar = cViews[1] != nullptr;
+       uboData.exportMode = cExportMode;
+
+-      if (cSrcIsYCbCr && !cDstIsYCbCr)
++      if (cSrcIsYCbCr && !cDstIsYCbCr) {
++        // The planar shader already expands studio Y. Expand studio Cr/Cb
++        // (16..240 around 128) before the matrix subtracts 0.5. Restrict
++        // this to the opt-in AV1 NV12 path and leave other formats alone.
++        if (cImage->info().videoFamilyCount && uboData.isPlanar
++         && cStreamState.colorSpace.Nominal_Range == D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235) {
++          uboData.colorMatrix[0][0] = uboData.colorMatrix[2][2] = 255.0f / 224.0f;
++          uboData.colorMatrix[0][3] = uboData.colorMatrix[2][3] = -16.0f / 224.0f;
++        }
++
+         ApplyYCbCrMatrix(uboData.colorMatrix, cStreamState.colorSpace.YCbCr_Matrix);
++      }
+
+       if (cStreamState.colorSpace.Nominal_Range) {
+         uboData.yMin = 0.0627451f;
+--- a/src/d3d11/d3d11_video.h
++++ b/src/d3d11/d3d11_video.h
+@@ -3,6 +3,9 @@
+ #include "d3d11_device.h"
+
+ namespace dxvk {
++
++  class EvqNv12Binding;
++  class EvqNv12Pipeline;
+
+   static constexpr uint32_t D3D11_VK_VIDEO_STREAM_COUNT = 8;
+
+@@ -185,10 +188,13 @@
+
+   private:
+
++    friend class D3D11VideoContext;
++
+     Com<ID3D11Resource>                   m_resource;
+
+     Rc<DxvkImage>                         m_image;
+     Rc<DxvkImage>                         m_shadow;
++    mutable Rc<EvqNv12Binding>            m_nv12;
+
+     VkImageSubresourceLayers              m_layers = { };
+
+@@ -284,6 +290,9 @@
+       const Rc<DxvkDevice>&         Device);
+
+     ~D3D11VideoContext();
++
++    // Caller holds the immediate context lock.
++    HRESULT PrepareNv12();
+
+     ULONG STDMETHODCALLTYPE AddRef();
+
+@@ -669,6 +678,11 @@
+     Rc<DxvkShader>          m_vs;
+     Rc<DxvkShader>          m_fs;
+     Rc<DxvkBuffer>          m_ubo;
++    Rc<EvqNv12Pipeline>     m_nv12;
++
++    HRESULT BlitNv12(const D3D11VideoProcessorView& input,
++                     const D3D11VideoProcessorView& output,
++                     const D3D11VideoProcessorStreamState& state);
+
+     VkExtent2D m_dstExtent      = { 0u, 0u };
+     float      m_dstSizeFact[2] = { 1.0f, 1.0f };
+--- /dev/null
++++ b/src/d3d11/evq_nv12.h
+@@ -0,0 +1,197 @@
++#pragma once
++#include <d3d11_video_blit_vert.h>
++#include <evq_nv12_frag.h>
++
++namespace dxvk::evq {
++
++  struct Nv12Params {
++    float source[4]; // Rect in texels
++    float scale[4];  // Inverse extent, limited range, matrix selector
++  };
++
++  struct Nv12Layer {
++    VkImageView view = VK_NULL_HANDLE;
++    VkDescriptorPool pool = VK_NULL_HANDLE;
++    VkDescriptorSet set = VK_NULL_HANDLE;
++  };
++
++  // Device-local pipeline. One immutable sampler and conversion serve all
++  // decoder layers. A layer gets a stable descriptor for its whole lifetime.
++  template<typename Dispatch>
++  class Nv12Pipeline {
++    Dispatch* vk;
++    VkDevice device;
++    VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
++    VkSampler sampler = VK_NULL_HANDLE;
++    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
++    VkPipelineLayout layout = VK_NULL_HANDLE;
++    VkPipeline pipeline = VK_NULL_HANDLE;
++    uint32_t descriptors;
++
++  public:
++    Nv12Pipeline(Dispatch* api, uint32_t count)
++    : vk(api), device(api->device()), descriptors(count) { }
++
++    Nv12Pipeline(const Nv12Pipeline&) = delete;
++    Nv12Pipeline& operator=(const Nv12Pipeline&) = delete;
++
++    ~Nv12Pipeline() {
++      if (pipeline) vk->vkDestroyPipeline(device, pipeline, nullptr);
++      if (layout) vk->vkDestroyPipelineLayout(device, layout, nullptr);
++      if (setLayout) vk->vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
++      if (sampler) vk->vkDestroySampler(device, sampler, nullptr);
++      if (conversion) vk->vkDestroySamplerYcbcrConversion(device, conversion, nullptr);
++    }
++
++    VkResult init() {
++      VkSamplerYcbcrConversionCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO };
++      ci.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      ci.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
++      ci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
++      ci.xChromaOffset = ci.yChromaOffset = VK_CHROMA_LOCATION_MIDPOINT;
++      ci.chromaFilter = VK_FILTER_NEAREST;
++      VkResult hr = vk->vkCreateSamplerYcbcrConversion(device, &ci, nullptr, &conversion);
++      if (hr) return hr;
++
++      VkSamplerYcbcrConversionInfo converted = { VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, nullptr, conversion };
++      VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, &converted };
++      si.minFilter = si.magFilter = VK_FILTER_NEAREST;
++      si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      si.maxAnisotropy = 1.0f;
++      hr = vk->vkCreateSampler(device, &si, nullptr, &sampler);
++      if (hr) return hr;
++
++      VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++                                               1u, VK_SHADER_STAGE_FRAGMENT_BIT, &sampler };
++      VkDescriptorSetLayoutCreateInfo di = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
++      di.bindingCount = 1;
++      di.pBindings = &binding;
++      hr = vk->vkCreateDescriptorSetLayout(device, &di, nullptr, &setLayout);
++      if (hr) return hr;
++
++      VkPushConstantRange pc = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Nv12Params) };
++      VkPipelineLayoutCreateInfo li = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
++      li.setLayoutCount = li.pushConstantRangeCount = 1;
++      li.pSetLayouts = &setLayout;
++      li.pPushConstantRanges = &pc;
++      hr = vk->vkCreatePipelineLayout(device, &li, nullptr, &layout);
++      if (hr) return hr;
++
++      VkPipelineShaderStageCreateInfo stages[2] = {};
++      for (unsigned i = 0; i < 2; i++) {
++        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++        stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
++        stages[i].pName = "main";
++        VkShaderModuleCreateInfo sm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
++        sm.pCode = i ? evq_nv12_frag : d3d11_video_blit_vert;
++        sm.codeSize = i ? sizeof(evq_nv12_frag) : sizeof(d3d11_video_blit_vert);
++        hr = vk->vkCreateShaderModule(device, &sm, nullptr, &stages[i].module);
++        if (hr) {
++          if (i) vk->vkDestroyShaderModule(device, stages[0].module, nullptr);
++          return hr;
++        }
++      }
++
++      VkPipelineVertexInputStateCreateInfo vertex = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
++      VkPipelineInputAssemblyStateCreateInfo assembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
++      assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
++      VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
++      vp.viewportCount = vp.scissorCount = 1;
++      VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
++      rs.lineWidth = 1.0f;
++      VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
++      ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++      VkPipelineColorBlendAttachmentState color = {};
++      color.colorWriteMask = 0xf;
++      VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
++      blend.attachmentCount = 1;
++      blend.pAttachments = &color;
++      VkDynamicState settings[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
++      VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
++      dynamic.dynamicStateCount = 2;
++      dynamic.pDynamicStates = settings;
++      VkFormat target = VK_FORMAT_B8G8R8A8_UNORM;
++      VkPipelineRenderingCreateInfo render = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
++      render.colorAttachmentCount = 1;
++      render.pColorAttachmentFormats = &target;
++
++      VkGraphicsPipelineCreateInfo pi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &render };
++      pi.stageCount = 2;
++      pi.pStages = stages;
++      pi.pVertexInputState = &vertex;
++      pi.pInputAssemblyState = &assembly;
++      pi.pViewportState = &vp;
++      pi.pRasterizationState = &rs;
++      pi.pMultisampleState = &ms;
++      pi.pColorBlendState = &blend;
++      pi.pDynamicState = &dynamic;
++      pi.layout = layout;
++      hr = vk->vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &pi, nullptr, &pipeline);
++      for (auto& stage : stages)
++        vk->vkDestroyShaderModule(device, stage.module, nullptr);
++      return hr;
++    }
++
++    VkResult bind(Nv12Layer& layer, VkImage image, uint32_t index) const {
++      VkSamplerYcbcrConversionInfo yuv = { VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO, nullptr, conversion };
++      VkImageViewUsageCreateInfo usage = { VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, &yuv, VK_IMAGE_USAGE_SAMPLED_BIT };
++      VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage };
++      vi.image = image;
++      vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
++      vi.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, index, 1 };
++      VkResult hr = vk->vkCreateImageView(device, &vi, nullptr, &layer.view);
++      if (hr) return hr;
++
++      VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptors };
++      VkDescriptorPoolCreateInfo pool = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
++      pool.maxSets = pool.poolSizeCount = 1;
++      pool.pPoolSizes = &size;
++      hr = vk->vkCreateDescriptorPool(device, &pool, nullptr, &layer.pool);
++      if (hr) return hr;
++      VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
++      ai.descriptorPool = layer.pool;
++      ai.descriptorSetCount = 1;
++      ai.pSetLayouts = &setLayout;
++      hr = vk->vkAllocateDescriptorSets(device, &ai, &layer.set);
++      if (hr) return hr;
++
++      VkDescriptorImageInfo src = { sampler, layer.view, VK_IMAGE_LAYOUT_GENERAL };
++      VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
++      write.dstSet = layer.set;
++      write.descriptorCount = 1;
++      write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++      write.pImageInfo = &src;
++      vk->vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
++      return VK_SUCCESS;
++    }
++
++    void release(Nv12Layer& layer) const {
++      if (layer.pool) vk->vkDestroyDescriptorPool(device, layer.pool, nullptr);
++      if (layer.view) vk->vkDestroyImageView(device, layer.view, nullptr);
++      layer = {};
++    }
++
++    void draw(VkCommandBuffer cmd, const Nv12Layer& src, VkImageView dst, VkImageLayout dstLayout,
++              VkExtent2D size, const VkViewport& viewport, const Nv12Params& params) const {
++      VkRect2D area = { { 0, 0 }, size };
++      VkRenderingAttachmentInfo target = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++      target.imageView = dst;
++      target.imageLayout = dstLayout;
++      target.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++      target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++      VkRenderingInfo rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO };
++      rendering.renderArea = area;
++      rendering.layerCount = rendering.colorAttachmentCount = 1;
++      rendering.pColorAttachments = &target;
++      vk->vkCmdBeginRendering(cmd, &rendering);
++      vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++      vk->vkCmdSetViewport(cmd, 0, 1, &viewport);
++      vk->vkCmdSetScissor(cmd, 0, 1, &area);
++      vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &src.set, 0, nullptr);
++      vk->vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), &params);
++      vk->vkCmdDraw(cmd, 3, 1, 0, 0);
++      vk->vkCmdEndRendering(cmd);
++    }
++  };
++}
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -63,6 +63,7 @@
+
+ d3d11_shaders = files([
+   'shaders/d3d11_video_blit_frag.frag',
++  'shaders/evq_nv12_frag.frag',
+   'shaders/d3d11_video_blit_vert.vert',
+   'shaders/d3d11_composition_frag.frag',
+   'shaders/d3d11_composition_vert.vert',
+--- /dev/null
++++ b/src/d3d11/shaders/evq_nv12_frag.frag
+@@ -0,0 +1,37 @@
++#version 450
++
++layout(location = 0) in vec2 uv;
++layout(location = 0) out vec4 result;
++layout(set = 0, binding = 0) uniform sampler2D decoded;
++layout(push_constant) uniform Parameters {
++  vec4 source;           // left, top, width, height in luma texels
++  vec4 scale;            // inverse texture size, studio range, BT.709
++};
++
++void main() {
++  vec2 lo = source.xy;
++  vec2 hi = lo + source.zw - 1.0;
++  vec2 p = clamp(lo + uv * source.zw - 0.5, lo, hi);
++  vec2 f = fract(p);
++  vec3 rgb = vec3(0);
++  for (int i = 0; i < 4; i++) {
++    vec2 tap = vec2(i & 1, i >> 1);
++    vec2 pos = min(floor(p) + tap, hi);
++    // RGB_IDENTITY exposes Cr, Y, Cb in the R, G, B channels. Sample
++    // exact texel centres. Never interpolate across padded decoder rows.
++    vec3 raw = textureLod(decoded, (pos + 0.5) * scale.xy, 0.0).rgb;
++    float y = raw.g;
++    vec2 crcb = raw.rb - 128.0 / 255.0;
++    if (scale.z != 0.0) {
++      y = clamp((255.0 * y - 16.0) / 219.0, 0.0, 1.0);
++      crcb *= 255.0 / 224.0;
++    }
++    vec4 k = scale.w != 0.0
++        ? vec4(1.574800, -0.468124, -0.187324, 1.855600)
++        : vec4(1.402000, -0.714136, -0.344136, 1.772000);
++    vec2 weight = mix(vec2(1.0) - f, f, tap);
++    rgb += (weight.x * weight.y) * (vec3(y) +
++      vec3(k.x * crcb.x, dot(k.yz, crcb), k.w * crcb.y));
++  }
++  result = vec4(rgb, 1.0);
++}
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -4,6 +4,8 @@
+ #include "dxvk_adapter.h"
+ #include "dxvk_device.h"
+ #include "dxvk_instance.h"
++#include "evq_video.h"
++#include "../util/util_env.h"
+
+ namespace dxvk {
+
+@@ -209,6 +211,96 @@
+   }
+
+
++  // Decoder arrays need not be mutable. Probe the exact profile and usage
++  // before enabling combined NV12 sampling on the explicit direct path.
++  static uint32_t evqEnableNv12(const Rc<vk::InstanceFn>& vk, VkPhysicalDevice gpu, void* next) {
++    if (!vk->vkGetPhysicalDeviceVideoFormatPropertiesKHR)
++      return 0;
++
++    VkPhysicalDeviceVulkan11Features available = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
++    VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &available };
++    vk->vkGetPhysicalDeviceFeatures2(gpu, &features);
++    if (!available.samplerYcbcrConversion)
++      return 0;
++
++    VkVideoDecodeAV1ProfileInfoKHR av1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR };
++    av1.stdProfile = STD_VIDEO_AV1_PROFILE_MAIN;
++    VkVideoProfileInfoKHR profile = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &av1 };
++    profile.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
++    profile.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
++    profile.lumaBitDepth = profile.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
++    VkVideoProfileListInfoKHR list = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1u, &profile };
++    VkPhysicalDeviceVideoFormatInfoKHR query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR,
++                                                &list, evq::directUsage };
++    VkVideoFormatPropertiesKHR formats[32] = {};
++    uint32_t count = 32;
++    for (auto& f : formats) f.sType = VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR;
++    if (vk->vkGetPhysicalDeviceVideoFormatPropertiesKHR(gpu, &query, &count, formats) != VK_SUCCESS)
++      return 0;
++    VkFormatProperties fp;
++    vk->vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, &fp);
++    if (std::none_of(formats, formats + count, [&](const auto& p) {
++        return evq::canSampleVideo(p, fp.optimalTilingFeatures, available.samplerYcbcrConversion); }))
++      return 0;
++
++    VkPhysicalDeviceImageFormatInfo2 info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &list };
++    info.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++    info.type = VK_IMAGE_TYPE_2D;
++    info.tiling = VK_IMAGE_TILING_OPTIMAL;
++    info.usage = evq::directUsage;
++    VkSamplerYcbcrConversionImageFormatProperties desc =
++      { VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES };
++    VkImageFormatProperties2 props = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &desc };
++    if (vk->vkGetPhysicalDeviceImageFormatProperties2(gpu, &info, &props) != VK_SUCCESS ||
++        !desc.combinedImageSamplerDescriptorCount || props.imageFormatProperties.maxArrayLayers < 9)
++      return 0;
++
++    for (auto p = static_cast<VkBaseOutStructure*>(next); p; p = p->pNext) {
++      if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
++        reinterpret_cast<VkPhysicalDeviceVulkan11Features*>(p)->samplerYcbcrConversion = VK_TRUE;
++        return desc.combinedImageSamplerDescriptorCount;
++      }
++    }
++    return 0;
++  }
++
++  // An extra queue is requested only for the explicit EVQ D3D11 AV1 path.
++  // An older ICD, a safe-mode retry or a shared graphics queue is ineligible.
++  static uint32_t evqVideoFamily(const Rc<vk::InstanceFn>& vk, VkPhysicalDevice gpu) {
++    VkPhysicalDeviceProperties properties;
++    vk->vkGetPhysicalDeviceProperties(gpu, &properties);
++    if (properties.apiVersion < VK_API_VERSION_1_3 ||
++        !std::strstr(properties.deviceName, "Virtio-GPU Venus"))
++      return VK_QUEUE_FAMILY_IGNORED;
++    uint32_t n = 0;
++    if (vk->vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, nullptr) || !n || n > 4096)
++      return VK_QUEUE_FAMILY_IGNORED;
++    std::vector<VkExtensionProperties> exts(n);
++    if (vk->vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, exts.data()))
++      return VK_QUEUE_FAMILY_IGNORED;
++    for (auto name : { VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
++                       VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME }) {
++      if (std::none_of(exts.begin(), exts.end(), [name](auto& e) {
++            return !std::strcmp(name, e.extensionName); }))
++        return VK_QUEUE_FAMILY_IGNORED;
++    }
++    n = 0;
++    vk->vkGetPhysicalDeviceQueueFamilyProperties2(gpu, &n, nullptr);
++    if (!n || n > 64)
++      return VK_QUEUE_FAMILY_IGNORED;
++    std::vector<VkQueueFamilyVideoPropertiesKHR> video(n,
++      { VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR });
++    std::vector<VkQueueFamilyProperties2> families(n, { VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2 });
++    for (uint32_t i = 0; i < n; i++)
++      families[i].pNext = &video[i];
++    vk->vkGetPhysicalDeviceQueueFamilyProperties2(gpu, &n, families.data());
++    for (uint32_t i = 0; i < n; i++) {
++      if (evq::usable(families[i].queueFamilyProperties, video[i].videoCodecOperations))
++        return i;
++    }
++    return VK_QUEUE_FAMILY_IGNORED;
++  }
++
+   Rc<DxvkDevice> DxvkAdapter::createDevice(bool safeMode) {
+     auto vk = m_instance->vki();
+
+@@ -276,6 +368,33 @@
+     }
+
+     caps.queryDeviceQueues(&queueCount, queues.data());
++
++    uint32_t videoFamily = VK_QUEUE_FAMILY_IGNORED;
++    float videoPriority = 1.0f;
++    const auto videoMode = env::getEnvVar("EVQ_AV1_OUTPUT");
++    if (!safeMode && evq::requested(env::getEnvVar("EVQ_AV1_BACKEND"), videoMode)) {
++      videoFamily = evqVideoFamily(vk, m_handle);
++      for (const auto& queue : queues)
++        if (queue.queueFamilyIndex == videoFamily) videoFamily = VK_QUEUE_FAMILY_IGNORED;
++      if (videoFamily != VK_QUEUE_FAMILY_IGNORED) {
++        for (auto name : { VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
++                           VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME }) {
++          if (std::none_of(extensionNames.begin(), extensionNames.end(),
++              [name](auto ext) { return !std::strcmp(name, ext); }))
++            extensionNames.push_back(name);
++        }
++        VkDeviceQueueCreateInfo video = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
++        video.queueFamilyIndex = videoFamily;
++        video.queueCount = 1;
++        video.pQueuePriorities = &videoPriority;
++        queues.push_back(video);
++      }
++    }
++
++    uint32_t videoDescriptors = 0;
++    if (videoFamily != VK_QUEUE_FAMILY_IGNORED &&
++        (videoMode == "direct" || videoMode == "tracked" || videoMode == "queued"))
++      videoDescriptors = evqEnableNv12(vk, m_handle, features->pNext);
+
+     // Create the actual Vulkan device
+     VkDeviceCreateInfo deviceInfo = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+@@ -301,6 +420,8 @@
+     deviceQueues.graphics = getDeviceQueue(vkd, caps, queueMapping.graphics);
+     deviceQueues.transfer = getDeviceQueue(vkd, caps, queueMapping.transfer);
+     deviceQueues.sparse   = getDeviceQueue(vkd, caps, queueMapping.sparse);
++    deviceQueues.video    = getDeviceQueue(vkd, caps, { videoFamily, 0u });
++    deviceQueues.videoDescriptors = videoDescriptors;
+
+     return new DxvkDevice(m_instance, this, vkd, caps, deviceQueues, DxvkQueueCallback());
+   }
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -1,6 +1,7 @@
+ #pragma once
+
+ #include <limits>
++#include <type_traits>
+
+ #include "dxvk_bind_mask.h"
+ #include "dxvk_buffer.h"
+@@ -19,9 +20,12 @@
+ #include "dxvk_sparse.h"
+ #include "dxvk_stats.h"
+
++#include "evq_video.h"
++
+ namespace dxvk {
+
+   class DxvkCheckpointBuffer;
++  class DxvkImage;
+
+   /**
+    * \brief Immediate descriptor write
+@@ -248,6 +252,11 @@
+     
+     DxvkCommandList(DxvkDevice* device);
+     ~DxvkCommandList();
++
++    VkCommandBuffer videoBuffer() {
++      m_cmd.execCommands = true;
++      return getCmdBuffer(DxvkCmdBuffer::ExecBuffer);
++    }
+     
+     /**
+      * \brief Submits command list
+@@ -351,18 +360,21 @@
+      */
+     template<typename T>
+     void track(Rc<T>&& object, DxvkAccess access) {
++      consumeVideoWrite(object.ptr());
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(std::move(object), access);
+     }
+
+     template<typename T>
+     void track(const Rc<T>& object, DxvkAccess access) {
++      consumeVideoWrite(object.ptr());
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(object.ptr(), access);
+     }
+
+     template<typename T>
+     void track(T* object, DxvkAccess access) {
++      consumeVideoWrite(object);
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(object, access);
+     }
+@@ -403,7 +415,11 @@
+      * \param [in] value Value to wait for
+      */
+     void waitFence(Rc<DxvkFence> fence, uint64_t value) {
+-      if (fence->getValue() < value)
++      // A graphics consumer must acquire the video queue's writes, even
++      // when the completion value is already visible on the CPU.
++      if (unlikely(fence->isVideoTimeline()))
++        evq::addWait(m_waitSemaphores, DxvkFenceValuePair(std::move(fence), value));
++      else if (fence->getValue() < value)
+         m_waitSemaphores.emplace_back(std::move(fence), value);
+     }
+     
+@@ -1353,6 +1369,17 @@
+     }
+
+   private:
++
++    template<typename T>
++    void consumeVideoWrite(T* object) {
++      // Capture the semaphore even when the tracker can reuse its reference.
++      // Polling a counter on the CPU cannot replace GPU memory visibility.
++      if constexpr (std::is_same_v<T, DxvkImage>) {
++        if (unlikely(object->hasVideoWrite()))
++          evq::addWait(m_waitSemaphores, object->takeVideoWrite());
++      }
++    }
++
+     
+     DxvkDevice*               m_device;
+     Rc<vk::DeviceFn>          m_vkd;
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -7,6 +7,7 @@
+
+ #include "dxvk_device.h"
+ #include "dxvk_context.h"
++#include "evq_video.h"
+
+ namespace dxvk {
+   
+@@ -157,6 +158,37 @@
+       m_endLatencyTracking = true;
+   }
+
++
++  Rc<DxvkCommandList> DxvkContext::prepareVideoDraw(
++      const Rc<DxvkImage>& src, uint32_t layer, const Rc<DxvkImageView>& dst) {
++    endCurrentPass(true);
++    invalidateState();
++    auto range = src->getAvailableSubresources();
++    range.baseArrayLayer = layer;
++    range.layerCount = 1;
++    DxvkResourceAccess access[] = {
++      DxvkResourceAccess(*src, range, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
++        VK_ACCESS_2_SHADER_READ_BIT, false),
++      DxvkResourceAccess(*dst, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, false),
++    };
++    syncResources(DxvkCmdBuffer::ExecBuffer, 2u, access);
++    m_cmd->track(src, DxvkAccess::Read);
++    m_cmd->track(dst->image(), DxvkAccess::Write);
++    return m_cmd;
++  }
++
++
++  VkSemaphore DxvkContext::videoDependency(const DxvkImage& image, uint64_t& ready) {
++    // A split list may have several tracking IDs. Its final signal covers all
++    // of them. Flushing is necessary only for a pending use or initial clear.
++    ready = image.getTrackId();
++    if (evq::needsFlush(ready, m_submitLastId)) {
++      flushCommandList(nullptr, nullptr);
++      ready = m_submitLastId;
++    }
++    return m_trackingFence->handle();
++  }
+
+   void DxvkContext::flushCommandList(
+     const VkDebugUtilsLabelEXT*       reason,
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -90,6 +90,11 @@
+      */
+     void endLatencyTracking(
+       const Rc<DxvkLatencyTracker>&     tracker);
++
++    VkSemaphore videoDependency(const DxvkImage& image, uint64_t& ready);
++
++    Rc<DxvkCommandList> prepareVideoDraw(const Rc<DxvkImage>& src, uint32_t layer,
++                                         const Rc<DxvkImageView>& dst);
+
+     /**
+      * \brief Flushes command buffer
+--- a/src/dxvk/dxvk_descriptor_pool.h
++++ b/src/dxvk/dxvk_descriptor_pool.h
+@@ -97,7 +97,7 @@
+     dxvk::mutex m_mutex;
+
+     small_vector<DescriptorPool, 64u> m_pools;
+-    std::pair<size_t, DescriptorPool> m_pool = { };
++    std::pair<size_t, DescriptorPool> m_pool{0u, DescriptorPool{}};
+
+     std::pair<size_t, DescriptorPool> getNextPool();
+
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -69,6 +69,8 @@
+     DxvkDeviceQueue graphics;
+     DxvkDeviceQueue transfer;
+     DxvkDeviceQueue sparse;
++    DxvkDeviceQueue video;
++    uint32_t videoDescriptors = 0;
+   };
+   
+   /**
+@@ -692,6 +694,12 @@
+      * from one thread at a time, external libraries need
+      * to lock the queue before submitting command buffers.
+      */
++    void lockVideoSubmission() {
++      // Dedicated video queue. Serialize vkDeviceWaitIdle and queue use
++      // without draining the graphics submission worker.
++      m_submissionQueue.lockDeviceQueue();
++    }
++
+     void lockSubmission() {
+       m_submissionQueue.synchronize();
+       m_submissionQueue.lockDeviceQueue();
+--- a/src/dxvk/dxvk_fence.h
++++ b/src/dxvk/dxvk_fence.h
+@@ -66,6 +66,10 @@
+     VkSemaphore handle() const {
+       return m_semaphore;
+     }
++
++    // Set by the video bridge before the fence leaves the creating thread.
++    void markVideoTimeline() { m_video = true; }
++    bool isVideoTimeline() const { return m_video; }
+     
+     /**
+      * \brief D3DKMT sync object local handle
+@@ -137,6 +141,7 @@
+     Rc<vk::DeviceFn>                m_vkd;
+     DxvkFenceCreateInfo             m_info;
+     VkSemaphore                     m_semaphore;
++    bool                            m_video = false;
+     D3DKMT_HANDLE                   m_kmtLocal = 0;
+     D3DKMT_HANDLE                   m_kmtGlobal = 0;
+
+--- a/src/dxvk/dxvk_graphics_state.h
++++ b/src/dxvk/dxvk_graphics_state.h
+@@ -778,7 +778,7 @@
+     V* find(const K& k) const {
+       // If the number of variants is small, avoid computing the
+       // state hash since that is somewhat expensive to do
+-      uint32_t mask = m_table.mask.load(std::memory_order::memory_order_acquire);
++      uint32_t mask = m_table.mask.load(std::memory_order_acquire);
+
+       bool useSimple = !(mask & (mask - 1u));
+
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -193,7 +193,7 @@
+
+
+   bool DxvkImage::canRelocate() const {
+-    return !m_imageInfo.mapPtr && !m_shared && !m_stableAddress
++    return !m_info.videoFamilyCount && !m_imageInfo.mapPtr && !m_shared && !m_stableAddress
+         && !(m_info.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+   }
+
+@@ -304,6 +304,22 @@
+
+     if ((m_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && formatList.viewFormatCount)
+       formatList.pNext = std::exchange(imageInfo.pNext, &formatList);
++
++    // Coincident output and DPB on a private decoder array. All nodes
++    // here live through createImageResource, including the requirements query.
++    VkVideoDecodeAV1ProfileInfoKHR av1 = { VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR };
++    VkVideoProfileInfoKHR profile = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR };
++    VkVideoProfileListInfoKHR profiles = { VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR };
++    if (imageInfo.usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) {
++      av1.stdProfile = STD_VIDEO_AV1_PROFILE_MAIN;
++      profile.pNext = &av1;
++      profile.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
++      profile.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
++      profile.lumaBitDepth = profile.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
++      profiles.profileCount = 1;
++      profiles.pProfiles = &profile;
++      profiles.pNext = std::exchange(imageInfo.pNext, &profiles);
++    }
+
+     // Set up external memory parameters for shared images
+     VkExternalMemoryImageCreateInfo externalInfo = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+@@ -587,7 +603,9 @@
+     info.samples = m_info.sampleCount;
+     info.tiling = m_info.tiling;
+     info.usage = m_info.usage | usageInfo.usage;
+-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    info.sharingMode = m_info.videoFamilyCount ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
++    info.queueFamilyIndexCount = m_info.videoFamilyCount;
++    info.pQueueFamilyIndices = m_info.videoFamilyCount ? m_info.videoFamilies : nullptr;
+     info.initialLayout = m_info.initialLayout;
+
+     return info;
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -74,6 +74,10 @@
+
+     // Shared handle info
+     DxvkSharedHandleInfo sharing = { };
++
++    // Set only on decoder textures shared with a separate video family.
++    uint32_t videoFamilyCount = 0;
++    uint32_t videoFamilies[3] = { };
+
+     // Debug name
+     const char* debugName = nullptr;
+@@ -472,7 +476,21 @@
+     const DxvkImageCreateInfo& info() const {
+       return m_info;
+     }
+-    
++
++    // Only accessed by the owning immediate context's command stream,
++    // never on imported or exported resources.
++    void publishVideo(const Rc<DxvkFence>& fence, uint64_t done) {
++      m_videoWrite = DxvkFenceValuePair(fence, done);
++    }
++
++    bool hasVideoWrite() const {
++      return m_videoWrite.fence != nullptr;
++    }
++
++    DxvkFenceValuePair takeVideoWrite() {
++      return std::exchange(m_videoWrite, DxvkFenceValuePair(nullptr, 0u));
++    }
++
+     /**
+      * \brief Memory type flags
+      * 
+@@ -849,6 +867,7 @@
+     VkShaderStageFlags          m_shaderStages = 0u;
+
+     DxvkImageCreateInfo         m_info        = { };
++    DxvkFenceValuePair          m_videoWrite  = { nullptr, 0u };
+
+     uint32_t                    m_version     = 0u;
+     bool                        m_shared      = false;
+--- /dev/null
++++ b/src/dxvk/evq_video.h
+@@ -0,0 +1,63 @@
++#pragma once
++#include <string_view>
++#include <utility>
++#include <cstdint>
++
++namespace dxvk::evq {
++
++  inline bool requested(std::string_view backend, std::string_view output) {
++    return backend == "venus" && (output == "copy" || output == "async"
++        || output == "direct" || output == "tracked" || output == "queued");
++  }
++
++  constexpr VkImageUsageFlags directUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
++      | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
++      | VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
++
++  inline bool canSampleVideo(const VkVideoFormatPropertiesKHR& p, VkFormatFeatureFlags features, bool conversion) {
++    return conversion && (features & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT)
++        && p.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && p.imageTiling == VK_IMAGE_TILING_OPTIMAL
++        && p.imageType == VK_IMAGE_TYPE_2D && (p.imageUsageFlags & directUsage) == directUsage;
++  }
++
++  inline bool canReplacePlaneViews(VkImageCreateFlags flags) {
++    // Both are added solely for per-plane views of multi-plane images.
++    // A profile-specific combined sampler replaces those views together.
++    constexpr VkImageCreateFlags planeViews = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
++                                          | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
++    return !(flags & ~planeViews);
++  }
++
++  // The coded height is checked separately by the video decoder. FFmpeg
++  // rounds a 1080-line AV1 surface up to the next multiple of 128.
++  inline bool directExtent(uint32_t w, uint32_t h) {
++    return w >= 128 && h >= 128 && w <= 1920 && h <= 1152
++        && !(w % 16) && !(h % 16);
++  }
++
++  inline bool needsFlush(uint64_t tracked, uint64_t submitted) {
++    return !tracked || tracked > submitted;
++  }
++
++  // Multiple frames on one decoder share a monotonically increasing GPU
++  // timeline. A command list must not wait twice on the same semaphore.
++  template<typename List, typename Wait>
++  void addWait(List& waits, Wait dependency) {
++    for (auto& item : waits) {
++      if (item.fence == dependency.fence) {
++        if (item.value < dependency.value)
++          item.value = dependency.value;
++        return;
++      }
++    }
++    waits.emplace_back(std::move(dependency));
++  }
++
++  inline bool usable(const VkQueueFamilyProperties& q, VkVideoCodecOperationFlagsKHR codecs) {
++    constexpr auto required = VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_TRANSFER_BIT;
++    return q.queueCount && (q.queueFlags & required) == required
++        && !(q.queueFlags & VK_QUEUE_GRAPHICS_BIT)
++        && (codecs & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR);
++  }
++
++}
+--- a/src/vulkan/vulkan_loader.h
++++ b/src/vulkan/vulkan_loader.h
+@@ -105,6 +105,7 @@
+     VULKAN_FN(vkGetPhysicalDeviceFeatures);
+     VULKAN_FN(vkGetPhysicalDeviceFeatures2);
+     VULKAN_FN(vkGetPhysicalDeviceFormatProperties);
++    VULKAN_FN(vkGetPhysicalDeviceVideoFormatPropertiesKHR);
+     VULKAN_FN(vkGetPhysicalDeviceFormatProperties2);
+     VULKAN_FN(vkGetPhysicalDeviceProperties2);
+     VULKAN_FN(vkGetPhysicalDeviceImageFormatProperties);
+@@ -248,6 +249,8 @@
+     VULKAN_FN(vkCreatePipelineLayout);
+     VULKAN_FN(vkDestroyPipelineLayout);
+     VULKAN_FN(vkCreateSampler);
++    VULKAN_FN(vkCreateSamplerYcbcrConversion);
++    VULKAN_FN(vkDestroySamplerYcbcrConversion);
+     VULKAN_FN(vkDestroySampler);
+     VULKAN_FN(vkCreateDescriptorSetLayout);
+     VULKAN_FN(vkDestroyDescriptorSetLayout);

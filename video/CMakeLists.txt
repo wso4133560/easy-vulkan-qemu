@@ -13,16 +13,77 @@ target_include_directories(evq_video INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(evq_video INTERFACE Threads::Threads)
 
 if(BUILD_TESTING)
-    foreach(test IN ITEMS frames pool surfaces)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        include(CheckLanguage)
+        check_language(C)
+        if(CMAKE_C_COMPILER)
+            enable_language(C)
+            add_executable(video_venus_clock tools/venus_clock.c)
+            target_compile_features(video_venus_clock PRIVATE c_std_11)
+        endif()
+    endif()
+    foreach(test IN ITEMS frames pool surfaces window_blt window_feedback window_submit window_ticket window_consumer window_pool window_region)
         add_executable(video_${test} tests/${test}.cpp)
         target_link_libraries(video_${test} PRIVATE evq_video)
         add_test(NAME video_${test} COMMAND video_${test})
     endforeach()
+    add_test(NAME video_window_submit_enabled COMMAND video_window_submit 1)
+    add_test(NAME video_window_submit_trace COMMAND video_window_submit 1 trace)
+    add_test(NAME video_window_submit_control COMMAND video_window_submit 0 trace)
+    add_test(NAME video_window_submit_invalid COMMAND video_window_submit 10 trace)
+    if(WIN32 AND MINGW)
+        enable_language(C)
+        # These probes require a visible desktop or an elevated ETW session.
+        # Build them explicitly. Never open a window or request UAC in CTest.
+        add_executable(video_window_visual EXCLUDE_FROM_ALL tests/window_visual_win32.cpp)
+        target_compile_features(video_window_visual PRIVATE cxx_std_17)
+        target_link_libraries(video_window_visual PRIVATE dcomp d3d11 dxgi dxguid dwmapi gdi32)
+        add_executable(video_window_pair EXCLUDE_FROM_ALL tests/window_pair_win32.c)
+        target_link_libraries(video_window_pair PRIVATE d3d11 dxgi dxguid dwmapi gdi32)
+        add_executable(video_window_route EXCLUDE_FROM_ALL tools/window_route_win32.c)
+        target_link_libraries(video_window_route PRIVATE advapi32 tdh)
+        add_executable(video_window_spare tests/window_spare_win32.c)
+        add_executable(video_window_slot tests/window_slot_win32.c)
+        add_test(NAME video_window_slot COMMAND video_window_slot)
+        set_tests_properties(video_window_slot PROPERTIES TIMEOUT 20)
+        add_test(NAME video_window_spare COMMAND video_window_spare)
+        set_tests_properties(video_window_spare PROPERTIES TIMEOUT 20)
+    endif()
     # The offline audit must not make Python a requirement for the core.
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME video_presentation COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/presentation.py")
+        add_test(NAME video_venus_timeline COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_venus_timeline.py")
+        add_test(NAME video_profile COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_profile.py")
+        add_test(NAME video_copy_clock COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_venus_copy_clock.py")
+        add_test(NAME video_window_timing COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_timing.py")
+        add_test(NAME video_window_producer COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_producer.py")
+        add_test(NAME video_window_pool_trace COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_pool.py")
+        add_test(NAME video_window_handoff COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_handoff.py")
+        add_test(NAME video_window_receipts COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_receipts.py")
+        add_test(NAME video_edge_window COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_window.py")
+        add_test(NAME video_edge_readback COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_readback.py")
+        add_test(NAME video_venus_placement COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_venus_placement.py")
+        add_test(NAME video_edge_selection COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_selection.py")
+        add_test(NAME video_edge_startup COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_startup.py")
+        add_test(NAME video_display_clock COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_display_clock.py")
+        add_test(NAME video_edge_wake COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_wake.py")
     endif()
 endif()
 

@@ -1,0 +1,211 @@
+--- /dev/null
++++ b/src/dxvk/evq_map_clock.h
+@@ -0,0 +1,52 @@
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <windows.h>
++
++namespace dxvk::mclock {
++  struct Entry { uint64_t start, end; uint32_t tid, stage; };
++  struct Snapshot { uint32_t count, version; Entry entries[64]; };
++  inline constexpr GUID id = {0xedeaa138,0x8621,0x45ef,{0xa6,0xa8,0x5b,0xd2,0x91,0xa1,0x7b,0xbe}};
++  inline constexpr uint32_t marker = 0x88003201u;
++  inline SRWLOCK lock = SRWLOCK_INIT;
++  inline Entry history[256]{};
++  inline size_t written = 0;
++  inline thread_local bool reading = false;
++  inline bool enabled() {
++    static const bool trace = [] {
++      wchar_t opt[4] = {};
++      return GetEnvironmentVariableW(L"EVQ_AV1_TRACE", opt, 4) == 1 && opt[0] == L'1';
++    }();
++    return trace;
++  }
++  inline uint64_t now() {
++    static const uint64_t f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return uint64_t(v.QuadPart); }();
++    LARGE_INTEGER v; QueryPerformanceCounter(&v);
++    return uint64_t(v.QuadPart)/f*1000000 + uint64_t(v.QuadPart)%f*1000000/f;
++  }
++  struct Span {
++    uint32_t stage;
++    uint64_t start;
++    Span(uint32_t kind, bool active=true) : stage(kind), start(active && enabled() ? now() : 0) { }
++    ~Span() {
++      if (!start) return;
++      auto end=now();
++      if ((stage==61 || stage==62 || stage==63) && end-start<80) return;
++      const Entry e={start,end,GetCurrentThreadId(),stage};
++      AcquireSRWLockExclusive(&lock);
++      history[written++ % 256]=e;
++      ReleaseSRWLockExclusive(&lock);
++    }
++  };
++  inline Snapshot snapshot(uint64_t origin) {
++    Snapshot s={};
++    s.version=marker;
++    AcquireSRWLockShared(&lock);
++    for (size_t n=0;n<256 && n<written && s.count<64;++n) {
++      auto e=history[(written-1-n)%256];
++      if (e.end+35000>=origin) s.entries[s.count++]=e;
++    }
++    ReleaseSRWLockShared(&lock);
++    return s;
++  }
++}
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -9,6 +9,8 @@
+ constexpr static uint32_t MinFlushIntervalUs = 750;
+ constexpr static uint32_t IncFlushIntervalUs = 250;
+ constexpr static uint32_t MaxPendingSubmits  = 6;
++
++#include "../dxvk/evq_map_clock.h"
+ 
+ namespace dxvk {
+   
+@@ -355,8 +357,19 @@
+         static_cast<D3D11Buffer*>(pResource),
+         MapType, MapFlags, pMappedResource);
+     } else {
++      UINT cookie=0, size=sizeof(cookie);
++      const bool trace = MapType == D3D11_MAP_READ && mclock::enabled() &&
++        SUCCEEDED(pResource->GetPrivateData(mclock::id,&size,&cookie)) &&
++        size==sizeof(cookie) && cookie==mclock::marker;
++      const uint64_t origin=trace ? mclock::now() : 0;
++      mclock::reading=trace;
+       hr = MapImage(GetCommonTexture(pResource),
+         Subresource, MapType, MapFlags, pMappedResource);
++      mclock::reading=false;
++      if (trace) {
++        auto snapshot=mclock::snapshot(origin);
++        pResource->SetPrivateData(mclock::id,sizeof(snapshot),&snapshot);
++      }
+     }
+ 
+     // vgpu: VGPU_TRACE_MAP=1 logs CPU readbacks (Map READ*) with their first bytes
+@@ -923,6 +936,7 @@
+ 
+ 
+   void D3D11ImmediateContext::SynchronizeCsThread(uint64_t SequenceNumber) {
++    mclock::Span clock(57, mclock::reading);
+     D3D10DeviceLock lock = LockContext();
+ 
+     // Dispatch current chunk so that all commands
+@@ -964,6 +978,7 @@
+           uint64_t                          SequenceNumber,
+           D3D11_MAP                         MapType,
+           UINT                              MapFlags) {
++    mclock::Span clock(58, mclock::reading);
+     // Determine access type to wait for based on map mode
+     DxvkAccess access = MapType == D3D11_MAP_READ
+       ? DxvkAccess::Write
+@@ -994,10 +1009,12 @@
+     } else {
+       // Make sure pending commands using the resource get
+       // executed on the the GPU if we have to wait for it
+-      ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false);
++      { mclock::Span flush(64, mclock::reading);
++        ExecuteFlush(GpuFlushType::ImplicitSynchronization, nullptr, false); }
+       SynchronizeCsThread(SequenceNumber);
+ 
+-      m_device->waitForResource(Resource, access);
++      { mclock::Span wait(59, mclock::reading);
++        m_device->waitForResource(Resource, access); }
+       return true;
+     }
+   }
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -5,6 +5,8 @@
+ #include "dxvk_device.h"
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
++
++#include "../dxvk/evq_map_clock.h"
+ 
+ namespace dxvk {
+ 
+@@ -251,8 +253,10 @@
+     info.pDynamicState        = &dyInfo;
+     info.basePipelineIndex    = -1;
+ 
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(),
+-      VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
++    VkResult vr;
++    { mclock::Span create(63);
++      vr = vk->vkCreateGraphicsPipelines(vk->device(),
++      VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline); }
+ 
+     if (vr)
+       throw DxvkError("Failed to create vertex input pipeline library");
+@@ -535,8 +539,10 @@
+     info.pDynamicState        = &dyInfo;
+     info.basePipelineIndex    = -1;
+ 
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(),
+-      VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
++    VkResult vr;
++    { mclock::Span create(63);
++      vr = vk->vkCreateGraphicsPipelines(vk->device(),
++      VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline); }
+ 
+     if (vr)
+       throw DxvkError("Failed to create vertex input pipeline library");
+@@ -1085,6 +1091,7 @@
+ 
+   DxvkGraphicsPipelineHandle DxvkGraphicsPipeline::getPipelineHandle(
+     const DxvkGraphicsPipelineStateInfo& state) {
++    mclock::Span clock(62);
+     DxvkGraphicsPipelineInstance* instance = this->findInstance(state);
+ 
+     if (unlikely(!instance)) {
+@@ -1392,7 +1399,9 @@
+       flags.pNext = std::exchange(info.pNext, &flags);
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
++    VkResult vr;
++    { mclock::Span create(63);
++      vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline); }
+ 
+     if (vr && vr != VK_PIPELINE_COMPILE_REQUIRED_EXT)
+       Logger::err(str::format("DxvkGraphicsPipeline: Failed to create base pipeline: ", vr));
+@@ -1497,7 +1506,9 @@
+       flags.pNext = std::exchange(info.pNext, &flags);
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
++    VkResult vr;
++    { mclock::Span create(63);
++      vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline); }
+ 
+     if (vr != VK_SUCCESS) {
+       Logger::err(str::format("DxvkGraphicsPipeline: Failed to compile pipeline: ", vr));
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -8,6 +8,8 @@
+ #include "dxvk_device.h"
+ #include "dxvk_context.h"
+ #include "evq_video.h"
++
++#include "../dxvk/evq_map_clock.h"
+ 
+ namespace dxvk {
+   
+@@ -691,6 +693,7 @@
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            srcExtent) {
++    mclock::Span clock(60, srcExtent.width==32 && srcExtent.height==32);
+     bool useFb = !formatsAreBufferCopyCompatible(srcImage->info().format, dstFormat);
+ 
+     if (useFb) {
+@@ -8314,6 +8317,7 @@
+   
+   template<bool Indexed, bool Indirect, bool Resolve>
+   bool DxvkContext::commitGraphicsState() {
++    mclock::Span clock(61);
+     if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
+       if (unlikely(!this->updateGraphicsPipeline()))
+         return false;

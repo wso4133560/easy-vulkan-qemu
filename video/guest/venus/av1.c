@@ -1,14 +1,13 @@
-/* DXVA AV1 -> KHR_video_decode_av1. One decoder owns one device/queue and
- * one reusable set of input, DPB and output resources. No IV42 transactions. */
+/* DXVA AV1 -> KHR_video_decode_av1. The reference path owns its device.
+ * GPU output borrows a DXVK device and a dedicated video + transfer queue. */
 #include "av1.h"
-#include "params.h"
+#include "pipeline.h"
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
 
-#define EVQ_NV12 VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
 #define EVQ_IMAGE_USAGE (VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | \
                          VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
 #define INSTANCE_FUNCTIONS(X) \
@@ -24,15 +23,25 @@
     X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) \
     X(CreateImageView) X(DestroyImageView) X(AllocateMemory) X(FreeMemory) X(MapMemory) X(UnmapMemory) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(ResetCommandPool) \
-    X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) \
+    X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) X(CmdCopyImage) \
     X(CmdBeginVideoCodingKHR) X(CmdControlVideoCodingKHR) X(CmdDecodeVideoKHR) X(CmdEndVideoCodingKHR) \
-    X(CreateFence) X(DestroyFence) X(ResetFences) X(QueueSubmit) X(WaitForFences) X(DeviceWaitIdle)
+    X(CreateFence) X(DestroyFence) X(ResetFences) X(QueueSubmit) X(WaitForFences) X(QueueWaitIdle) X(GetFenceStatus)
 
 typedef struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint8_t *mapped;
+    VkDeviceSize capacity;
 } mapped_buffer;
+
+typedef struct {
+    VkCommandPool pool;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    mapped_buffer input;
+    int pending;
+    evq_av1_target target;
+} evq_frame;
 
 struct evq_av1 {
 #ifdef _WIN32
@@ -61,16 +70,34 @@ struct evq_av1 {
     VkImage image;
     VkDeviceMemory image_memory;
     VkImageView view;
-    VkCommandPool pool;
-    VkCommandBuffer cmd;
-    VkFence fence;
-    mapped_buffer input, output;
-    VkDeviceSize align;
+    evq_av1_gpu external;
+    enum evq_av1_output request, path;
+    evq_frame slots[EVQ_INFLIGHT], *current;
+    uint32_t index, depth;
+    evq_surface_set surfaces;
+    evq_av1_target array;
+    mapped_buffer output, small_inputs;
+    VkDeviceSize align, offset_align;
     evq_sequence seq;
     evq_history history;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-    int borrowed, initialized, in_flight, failed;
+    evq_av1_observer observer;
+    void *user;
+    int borrowed, initialized, failed;
 };
+
+void evq_av1_observe(evq_av1 *d, evq_av1_observer observer, void *user)
+{
+    if (d) {
+        d->observer = observer;
+        d->user = user;
+    }
+}
+
+static void observe(evq_av1 *d, enum evq_av1_event event, int begin)
+{
+    if (d->observer) d->observer(d->user, event, begin);
+}
 
 static int fail(evq_av1_error *err, const char *where, int32_t result)
 {
@@ -177,6 +204,7 @@ static int configure_profile(evq_av1 *d, evq_av1_error *err)
          caps.minBitstreamBufferSizeAlignment && caps.minBitstreamBufferSizeAlignment <= EVQ_BITSTREAM,
          "unsupported AV1 capabilities");
     d->align = caps.minBitstreamBufferSizeAlignment;
+    d->offset_align = caps.minBitstreamBufferOffsetAlignment;
     d->extent.width = roundup(d->size.width, caps.pictureAccessGranularity.width);
     d->extent.height = roundup(d->size.height, caps.pictureAccessGranularity.height);
     NEED(d->size.width >= caps.minCodedExtent.width && d->size.height >= caps.minCodedExtent.height &&
@@ -193,7 +221,8 @@ static int configure_profile(evq_av1 *d, evq_av1_error *err)
     CHECK(d->GetPhysicalDeviceVideoFormatPropertiesKHR(d->gpu, &formats, &count, props));
     for (uint32_t i = 0; i < count; ++i)
         if (props[i].format == EVQ_NV12 && props[i].imageTiling == VK_IMAGE_TILING_OPTIMAL &&
-            props[i].imageType == VK_IMAGE_TYPE_2D) found = 1;
+            props[i].imageType == VK_IMAGE_TYPE_2D &&
+            (props[i].imageUsageFlags & EVQ_IMAGE_USAGE) == EVQ_IMAGE_USAGE) found = 1;
     NEED(found, "no transferable NV12 DPB");
     return 1;
 }
@@ -211,11 +240,17 @@ static int device_create(evq_av1 *d, evq_av1_error *err)
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q,
         .enabledExtensionCount = 3, .ppEnabledExtensionNames = extensions,
     };
-    CHECK(d->CreateDevice(d->gpu, &ci, NULL, &d->device));
+    if (d->external.device)
+        d->device = d->external.device;
+    else
+        CHECK(d->CreateDevice(d->gpu, &ci, NULL, &d->device));
 #define FETCH(fn) d->fn = (PFN_vk##fn)d->GetDeviceProcAddr(d->device, "vk" #fn); NEED(d->fn, "vk" #fn);
     DEVICE_FUNCTIONS(FETCH)
 #undef FETCH
-    d->GetDeviceQueue(d->device, d->family, 0, &d->queue);
+    if (d->external.device)
+        d->queue = d->external.queue;
+    else
+        d->GetDeviceQueue(d->device, d->family, 0, &d->queue);
     NEED(d->queue, "missing video queue");
     VkExtensionProperties std = {VK_STD_VULKAN_VIDEO_CODEC_AV1_DECODE_EXTENSION_NAME,
                                  VK_STD_VULKAN_VIDEO_CODEC_AV1_DECODE_SPEC_VERSION};
@@ -286,47 +321,88 @@ static int make_buffer(evq_av1 *d, mapped_buffer *b, VkDeviceSize bytes, int sou
     void *mapped = NULL;
     CHECK(d->MapMemory(d->device, b->memory, 0, VK_WHOLE_SIZE, 0, &mapped));
     b->mapped = mapped;
+    b->capacity = bytes;
     return 1;
 }
 
-static int resources_create(evq_av1 *d, evq_av1_error *err)
+static int dpb_create(evq_av1 *d, const evq_av1_target *target, evq_av1_error *err)
 {
-    if (!make_buffer(d, &d->input, roundup(EVQ_BITSTREAM, (uint32_t)d->align), 1, err) ||
-        !make_buffer(d, &d->output, d->size.width * d->size.height * 3 / 2, 0, err)) return 0;
-    VkImageCreateInfo image = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &d->profiles,
-        .imageType = VK_IMAGE_TYPE_2D, .format = EVQ_NV12,
-        .extent = {d->extent.width, d->extent.height, 1}, .mipLevels = 1, .arrayLayers = EVQ_DPB,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = EVQ_IMAGE_USAGE,
+    uint32_t layers = EVQ_DPB;
+    if (d->path == EVQ_OUTPUT_DIRECT) {
+        d->array = *target;
+        if (d->array.retain) d->array.retain(d->array.owner);
+        d->image = target->image;
+        layers = target->layers;
+    } else {
+        VkImageCreateInfo image = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &d->profiles,
+            .imageType = VK_IMAGE_TYPE_2D, .format = EVQ_NV12,
+            .extent = {d->extent.width, d->extent.height, 1}, .mipLevels = 1, .arrayLayers = EVQ_DPB,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = EVQ_IMAGE_USAGE,
+        };
+        CHECK(d->CreateImage(d->device, &image, NULL, &d->image));
+        VkMemoryRequirements req;
+        d->GetImageMemoryRequirements(d->device, d->image, &req);
+        if (!allocate(d, &req, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &d->image_memory, err)) return 0;
+        CHECK(d->BindImageMemory(d->device, d->image, d->image_memory, 0));
+    }
+    /* A borrowed decoder array may also be sampled. The DPB view is
+     * video-only. Its separate graphics view owns the YCbCr conversion. */
+    VkImageViewUsageCreateInfo video = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = EVQ_VIDEO_USAGE,
     };
-    CHECK(d->CreateImage(d->device, &image, NULL, &d->image));
-    VkMemoryRequirements req;
-    d->GetImageMemoryRequirements(d->device, d->image, &req);
-    if (!allocate(d, &req, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &d->image_memory, err)) return 0;
-    CHECK(d->BindImageMemory(d->device, d->image, d->image_memory, 0));
     VkImageViewCreateInfo view = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = d->image,
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &video, .image = d->image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY, .format = EVQ_NV12,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, EVQ_DPB},
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers},
     };
     CHECK(d->CreateImageView(d->device, &view, NULL, &d->view));
+    return 1;
+}
+
+static int frame_create(evq_av1 *d, evq_frame *f, evq_av1_error *err)
+{
+    if (!d->external.device &&
+        !make_buffer(d, &f->input, roundup(EVQ_BITSTREAM, (uint32_t)d->align), 1, err)) return 0;
     VkCommandPoolCreateInfo pool = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = d->family,
     };
-    CHECK(d->CreateCommandPool(d->device, &pool, NULL, &d->pool));
+    CHECK(d->CreateCommandPool(d->device, &pool, NULL, &f->pool));
     VkCommandBufferAllocateInfo cmd = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = d->pool,
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = f->pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    CHECK(d->AllocateCommandBuffers(d->device, &cmd, &d->cmd));
+    CHECK(d->AllocateCommandBuffers(d->device, &cmd, &f->cmd));
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    CHECK(d->CreateFence(d->device, &fence, NULL, &d->fence));
+    CHECK(d->CreateFence(d->device, &fence, NULL, &f->fence));
     return 1;
 }
 
-static int realize(evq_av1 *d, evq_av1_error *err)
+static int realize(evq_av1 *d, const evq_av1_target *target, evq_av1_error *err)
 {
-    return device_create(d, err) && bind_session(d, err) && resources_create(d, err);
+    if (!device_create(d, err) || !bind_session(d, err) || !dpb_create(d, target, err)) return 0;
+    if (!target && !make_buffer(d, &d->output, d->size.width * d->size.height * 3 / 2, 0, err))
+        return 0;
+    d->depth = d->path >= EVQ_OUTPUT_ASYNC ? EVQ_INFLIGHT : 1;
+    /* Materialize extra bitstream slots only when the pipeline fills. */
+    return frame_create(d, &d->slots[0], err);
+}
+
+int evq_av1_attach(evq_av1 *d, const evq_av1_gpu *gpu, enum evq_av1_output mode, evq_av1_error *err)
+{
+    if (err) *err = (evq_av1_error){0};
+    NEED(d && d->borrowed && !d->failed && !d->device && !d->external.device &&
+         gpu && gpu->device && gpu->queue && gpu->family == d->family &&
+         !!gpu->lock == !!gpu->unlock && mode >= EVQ_OUTPUT_COPY && mode <= EVQ_OUTPUT_DIRECT,
+         "invalid external video device");
+    d->external = *gpu;
+    d->request = mode;
+    return 1;
+}
+
+enum evq_av1_output evq_av1_output_mode(const evq_av1 *d)
+{
+    return d ? d->path : EVQ_OUTPUT_CPU;
 }
 
 int evq_av1_open_on(evq_av1 **out, uint32_t width, uint32_t height, unsigned flags,
@@ -343,7 +419,7 @@ int evq_av1_open_on(evq_av1 **out, uint32_t width, uint32_t height, unsigned fla
     d->size = (VkExtent2D){width, height};
     evq_av1_reset_history(&d->history);
     if (!choose_adapter(d, flags, adapter, err) || !configure_profile(d, err) ||
-        (!(flags & EVQ_AV1_DEFER_RESOURCES) && !realize(d, err))) {
+        (!(flags & EVQ_AV1_DEFER_RESOURCES) && !realize(d, NULL, err))) {
         evq_av1_close(d);
         return 0;
     }
@@ -356,10 +432,59 @@ int evq_av1_open(evq_av1 **out, uint32_t width, uint32_t height, unsigned flags,
     return evq_av1_open_on(out, width, height, flags, NULL, err);
 }
 
+static void release_target(evq_av1_target *t)
+{
+    if (t->release) t->release(t->owner);
+    *t = (evq_av1_target){0};
+}
+
+static int retire(evq_av1 *d, evq_frame *f, evq_av1_error *err)
+{
+    if (!f->pending) return 1;
+    enum evq_av1_event event = d->depth == 1 ? EVQ_FENCE : EVQ_RETIRE;
+    observe(d, event, 1);
+    VkResult result = d->depth == 1 ? VK_NOT_READY : d->GetFenceStatus(d->device, f->fence);
+    if (result == VK_NOT_READY)
+        result = d->WaitForFences(d->device, 1, &f->fence, VK_TRUE, UINT64_C(15000000000));
+    observe(d, event, 0);
+    if (result != VK_SUCCESS) {
+        d->failed = 1;
+        return fail(err, "completion fence", result);
+    }
+    f->pending = 0;
+    release_target(&f->target);
+    return 1;
+}
+
+int evq_av1_drain(evq_av1 *d, evq_av1_error *err)
+{
+    if (err) *err = (evq_av1_error){0};
+    NEED(d, "missing decoder");
+    for (unsigned i = 0; i < d->depth; i++)
+        if (!retire(d, &d->slots[i], err)) return 0;
+    return 1;
+}
+
+static void release_dpb(evq_av1 *d)
+{
+    if (d->view) d->DestroyImageView(d->device, d->view, NULL);
+    if (d->path == EVQ_OUTPUT_DIRECT) release_target(&d->array);
+    else if (d->image) d->DestroyImage(d->device, d->image, NULL);
+    if (d->image_memory) d->FreeMemory(d->device, d->image_memory, NULL);
+    d->image = VK_NULL_HANDLE;
+    d->view = VK_NULL_HANDLE;
+    d->image_memory = VK_NULL_HANDLE;
+}
+
 int evq_av1_restart(evq_av1 *d, uint32_t width, uint32_t height)
 {
-    if (!d || !d->device || d->failed || d->in_flight || width != d->size.width || height != d->size.height)
+    if (!d || !d->device || d->failed || width != d->size.width || height != d->size.height ||
+        !evq_av1_drain(d, NULL))
         return 0;
+    evq_av1_observe(d, NULL, NULL);
+    if (d->path == EVQ_OUTPUT_DIRECT) release_dpb(d);
+    d->surfaces = (evq_surface_set){0};
+    d->index = 0;
     evq_av1_reset_history(&d->history);
     /* Discard every DPB layer on the next start. Sequence parameters are
      * immutable and can be reused only if the new header matches exactly. */
@@ -374,23 +499,73 @@ static void release_buffer(evq_av1 *d, mapped_buffer *b)
     if (b->memory) d->FreeMemory(d->device, b->memory, NULL);
 }
 
+uint64_t evq_av1_input_bytes(const evq_av1 *d)
+{
+    if (!d) return 0;
+    uint64_t bytes = d->small_inputs.capacity;
+    for (unsigned i = 0; i < d->depth; i++) bytes += d->slots[i].input.capacity;
+    return bytes;
+}
+
+static int reserve_input(evq_av1 *d, evq_frame *slot, uint32_t size, evq_av1_error *err)
+{
+    uint32_t capacity = evq_bitstream_capacity(size, (uint32_t)d->align);
+    NEED(capacity && !slot->pending, "invalid bitstream reservation");
+    if (slot->input.capacity >= capacity) return 1;
+
+    /* Each in-flight picture owns a disjoint range until its fence retires.
+     * A large packet promotes only that slot, leaving the other readers alone. */
+    uint32_t stride = evq_bitstream_stride(d->depth, capacity, d->offset_align);
+    mapped_buffer *out = stride ? &d->small_inputs : &slot->input;
+    if (stride && out->buffer) return 1;
+    mapped_buffer next = {0};
+    observe(d, EVQ_INPUT, 1);
+    int ok = make_buffer(d, &next, stride ? d->depth * stride : capacity, 1, err);
+    if (ok) {
+        release_buffer(d, out);
+        *out = next;
+        if (!stride && d->small_inputs.buffer) {
+            unsigned private_slots = 0;
+            for (unsigned i = 0; i < d->depth; i++)
+                private_slots += d->slots[i].input.buffer != VK_NULL_HANDLE;
+            if (private_slots == d->depth) {
+                release_buffer(d, &d->small_inputs);
+                d->small_inputs = (mapped_buffer){0};
+            }
+        }
+    } else {
+        release_buffer(d, &next);
+    }
+    observe(d, EVQ_INPUT, 0);
+    return ok;
+}
+
 void evq_av1_close(evq_av1 *d)
 {
     if (!d) return;
-    if (d->in_flight) d->DeviceWaitIdle(d->device);
-    if (d->fence) d->DestroyFence(d->device, d->fence, NULL);
-    if (d->pool) d->DestroyCommandPool(d->device, d->pool, NULL);
+    if (!evq_av1_drain(d, NULL)) {
+        /* A failed wait still leaves submitted objects owned by the queue.
+         * Only drain that queue, and only on final error recovery. */
+        if (d->external.lock) d->external.lock(d->external.user);
+        d->QueueWaitIdle(d->queue);
+        if (d->external.unlock) d->external.unlock(d->external.user);
+    }
+    for (unsigned i = 0; i < d->depth; i++) {
+        evq_frame *f = &d->slots[i];
+        if (f->fence) d->DestroyFence(d->device, f->fence, NULL);
+        if (f->pool) d->DestroyCommandPool(d->device, f->pool, NULL);
+        release_buffer(d, &f->input);
+        release_target(&f->target);
+    }
     if (d->parameters) d->DestroyVideoSessionParametersKHR(d->device, d->parameters, NULL);
     if (d->session) d->DestroyVideoSessionKHR(d->device, d->session, NULL);
     for (unsigned i = 0; i < d->binding_count; ++i)
         if (d->bindings[i]) d->FreeMemory(d->device, d->bindings[i], NULL);
     free(d->bindings);
-    if (d->view) d->DestroyImageView(d->device, d->view, NULL);
-    if (d->image) d->DestroyImage(d->device, d->image, NULL);
-    if (d->image_memory) d->FreeMemory(d->device, d->image_memory, NULL);
-    release_buffer(d, &d->input);
+    release_dpb(d);
+    release_buffer(d, &d->small_inputs);
     release_buffer(d, &d->output);
-    if (d->device && d->DestroyDevice) d->DestroyDevice(d->device, NULL);
+    if (d->device && !d->external.device && d->DestroyDevice) d->DestroyDevice(d->device, NULL);
     if (!d->borrowed && d->instance && d->DestroyInstance) d->DestroyInstance(d->instance, NULL);
 #ifdef _WIN32
     if (d->loader) FreeLibrary(d->loader);
@@ -413,8 +588,9 @@ static int parameters(evq_av1 *d, const DXVA_PicParams_AV1 *p, evq_av1_error *er
     if (d->parameters && !memcmp(&d->seq, &seq, sizeof(seq))) return 1;
     NEED(!d->parameters || p->format.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY,
          "sequence changed without a key frame");
-    /* A previous picture has completed before its parameters can be retired. */
+    /* Do not retire session parameters still referenced by another slot. */
     if (d->parameters) {
+        if (!evq_av1_drain(d, err)) return 0;
         d->DestroyVideoSessionParametersKHR(d->device, d->parameters, NULL);
         d->parameters = VK_NULL_HANDLE;
     }
@@ -433,20 +609,38 @@ static int parameters(evq_av1 *d, const DXVA_PicParams_AV1 *p, evq_av1_error *er
 
 /* The decode queue also supports transfer. Only the active layer leaves
  * VIDEO_DECODE_DPB for readback. No queue or device idle on the frame path. */
-static void transition(evq_av1 *d, uint32_t first, uint32_t count,
-                       VkImageLayout before, VkImageLayout after)
+static VkImageMemoryBarrier image_barrier(VkImage image, uint32_t first, uint32_t count,
+                                          VkImageLayout before, VkImageLayout after)
 {
-    VkImageMemoryBarrier barrier = {
+    return (VkImageMemoryBarrier){
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 :
                          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         .oldLayout = before, .newLayout = after,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = d->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, first, count},
+        .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, first, count},
     };
-    d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+}
+
+static void transition(evq_av1 *d, VkImage image, uint32_t first, uint32_t count,
+                       VkImageLayout before, VkImageLayout after)
+{
+    const VkImageMemoryBarrier barrier = image_barrier(image, first, count, before, after);
+    d->CmdPipelineBarrier(d->current->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           0, 0, NULL, 0, NULL, 1, &barrier);
+}
+
+/* Only the referenced array slices and destination participate. Batch their
+ * disjoint transitions in one Venus command per boundary. */
+static void transition_pictures(evq_av1 *d, const VkVideoPictureResourceInfoKHR *resources,
+                                uint32_t count, VkImageLayout before, VkImageLayout after)
+{
+    VkImageMemoryBarrier barriers[EVQ_DPB];
+    for (uint32_t i = 0; i < count; ++i)
+        barriers[i] = image_barrier(d->image, resources[i].baseArrayLayer, 1, before, after);
+    d->CmdPipelineBarrier(d->current->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          0, 0, NULL, 0, NULL, count, barriers);
 }
 
 static void readback(evq_av1 *d, uint32_t layer)
@@ -458,29 +652,60 @@ static void readback(evq_av1 *d, uint32_t layer)
          .imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1},
          .imageExtent = {d->size.width / 2, d->size.height / 2, 1}},
     };
-    transition(d, layer, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    d->CmdCopyImageToBuffer(d->cmd, d->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    transition(d, d->image, layer, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    d->CmdCopyImageToBuffer(d->current->cmd, d->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             d->output.buffer, 2, copies);
-    transition(d, layer, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
+    transition(d, d->image, layer, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
     VkMemoryBarrier host = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
     };
-    d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    d->CmdPipelineBarrier(d->current->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           0, 1, &host, 0, NULL, 0, NULL);
 }
 
-static int run_picture(evq_av1 *d, const evq_picture *o, uint32_t bytes, evq_av1_error *err)
+/* One transfer, with both NV12 planes on the video queue. The chroma
+ * extent is in plane texels, not in luma bytes. Never touch padded pixels. */
+static void copy_output(evq_av1 *d, uint32_t layer, const evq_av1_target *target)
+{
+    const VkImageCopy copies[2] = {
+        {.srcSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, layer, 1},
+         .dstSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, target->layer, 1},
+         .extent = {d->size.width, d->size.height, 1}},
+        {.srcSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, layer, 1},
+         .dstSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, target->layer, 1},
+         .extent = {d->size.width / 2, d->size.height / 2, 1}},
+    };
+    transition(d, d->image, layer, 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition(d, target->image, target->layer, 1, target->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    d->CmdCopyImage(d->current->cmd, d->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target->image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, copies);
+    transition(d, target->image, target->layer, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target->layout);
+    transition(d, d->image, layer, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
+}
+
+static int run_picture(evq_av1 *d, const evq_picture *o, VkBuffer src, VkDeviceSize offset, uint32_t bytes,
+                       const evq_av1_target *target, evq_av1_error *err)
 {
     VkVideoPictureResourceInfoKHR resource[8];
     VkVideoDecodeAV1DpbSlotInfoKHR dpb[8];
     VkVideoReferenceSlotInfoKHR slots[8];
     const unsigned n = o->ref_count;
+    const int direct = d->path == EVQ_OUTPUT_DIRECT;
+    if (direct) {
+        uint32_t live = 0;
+        for (unsigned i = 0; i < EVQ_DPB; ++i)
+            if (i != o->dst && o->next.logical[i] != EVQ_UNUSED) live |= 1u << i;
+        NEED(evq_surface_accept(&d->surfaces, target, o->dst, live), "DPB output alias");
+    }
     for (unsigned i = 0; i <= n; ++i) {
         unsigned id = i == n ? o->dst : o->slots[i];
         resource[i] = (VkVideoPictureResourceInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
-            .codedExtent = d->size, .baseArrayLayer = id, .imageViewBinding = d->view,
+            .codedExtent = d->size, .imageViewBinding = d->view,
+            .baseArrayLayer = direct ? d->surfaces.layers[id] : id,
         };
         dpb[i] = (VkVideoDecodeAV1DpbSlotInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
@@ -500,17 +725,19 @@ static int run_picture(evq_av1 *d, const evq_picture *o, uint32_t bytes, evq_av1
     };
     VkVideoDecodeInfoKHR decode = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, .pNext = &o->vk,
-        .srcBuffer = d->input.buffer, .srcBufferRange = bytes, .dstPictureResource = resource[n],
+        .srcBuffer = src, .srcBufferOffset = offset, .srcBufferRange = bytes,
+        .dstPictureResource = resource[n],
         .pSetupReferenceSlot = &setup, .referenceSlotCount = n, .pReferenceSlots = n ? slots : NULL,
     };
     VkVideoEndCodingInfoKHR end = {.sType = VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR};
     VkCommandBufferBeginInfo cb = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    CHECK(d->ResetCommandPool(d->device, d->pool, 0));
-    CHECK(d->BeginCommandBuffer(d->cmd, &cb));
+    CHECK(d->ResetCommandPool(d->device, d->current->pool, 0));
+    CHECK(d->BeginCommandBuffer(d->current->cmd, &cb));
     if (!d->initialized) {
-        transition(d, 0, EVQ_DPB, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
+        if (!direct)
+            transition(d, d->image, 0, EVQ_DPB, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
         VkVideoBeginCodingInfoKHR initial = start;
         initial.referenceSlotCount = 0;
         initial.pReferenceSlots = NULL;
@@ -518,34 +745,65 @@ static int run_picture(evq_av1 *d, const evq_picture *o, uint32_t bytes, evq_av1
             .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
             .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR,
         };
-        d->CmdBeginVideoCodingKHR(d->cmd, &initial);
-        d->CmdControlVideoCodingKHR(d->cmd, &reset);
-        d->CmdEndVideoCodingKHR(d->cmd, &end);
+        d->CmdBeginVideoCodingKHR(d->current->cmd, &initial);
+        d->CmdControlVideoCodingKHR(d->current->cmd, &reset);
+        d->CmdEndVideoCodingKHR(d->current->cmd, &end);
     }
-    d->CmdBeginVideoCodingKHR(d->cmd, &start);
-    d->CmdDecodeVideoKHR(d->cmd, &decode);
-    d->CmdEndVideoCodingKHR(d->cmd, &end);
-    readback(d, o->dst);
-    CHECK(d->EndCommandBuffer(d->cmd));
+    if (direct)
+        transition_pictures(d, resource, n + 1, target->layout, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR);
+    d->CmdBeginVideoCodingKHR(d->current->cmd, &start);
+    d->CmdDecodeVideoKHR(d->current->cmd, &decode);
+    d->CmdEndVideoCodingKHR(d->current->cmd, &end);
+    if (direct) {
+        transition_pictures(d, resource, n + 1, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, target->layout);
+    } else if (target) {
+        copy_output(d, o->dst, target);
+    } else {
+        readback(d, o->dst);
+    }
+    CHECK(d->EndCommandBuffer(d->current->cmd));
     VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &d->cmd,
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &d->current->cmd,
     };
-    CHECK(d->ResetFences(d->device, 1, &d->fence));
-    CHECK(d->QueueSubmit(d->queue, 1, &submit, d->fence));
-    d->in_flight = 1;
-    CHECK(d->WaitForFences(d->device, 1, &d->fence, VK_TRUE, UINT64_C(15000000000)));
-    d->in_flight = 0;
+    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    if (target) {
+        timeline.waitSemaphoreValueCount = timeline.signalSemaphoreValueCount = 1;
+        timeline.pWaitSemaphoreValues = &target->ready;
+        timeline.pSignalSemaphoreValues = &target->done;
+        submit.pNext = &timeline;
+        submit.waitSemaphoreCount = submit.signalSemaphoreCount = 1;
+        submit.pWaitSemaphores = target->ready_timeline ? &target->ready_timeline : &target->timeline;
+        submit.pSignalSemaphores = &target->timeline;
+        submit.pWaitDstStageMask = &wait;
+    }
+    evq_frame *f = d->current;
+    CHECK(d->ResetFences(d->device, 1, &f->fence));
+    observe(d, EVQ_QUEUE, 1);
+    if (d->external.lock) d->external.lock(d->external.user);
+    VkResult result = d->QueueSubmit(d->queue, 1, &submit, f->fence);
+    if (d->external.unlock) d->external.unlock(d->external.user);
+    observe(d, EVQ_QUEUE, 0);
+    if (result != VK_SUCCESS) return fail(err, "video queue submit", result);
+    f->pending = 1;
+    if (target) {
+        f->target = *target;
+        if (target->retain) target->retain(target->owner);
+    }
+    if (d->depth == 1 && !retire(d, f, err)) return 0;
+    d->index = (d->index + 1) % d->depth;
     d->initialized = 1;
     return 1;
 }
 
-int evq_av1_submit(evq_av1 *d, const void *picture, uint32_t picture_bytes,
+static int submit(evq_av1 *d, const void *picture, uint32_t picture_bytes,
                    const void *tiles, uint32_t tile_bytes, const uint8_t *data,
-                   uint32_t size, const uint8_t **output, evq_av1_error *err)
+                   uint32_t size, const uint8_t **output, const evq_av1_target *target, evq_av1_error *err)
 {
     if (err) *err = (evq_av1_error){0};
-    NEED(output, "missing output");
-    *output = NULL;
+    if (output) *output = NULL;
+    NEED(d && (target ? d->external.device != VK_NULL_HANDLE : output && !d->external.device),
+         "missing or mismatched output");
     NEED(d && !d->failed && picture && tiles && data && picture_bytes == sizeof(DXVA_PicParams_AV1) &&
          tile_bytes && tile_bytes % sizeof(DXVA_Tile_AV1) == 0 &&
          tile_bytes <= EVQ_TILES * sizeof(DXVA_Tile_AV1), "invalid DXVA submit");
@@ -554,20 +812,61 @@ int evq_av1_submit(evq_av1 *d, const void *picture, uint32_t picture_bytes,
     const char *why = evq_av1_translate(&o, &d->history, p, tiles, tile_bytes / sizeof(DXVA_Tile_AV1),
                                         size, d->size.width, d->size.height);
     if (why) return fail(err, why, -1);
-    if (!d->device && !realize(d, err)) {
+    if (target) {
+        enum evq_av1_output path = evq_target_path(target, d->size, d->extent, d->request);
+        NEED(path, "incompatible video output");
+        if (d->device && path != d->path) {
+            NEED(evq_valid_rebind(d->path, path, d->initialized), "cannot change live video output");
+            release_dpb(d);
+        }
+        d->path = path;
+    }
+    if (!d->device) {
+        observe(d, EVQ_REALIZE, 1);
+        if (!realize(d, target, err)) {
+            d->failed = 1;
+            return 0;
+        }
+        observe(d, EVQ_REALIZE, 0);
+    }
+    d->current = &d->slots[d->index];
+    if (!retire(d, d->current, err) ||
+        (!d->current->pool && !frame_create(d, d->current, err)) ||
+        (!d->view && !dpb_create(d, target, err)) ||
+        (target && !reserve_input(d, d->current, size, err))) {
         d->failed = 1;
         return 0;
     }
     const uint32_t aligned = roundup(size, (uint32_t)d->align);
-    memcpy(d->input.mapped, data, size);
-    memset(d->input.mapped + size, 0, aligned - size);
-    if (!parameters(d, p, err) || !run_picture(d, &o, aligned, err)) {
+    mapped_buffer *input = &d->current->input;
+    VkDeviceSize offset = 0;
+    if (!input->buffer) {
+        input = &d->small_inputs;
+        offset = d->index * EVQ_SMALL_INPUT;
+    }
+    memcpy(input->mapped + offset, data, size);
+    memset(input->mapped + offset + size, 0, aligned - size);
+    if (!parameters(d, p, err) || !run_picture(d, &o, input->buffer, offset, aligned, target, err)) {
         d->failed = 1;
         return 0;
     }
     d->history = o.next;
-    *output = d->output.mapped;
+    if (output) *output = d->output.mapped;
     return 1;
+}
+
+int evq_av1_submit(evq_av1 *d, const void *picture, uint32_t picture_bytes,
+                   const void *tiles, uint32_t tile_bytes, const uint8_t *data,
+                   uint32_t size, const uint8_t **output, evq_av1_error *err)
+{
+    return submit(d, picture, picture_bytes, tiles, tile_bytes, data, size, output, NULL, err);
+}
+
+int evq_av1_submit_gpu(evq_av1 *d, const void *picture, uint32_t picture_bytes,
+                       const void *tiles, uint32_t tile_bytes, const uint8_t *data,
+                       uint32_t size, const evq_av1_target *target, evq_av1_error *err)
+{
+    return submit(d, picture, picture_bytes, tiles, tile_bytes, data, size, NULL, target, err);
 }
 
 /* No logical device or video session is allocated during capability queries. */

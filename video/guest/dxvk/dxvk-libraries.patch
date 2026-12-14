@@ -1,0 +1,178 @@
+--- /dev/null
++++ b/src/dxvk/evq_library.h
+@@ -0,0 +1,31 @@
++#pragma once
++#include <atomic>
++
++namespace dxvk::evq {
++  // Scoped to synchronous shader registration on this thread. Compilation
++  // still runs on DXVK workers and never depends on this scope's lifetime.
++  inline thread_local bool preparingLibrary = false;
++
++  struct PrepareLibraryScope {
++    bool previous = preparingLibrary;
++    PrepareLibraryScope() { preparingLibrary = true; }
++    ~PrepareLibraryScope() { preparingLibrary = previous; }
++    PrepareLibraryScope(const PrepareLibraryScope&) = delete;
++  };
++
++  // Only device-lifetime handles may be read without the lifetime lock.
++  // Once published, the handle and link flags must never be replaced.
++  class LibraryPublication {
++    std::atomic<bool> m_selected { false };
++    std::atomic<bool> m_ready { false };
++  public:
++    void select() { m_selected.store(true, std::memory_order_release); }
++
++    void publish(bool success, bool tracked) {
++      if (success && !tracked && m_selected.load(std::memory_order_acquire))
++        m_ready.store(true, std::memory_order_release);
++    }
++
++    bool ready() const { return m_ready.load(std::memory_order_acquire); }
++  };
++}
+--- a/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/dxvk_shader.h
+@@ -1,4 +1,6 @@
+ #pragma once
++
++#include "evq_library.h"
+ 
+ #include <optional>
+ #include <vector>
+@@ -623,6 +625,8 @@
+      */
+     void compilePipeline();
+ 
++    void selectVideoLibrary() { m_videoLibrary.select(); }
++
+   private:
+ 
+     DxvkDevice*                     m_device = nullptr;
+@@ -635,6 +639,7 @@
+     dxvk::mutex                     m_mutex;
+     uint32_t                        m_useCount      = 0u;
+     bool                            m_compiledOnce  = false;
++    evq::LibraryPublication         m_videoLibrary;
+ 
+     std::optional<DxvkShaderPipelineLibraryHandle> m_pipeline;
+ 
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -212,6 +212,9 @@
+ 
+ 
+   DxvkShaderPipelineLibraryHandle DxvkShaderPipelineLibrary::acquirePipelineHandle() {
++    if (m_videoLibrary.ready())
++      return *m_pipeline;
++
+     std::lock_guard lock(m_mutex);
+ 
+     if (m_device->mustTrackPipelineLifetime())
+@@ -221,6 +224,7 @@
+       return *m_pipeline;
+ 
+     m_pipeline = compileShaderPipelineLocked();
++    m_videoLibrary.publish(bool(m_pipeline->handle), m_device->mustTrackPipelineLifetime());
+     return *m_pipeline;
+   }
+ 
+@@ -257,6 +261,7 @@
+     } else {
+       // Write back pipeline handle for future use
+       m_pipeline = pipeline;
++      m_videoLibrary.publish(true, false);
+     }
+   }
+ 
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -307,7 +307,15 @@
+     key.addShader(shader);
+ 
+     auto library = createShaderPipelineLibrary(key);
+-    m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
++    if (evq::preparingLibrary) {
++      // Claim the high-priority job immediately, so the first bind cannot
++      // enqueue a second copy of the same still-running compilation.
++      library->selectVideoLibrary();
++      if (shader->notifyCompile())
++        m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::High);
++    } else {
++      m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
++    }
+   }
+ 
+ 
+--- a/src/d3d11/d3d11_interop.h
++++ b/src/d3d11/d3d11_interop.h
+@@ -98,6 +98,7 @@
+     
+   private:
+     
++    std::atomic<bool> m_preparedLibraries { false };
+     IDXGIObject* m_container;
+     D3D11Device* m_device;
+     
+--- a/src/d3d11/d3d11_interop.cpp
++++ b/src/d3d11/d3d11_interop.cpp
+@@ -1,6 +1,7 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_interop.h"
+ #include "d3d11_fence.h"
++#include "evq_video_profile.h"
+ #include "d3d11_device.h"
+ 
+ #include "../dxvk/dxvk_adapter.h"
+@@ -53,6 +54,30 @@
+   HRESULT STDMETHODCALLTYPE D3D11VkInterop::PrepareNv12() {
+     if (!m_device->GetDXVKDevice()->queues().videoDescriptors)
+       return DXGI_ERROR_UNSUPPORTED;
++    // Both entry points populate the normal per-device D3D11 module map.
++    // Validation-only creation avoids temporary COM objects. No draw, bind,
++    // immediate-context access or wait for the compiler is necessary.
++    if (evq::profileCount && !m_preparedLibraries.exchange(true)
++     && m_device->GetDXVKDevice()->canUseGraphicsPipelineLibrary()) {
++      const auto mode = env::getEnvVar("EVQ_AV1_GPL");
++      if (mode == "warm" || mode == "early") {
++        auto submit = [this] {
++          for (size_t i = 0; i < evq::profileCount; i++) {
++            const auto& shader = evq::profile[i];
++            if (shader.vertex)
++              m_device->CreateVertexShader(shader.data, shader.size, nullptr, nullptr);
++            else
++              m_device->CreatePixelShader(shader.data, shader.size, nullptr, nullptr);
++          }
++        };
++        if (mode == "early") {
++          evq::PrepareLibraryScope scope;
++          submit();
++        } else {
++          submit();
++        }
++      }
++    }
+     return m_device->GetContext()->PrepareNv12();
+   }
+ 
+--- /dev/null
++++ b/src/d3d11/evq_video_profile.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <cstddef>
++
++namespace dxvk::evq {
++  struct VideoShader {
++    const unsigned char* data;
++    std::size_t size;
++    bool vertex;
++  };
++
++#if __has_include("evq_local_profile.inc")
++#include "evq_local_profile.inc"
++#else
++  inline constexpr VideoShader profile[1] = {};
++  inline constexpr std::size_t profileCount = 0;
++#endif
++}

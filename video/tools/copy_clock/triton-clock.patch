@@ -1,0 +1,72 @@
+--- a/guest/triton/av1_trace.h
++++ b/guest/triton/av1_trace.h
+@@ -53,3 +53,21 @@
+                     session, seq, view, info, aux};
+     __atomic_store_n(&e->kind, kind, __ATOMIC_RELEASE);
+ }
++
++/* Snapshot entries carry the original DXVK thread and QPC interval.
++ * These records must not be used as publication-time clock anchors. */
++void vgpuTraceHistory(UINT64 start,UINT64 end,UINT tid,UINT stage,UINT seq,UINT view)
++{
++    BYTE *base = __atomic_load_n(&iv_base, __ATOMIC_ACQUIRE);
++    if (!base || !__atomic_load_n(&trace_enabled,__ATOMIC_ACQUIRE)) return;
++    av1_log *log = (av1_log *)(base + TRACE_OFFSET);
++    if (memcmp(log->magic, "EVQAVT01", 8)) return;
++    uint32_t i = __atomic_fetch_add(&log->count, 1, __ATOMIC_RELAXED);
++    if (i >= TRACE_LIMIT) {
++        __atomic_store_n(&log->lost, 1, __ATOMIC_RELEASE);
++        return;
++    }
++    av1_event *e = &log->records[i];
++    *e = (av1_event){start,end,0,GetCurrentProcessId(),tid,0,seq,view,32,32};
++    __atomic_store_n(&e->kind, stage, __ATOMIC_RELEASE);
++}
+--- a/guest/triton/window_blt.inc
++++ b/guest/triton/window_blt.inc
+@@ -87,12 +87,37 @@
+    struct window_job job;
+ };
+ 
++/* Diagnostic only. No pointer or frame data crosses this private-data key. */
++static const GUID CLOCK_KEY = {0xedeaa138,0x8621,0x45ef,{0xa6,0xa8,0x5b,0xd2,0x91,0xa1,0x7b,0xbe}};
++#define COOKIE32 0x88003201u
++struct evq_slice { UINT64 start,end; UINT tid,stage; };
++struct evq_history { UINT count,version; struct evq_slice entry[64]; };
++_Static_assert(sizeof(struct evq_history)==1544,"unexpected snapshot size");
++void vgpuTraceHistory(UINT64 start,UINT64 end,UINT tid,UINT stage,UINT seq,UINT view);
++
++static void read_clock(struct window_job *j)
++{
++   struct evq_history raw;
++   UINT size=sizeof(raw);
++   HRESULT hr=ID3D11Resource_GetPrivateData(j->texture,&CLOCK_KEY,&size,&raw);
++   ID3D11Resource_SetPrivateData(j->texture,&CLOCK_KEY,0,NULL);
++   if (FAILED(hr) || size!=sizeof(raw) || raw.version!=COOKIE32 || raw.count>64) return;
++   for (UINT i=0; i<raw.count; ++i) {
++      const struct evq_slice *e=&raw.entry[i];
++      if (e->start && e->end>=e->start && e->tid && e->stage>=57 && e->stage<=64)
++         vgpuTraceHistory(e->start,e->end,e->tid,e->stage,j->seq,j->id);
++   }
++}
++
+ static void CALLBACK window_read(PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
+ {
+    (void)instance;
+    (void)work;
+    struct window_job *j = data;
+    D3D11_MAPPED_SUBRESOURCE m;
++   const UINT cookie=COOKIE32;
++   const bool timing=j->start && j->width==32 && j->height==32 &&
++        SUCCEEDED(ID3D11Resource_SetPrivateData(j->texture,&CLOCK_KEY,sizeof(cookie),&cookie));
+    UINT64 wait = vgpuAv1TraceBegin();
+    /* The KMD cannot wait on our inner D3D fence. Map remains the ownership
+     * transfer and final wait for this frame, including on a failed hint. */
+@@ -104,6 +129,7 @@
+    }
+    vgpuAv1TraceEnd(wait, 42, 0, j->seq, j->id, j->width, j->height);
+    vgpuAv1TraceEnd(j->start, 27, 0, j->seq, j->id, 0, 0);
++   if (timing) read_clock(j);
+    /* Consume exactly one signal, even if Map failed. The caller does not
+     * take any DXVK locks while supplying the destination. */
+    bool ready = !j->locked || WaitForSingleObject(j->locked, INFINITE) == WAIT_OBJECT_0;

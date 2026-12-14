@@ -1,0 +1,94 @@
+--- a/tests/window_spare_win32.c
++++ b/tests/window_spare_win32.c
+@@ -46,7 +46,8 @@
+ 
+ BOOL vgpuWindowHintEnabled(void) { return hint; }
+ BOOL vgpuWindowPairEnabled(void) { return pair; }
+-BOOL vgpuWindowSpareEnabled(void) { return TRUE; }
++static BOOL timer_test;
++BOOL vgpuWindowSpareEnabled(void) { return !timer_test; }
+ static void drain(struct window_spare *s)
+ {
+     for (unsigned i=0; i<s->count; ++i) WaitForThreadpoolWorkCallbacks(s->slot[i].work, FALSE);
+@@ -57,7 +58,7 @@
+     CHECK(image && !memcmp(image, d, sizeof(*d)));
+     release_mock(image);
+ }
+-int main(void)
++static int check_window(void)
+ {
+     proceed = CreateEventW(NULL, TRUE, FALSE, NULL);
+     entered = CreateSemaphoreW(NULL, 0, 64, NULL);
+@@ -136,3 +137,72 @@
+     puts("Windows pool PASS: pending, exact descriptor, two sizes, failure/retry, eviction, teardown, single slot, scissor and viewport hints");
+     return 0;
+ }
++
++/* Run in another process to keep INIT_ONCE isolated from window modes. */
++static int check_timer(void)
++{
++    timer_test = TRUE; pair = FALSE;
++    CHECK(SetEnvironmentVariableW(L"EVQ_STAGE_AHEAD", L"1"));
++    CHECK(readback_enabled());
++    proceed = CreateEventW(NULL, TRUE, FALSE, NULL);
++    entered = CreateSemaphoreW(NULL, 0, 64, NULL);
++    CHECK(proceed && entered);
++    test_device dev = { (ID3D11Device1 *)1, NULL };
++    flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
++    vgpuWindowVideoHint(&dev, 1280, 720);
++    flags = 0;
++    vgpuWindowVideoHint(&dev, 1920, 1080);
++    vgpuWindowVideoHint(&dev, 32, 32);
++    CHECK(!dev.WindowSpare);
++    for (unsigned i = 0; i < 100; ++i) {
++        vgpuWindowVideoHint(&dev, 1280, 720);
++        CHECK(dev.WindowSpare);
++        vgpuWindowSpareDestroy(&dev);
++    }
++    D3D11_TEXTURE2D_DESC d = {};
++    d.Width = 1280; d.Height = 720;
++    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
++    d.Usage = D3D11_USAGE_STAGING;
++    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    vgpuWindowVideoHint(&dev, d.Width, d.Height);
++    CHECK(!readback_take(&dev, &d));
++    CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
++    CHECK(!readback_take(&dev, &d));
++    CHECK(SetEvent(proceed));
++    drain(dev.WindowSpare);
++    CHECK(creates == 1 && live == 1);
++    D3D11_TEXTURE2D_DESC other = d;
++    other.CPUAccessFlags |= D3D11_CPU_ACCESS_WRITE;
++    CHECK(!readback_take(&dev, &other));
++    other = d; other.Width /= 2;
++    CHECK(!readback_take(&dev, &other));
++    ID3D11Texture2D *hit = readback_take(&dev, &d);
++    CHECK(hit && !memcmp(hit, &d, sizeof(d)));
++    release_mock(hit);
++    for (unsigned i=0; i<300; i++) vgpuWindowVideoHint(&dev, d.Width, d.Height);
++    CHECK(!readback_take(&dev, &d));
++    vgpuWindowSpareDestroy(&dev);
++    fail_next = 1;
++    vgpuWindowVideoHint(&dev, d.Width, d.Height);
++    CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
++    vgpuWindowSpareDestroy(&dev);
++    CHECK(!dev.WindowSpare && !live && creates == 2 && !fail_next);
++    vgpuWindowVideoHint(&dev, d.Width, d.Height);
++    CHECK(WaitForSingleObject(entered, 5000) == WAIT_OBJECT_0);
++    vgpuWindowSpareDestroy(&dev);
++    CHECK(!dev.WindowSpare && !live && creates == 3);
++    CloseHandle(entered);
++    CloseHandle(proceed);
++    puts("Timer PASS: bounds, single thread, 100 cancellations, pending, mismatch, one hit, failure, release");
++    return 0;
++}
++
++int main(int argc, char **argv)
++{
++    (void)argv;
++    if (argc == 2) return check_timer();
++    CHECK(SetEnvironmentVariableW(L"EVQ_STAGE_AHEAD", L"1"));
++    CHECK(!readback_enabled());
++    return check_window();
++}

@@ -1,0 +1,11 @@
+--- a/guest/triton/window_blt.inc
++++ b/guest/triton/window_blt.inc
+@@ -104,7 +104,7 @@
+    if (FAILED(hr) || size!=sizeof(raw) || raw.version!=COOKIE32 || raw.count>64) return;
+    for (UINT i=0; i<raw.count; ++i) {
+       const struct evq_slice *e=&raw.entry[i];
+-      if (e->start && e->end>=e->start && e->tid && e->stage>=57 && e->stage<=74)
++      if (e->start && e->end>=e->start && e->tid && e->stage>=57 && e->stage<=76)
+          vgpuTraceHistory(e->start,e->end,e->tid,e->stage,j->seq,j->id);
+    }
+ }

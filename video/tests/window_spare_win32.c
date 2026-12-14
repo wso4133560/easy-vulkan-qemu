@@ -1,0 +1,138 @@
+/* Production slot logic on a real Windows thread pool, without a graphics
+ * device. Hold creation on an event so every pending path is deterministic. */
+#define _WIN32_WINNT 0x0a00
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11_1.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed line %d\n", __LINE__); exit(1); } } while (0)
+typedef struct { ID3D11Device1 *pDev1; void *volatile WindowSpare; } test_device, *PTRITON_DEVICE;
+static HANDLE proceed, entered;
+static LONG live, fail_next, creates;
+static BOOL pair = TRUE, hint;
+static D3D11_RECT scissor;
+static D3D11_VIEWPORT viewport;
+#define ID3D11DeviceContext1_RSGetScissorRects(ctx,n,r) do { *(r) = scissor; } while (0)
+#define ID3D11DeviceContext1_RSGetViewports(ctx,n,v) do { *(v) = viewport; } while (0)
+static UINT flags;
+static HRESULT create_mock(ID3D11Device1 *dev, const D3D11_TEXTURE2D_DESC *d,
+                           const void *initial, ID3D11Texture2D **result)
+{
+    CHECK(dev && !initial);
+    InterlockedIncrement(&creates);
+    CHECK(ReleaseSemaphore(entered, 1, NULL));
+    CHECK(WaitForSingleObject(proceed, 5000) == WAIT_OBJECT_0);
+    if (InterlockedExchange(&fail_next, 0)) return E_OUTOFMEMORY;
+    D3D11_TEXTURE2D_DESC *copy = malloc(sizeof(*copy));
+    CHECK(copy);
+    *copy = *d;
+    *result = (ID3D11Texture2D *)copy;
+    InterlockedIncrement(&live);
+    return S_OK;
+}
+static void release_mock(ID3D11Texture2D *image)
+{
+    CHECK(image && InterlockedDecrement(&live) >= 0);
+    free(image);
+}
+#define ID3D11Device1_GetCreationFlags(dev) (flags)
+#define ID3D11Device1_CreateTexture2D create_mock
+#define ID3D11Texture2D_Release release_mock
+#define vgpuAv1TraceBegin() 0
+#define vgpuAv1TraceEnd(t,k,s,q,v,i,a) do { (void)(t); (void)(s); } while (0)
+#include "../guest/triton/window_spare.inc"
+
+BOOL vgpuWindowHintEnabled(void) { return hint; }
+BOOL vgpuWindowPairEnabled(void) { return pair; }
+BOOL vgpuWindowSpareEnabled(void) { return TRUE; }
+static void drain(struct window_spare *s)
+{
+    for (unsigned i=0; i<s->count; ++i) WaitForThreadpoolWorkCallbacks(s->slot[i].work, FALSE);
+}
+static void take(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
+{
+    ID3D11Texture2D *image = spare_take(s, d);
+    CHECK(image && !memcmp(image, d, sizeof(*d)));
+    release_mock(image);
+}
+int main(void)
+{
+    proceed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    entered = CreateSemaphoreW(NULL, 0, 64, NULL);
+    CHECK(proceed && entered);
+    test_device dev = {0};
+    dev.pDev1 = (ID3D11Device1 *)&dev;
+    D3D11_TEXTURE2D_DESC a = {0};
+    a.Width = 1024; a.Height = 736; a.ArraySize = a.MipLevels = a.SampleDesc.Count = 1;
+    a.MiscFlags = D3D11_RESOURCE_MISC_SHARED; a.BindFlags = D3D11_BIND_RENDER_TARGET;
+    a.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    D3D11_TEXTURE2D_DESC b = a, c = a;
+    b.Width = 960; b.Height = 540;
+    c.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
+    CHECK(!spare_for(&dev,&a)); flags = 0;
+    struct window_spare *s = spare_for(&dev,&a);
+    CHECK(s && s->count == 2 && s == spare_for(&dev,&b));
+    CHECK(!spare_take(s,&a));
+    CHECK(WaitForSingleObject(entered, 5000)==WAIT_OBJECT_0);
+    CHECK(!spare_take(s,&a)); /* exact pending */
+    CHECK(!spare_take(s,&b));
+    CHECK(!spare_take(s,&c)); /* both busy */
+    SetEvent(proceed);
+    drain(s);
+    CHECK(creates==2 && live==2);
+    take(s,&b);
+    CHECK(!spare_take(s,&c)); /* same extent, different bind flags */
+    drain(s);
+    take(s,&a);
+    take(s,&c);
+    CHECK(creates==3 && !live);
+    fail_next = 1;
+    CHECK(!spare_take(s,&a)); drain(s);
+    CHECK(!live && creates==4);
+    CHECK(!spare_take(s,&a)); drain(s);
+    take(s,&a);
+    CHECK(!spare_take(s,&a)); drain(s);
+    CHECK(!spare_take(s,&b)); drain(s);
+    CHECK(!spare_take(s,&c)); drain(s);
+    CHECK(live==2);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(!dev.WindowSpare && !live);
+    pair = FALSE;
+    s = spare_for(&dev,&a);
+    CHECK(s && s->count==1);
+    CHECK(!spare_take(s,&a)); drain(s);
+    CHECK(!live);
+    spare_schedule(s,&a); drain(s);
+    CHECK(!spare_take(s,&b)); spare_schedule(s,&b); drain(s);
+    take(s,&a);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(!dev.WindowSpare && !live);
+    pair = hint = TRUE;
+    for (int mode=0; mode<2; ++mode) {
+        scissor = (D3D11_RECT){0};
+        viewport = (D3D11_VIEWPORT){0};
+        s = spare_for(&dev,&a);
+        CHECK(s && s->hint);
+        CHECK(!spare_take(s,&a));
+        scissor = (D3D11_RECT){0,0,500,500};
+        vgpuWindowVideoHint(&dev,1280,720);
+        CHECK(!s->submitted && !live);
+        if (!mode) scissor = (D3D11_RECT){20,40,980,580};
+        else { viewport.Width = 960; viewport.Height = 540; }
+        vgpuWindowVideoHint(&dev,1280,720);
+        drain(s);
+        CHECK(s->submitted && live==2);
+        CHECK(!spare_take(s,&c)); /* wrong flags cannot take either */
+        take(s,&b); take(s,&b);
+        vgpuWindowVideoHint(&dev,1280,720);
+        drain(s);
+        CHECK(!live && !spare_take(s,&b));
+        vgpuWindowSpareDestroy(&dev);
+    }
+    CloseHandle(entered); CloseHandle(proceed);
+    puts("Windows pool PASS: pending, exact descriptor, two sizes, failure/retry, eviction, teardown, single slot, scissor and viewport hints");
+    return 0;
+}

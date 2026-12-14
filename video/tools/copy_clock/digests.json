@@ -1,0 +1,108 @@
+{
+  "virgl": {
+    "src/venus/vkr_command_buffer.h": [
+      "efab687b0d16f95db77ffc6109c484d507c8e1c87edc593938fe4e41a7addbc9",
+      "df6e7fce703c6cd87c9b84b6c7e79f511e150e31d9a7608e402a70ddcb41a58d"
+    ],
+    "src/venus/vkr_device.h": [
+      "d1f03df48a42bd38fd66cb2fb3f5b24cd90970571337f2e7de8c5db7301313b9",
+      "7900a47f409142805e88572239c1190c75c2fcad76e3df4f2f00b2004ad24aad"
+    ],
+    "src/venus/vkr_copy_clock.h": [
+      null,
+      "156e6235341dcbb7898a175761cf60fab3bb0a11af9a0586c4cb609e5d1e3e0b"
+    ],
+    "src/venus/vkr_command_buffer.c": [
+      "b3288579115dcea2edd17f0be91e98e1e4037df782d83e40af783dc35ff99837",
+      "9a6c9ed889bb9eb3793e46e8f053efb537297bd2eef975bb8545dab0c9326932"
+    ],
+    "src/venus/vkr_device.c": [
+      "36c627817605fc023ec60f62fba3631d940e2676f2f32c3e295c0f8c776c4e5e",
+      "1cf996a451f0fbfac05e462b4e44491e5308781211b27a55e120db81c3decfc5"
+    ],
+    "src/venus/vkr_queue.c": [
+      "d517b2816a1809981e1176dc50b16d4a6425d703995070260af9a47240781efd",
+      "b95205295e75c1b944c03052e143cf0b7949bdaf1fd4216e76509aedbc735bbd"
+    ],
+    "src/venus/vkr_pipeline.c": [
+      "299aeb6811f34f9fe9d945e59aa394b7efb2f60884968ef1b3d1d1e51aa7eb0c",
+      "efb235dbe955f801006465ad0e8ae593d530744e5838ab1769d79adc8e3a662c"
+    ]
+  },
+  "triton": {
+    "guest/triton/av1_trace.h": [
+      "ecaeb7a3cbf7cb2194198ea76178be1e388dd384c2c621f167cc7ef2d78a8458",
+      "692a1f9698ad32c4531c32e6b477adb38eba0a5e0978c0f1c3c1383943789adc"
+    ],
+    "guest/triton/window_blt.inc": [
+      "6eeaaed8343dc12ed4bc375cba68c98ec20290f4628109591a74cd689f9831a8",
+      "1d6c39a83159713cfdbf7eb062557193db2a5da1d869b37202a627e499c6a8e2"
+    ]
+  },
+  "dxvk": {
+    "src/dxvk/evq_map_clock.h": [
+      null,
+      "a6d7c4b12d1f22047e543a096c166c59c04b820415edc2e8e2798c66e94c5963"
+    ],
+    "src/d3d11/d3d11_context_imm.cpp": [
+      "335f731c5c7cec65dbaa254b96176c2077ce2e478f856d07b5da55737e702dbe",
+      "c924aed511d21d86e6cd4449726285ad36c5a7212095f20a4e6b45099ad5f46d"
+    ],
+    "src/dxvk/dxvk_graphics.cpp": [
+      "67990d238b27bc4baeaacb289131235e443d7c62a74af160c8c45af68b18efc9",
+      "2038f2eb417149d16f5a58e51ddb83d3689da4519a56a865ae4cb2241d51251b"
+    ],
+    "src/dxvk/dxvk_context.cpp": [
+      "978fef0696905b575dc2ba2646cc476ed75591b37835ab25b96853079c64dd52",
+      "00be8c976789dd186d408899f55ed0e89185e3376bfb3d0a12979e8147e2b59e"
+    ]
+  },
+  "dxvk-library": {
+    "src/dxvk/evq_map_clock.h": [
+      "a6d7c4b12d1f22047e543a096c166c59c04b820415edc2e8e2798c66e94c5963",
+      "958ec9ecb949334071ba5453bfa3f174d59681f5c239322445d36bc8e317f530"
+    ],
+    "src/dxvk/dxvk_graphics.cpp": [
+      "2038f2eb417149d16f5a58e51ddb83d3689da4519a56a865ae4cb2241d51251b",
+      "31bb6a320094134c7cfefd2cc5458786e12b8ffbe08e2abfee223cb47e6503e3"
+    ],
+    "src/dxvk/dxvk_shader.cpp": [
+      "12a1f40bfbb620b2bf3c11c98ece53ce5fd513d3e88e448e393be574c70f1ca1",
+      "9c0a342384bfc5b338af82271dc9907c000c5a30a6e785ffe0dbc755da0909dd"
+    ]
+  },
+  "triton-library": {
+    "guest/triton/window_blt.inc": [
+      "1d6c39a83159713cfdbf7eb062557193db2a5da1d869b37202a627e499c6a8e2",
+      "597a0f853518ad8cd8050756e3dcd94917c7f2bf889ff347fe9dca70e9a6a5c1"
+    ]
+  },
+  "dxvk-ready": {
+    "src/dxvk/evq_map_clock.h": [
+      null,
+      "8e48ce513d0820dbdc2e1e0070d19cd7a666273484980a744e562dd0ad708d34"
+    ],
+    "src/dxvk/dxvk_context.cpp": [
+      "978fef0696905b575dc2ba2646cc476ed75591b37835ab25b96853079c64dd52",
+      "00be8c976789dd186d408899f55ed0e89185e3376bfb3d0a12979e8147e2b59e"
+    ],
+    "src/dxvk/dxvk_graphics.cpp": [
+      "67990d238b27bc4baeaacb289131235e443d7c62a74af160c8c45af68b18efc9",
+      "31bb6a320094134c7cfefd2cc5458786e12b8ffbe08e2abfee223cb47e6503e3"
+    ],
+    "src/dxvk/dxvk_shader.cpp": [
+      "22ab13a55a4e4a5563bc58ccff1e490891a293643314c390d16248469bb459c4",
+      "2ddae3a1615af09c6c5b8251d5c87560823b750407dfd363e9d7339dbc20db6a"
+    ],
+    "src/d3d11/d3d11_context_imm.cpp": [
+      "335f731c5c7cec65dbaa254b96176c2077ce2e478f856d07b5da55737e702dbe",
+      "c924aed511d21d86e6cd4449726285ad36c5a7212095f20a4e6b45099ad5f46d"
+    ]
+  },
+  "triton-ready": {
+    "guest/triton/window_blt.inc": [
+      "597a0f853518ad8cd8050756e3dcd94917c7f2bf889ff347fe9dca70e9a6a5c1",
+      "a1caa5e25ed9576bf20de356b087b6a74a0c771aec4f67db4d621c442fbc77e3"
+    ]
+  }
+}

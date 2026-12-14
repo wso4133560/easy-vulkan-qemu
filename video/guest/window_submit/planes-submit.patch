@@ -1,0 +1,26 @@
+--- a/guest/triton/av1_planes.h
++++ b/guest/triton/av1_planes.h
+@@ -129,7 +129,7 @@
+ typedef struct {
+     av1_reader *reader;
+     UINT first, count;
+-    BOOL array;
++    BOOL array, fresh;
+ } av1_slot;
+ 
+ enum { AV1_BIND_SLOTS = 6 * D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT };
+@@ -255,7 +255,7 @@
+     av1_slot *slot = &slots[index];
+     InterlockedIncrement(&reader->refs);
+     plane_unbind(slot);
+-    *slot = (av1_slot){reader, range->FirstArraySlice, range->ArraySize, multi};
++    *slot = (av1_slot){reader, range->FirstArraySlice, range->ArraySize, multi, TRUE};
+     for (UINT i = slot->first; i < slot->first + slot->count; ++i) {
+         av1_copy_state *s = &reader->layers_info[i].state[multi];
+         ++s->bound;
+@@ -264,3 +264,5 @@
+     vgpuAv1TraceEnd(start, 34, 0, 0, reader->id, view->Desc1.Format, range->FirstArraySlice);
+     return S_OK;
+ }
++
++#include "video_submit.inc"

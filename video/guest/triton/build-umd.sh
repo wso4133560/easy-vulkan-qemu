@@ -26,11 +26,12 @@ SRC="$OUT/stage/src"
 UMD="$SRC/umd3d"
 TR="$SRC/virtio/neptune/triton"
 common=(-O2 -g -std=gnu11 -I"$DDK")
-ddi=("${common[@]}" -DWIN32_LEAN_AND_MEAN -DCOBJMACROS -DVGPU_DXVK_INPROC
+ddi=("${common[@]}" -I"$VK" -DWIN32_LEAN_AND_MEAN -DCOBJMACROS -DVGPU_DXVK_INPROC
      -include "$HERE/vgpu_mingw_ddk.h" -include stddef.h
      -I"$TR" -I"$N" -I"$SRC" -I"$MESA/src" -I"$MESA/include" -I"$MESA/src/util"
      -I"$SRC/virtio" -I"$MESA/src/virtio" -I"$UMD" -Wno-unused-function -I"$HERE"
      -I"$VIDEO/guest/venus" -I"$VIDEO/include")
+if [[ ${EVQ_WINDOW_PROBE:-0} == 1 ]]; then ddi+=(-DEVQ_WINDOW_DIAGNOSTICS); fi
 libs=(-Wl,--allow-multiple-definition -static -ldxguid -luuid -lgdi32 -luser32 -lole32 -ladvapi32)
 objects=()
 for f in tritonResource tritonDDI tritonView tritonState tritonShader tritonDxbc tritonQuery \

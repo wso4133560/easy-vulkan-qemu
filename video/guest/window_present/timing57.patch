@@ -1,0 +1,209 @@
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_vidpn.cpp
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_vidpn.cpp
+@@ -1,4 +1,5 @@
+ #include "viogpu_vidpn.h"
++#include "phase57.h"
+ #include "viogpu_adapter.h"
+ #include "bitops.h"
+ #include "baseobj.h"
+@@ -2841,9 +2842,24 @@
+     return TRUE;
+ }
+
+-void VioGpuVidPN::Flip()
+-{
+-    TryPromoteFlip();
++// The wire payload is versioned with the event descriptor below.
++// Only timing counters and flags, no graphics resources or addresses.
++struct VioGpuVidPN::Timing
++{
++    LONGLONG sequence, mode, period100ns, grid100ns, target100ns;
++    LONGLONG callbackQpc, wakeQpc, now100ns, clockQpc, next100ns;
++    LONGLONG promoteBeginQpc, promoteEndQpc, promoted, notifyQpc, returnedQpc;
++};
++
++void VioGpuVidPN::Flip(Timing *timing)
++{
++    if (timing) timing->promoteBeginQpc = KeQueryPerformanceCounter(NULL).QuadPart;
++    const BOOLEAN promoted = TryPromoteFlip();
++    if (timing)
++    {
++        timing->promoteEndQpc = KeQueryPerformanceCounter(NULL).QuadPart;
++        timing->promoted = promoted;
++    }
+     m_pAdapter->NoteVsync();
+
+     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
+@@ -2879,7 +2895,9 @@
+         ReleaseSourceLock(vsyncIrql);
+     }
+
++    if (timing) timing->notifyQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+     m_pAdapter->NotifyInterrupt(&interrupt, true);
++    if (timing) timing->returnedQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+ }
+
+ D3DDDI_RATIONAL VioGpuVidPN::GetActiveRefreshRate() const
+@@ -2899,7 +2917,7 @@
+ // Read once per display-thread start at PASSIVE_LEVEL. The two diagnostic
+ // values let the test harness verify that a rebind created a new thread
+ // and that the requested policy was accepted before starting playback.
+-static BOOLEAN ReadPhaseLockedVSync()
++static ULONG ReadPhaseLockedVSync()
+ {
+     const WCHAR key[] = L"VioGpu3D\\Parameters";
+     ULONG mode = 0;
+@@ -2912,11 +2930,11 @@
+     query[0].DefaultData = &fallback;
+     query[0].DefaultLength = sizeof(fallback);
+     NTSTATUS status = RtlQueryRegistryValues(RTL_REGISTRY_SERVICES, key, query, NULL, NULL);
+-    mode = NT_SUCCESS(status) && mode == 1 ? 1 : 0;
++    mode = NT_SUCCESS(status) && mode <= 2 ? mode : 0;
+     LARGE_INTEGER started = KeQueryPerformanceCounter(NULL);
+     RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, key, L"ActivePhaseLockedVSync", REG_DWORD, &mode, sizeof(mode));
+     RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, key, L"VSyncThreadStartQpc", REG_QWORD, &started, sizeof(started));
+-    return mode == 1;
++    return mode;
+ }
+
+ void VioGpuVidPN::FlipThread(void *ctx)
+@@ -2932,7 +2950,15 @@
+     // closest a system thread gets is the realtime band, where it preempts
+     // any time-sharing workload thread but still yields to DPCs and other
+     // realtime work.
+-    const BOOLEAN phaseLocked = ReadPhaseLockedVSync();
++    const ULONG mode = ReadPhaseLockedVSync();
++    const BOOLEAN phaseLocked = mode != 0;
++    const GUID provider = {0x412fcf7b,0x9668,0x4820,{0xb9,0xa3,0xf1,0xc3,0x8c,0xf9,0x47,0x73}};
++    const EVENT_DESCRIPTOR tick = {1, 1, 0, 4, 0, 0, 1};
++    REGHANDLE handle = 0;
++    const BOOLEAN registered = NT_SUCCESS(EtwRegister(&provider, NULL, NULL, &handle));
++    LONGLONG sequence = 0;
++    LONGLONG grid = 0;
++    static_assert(sizeof(Timing) == 15 * sizeof(LONGLONG), "VSync timing schema");
+     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+     // Force the first loop iteration to program the timer (the thread can be
+@@ -2967,7 +2993,7 @@
+             vidpn->m_vsyncTimerPeriod100ns = period100ns;
+             if (phaseLocked)
+             {
+-                deadline = (LONGLONG)KeQueryInterruptTimePrecise(&qpc) + period100ns;
++                grid = deadline = (LONGLONG)KeQueryInterruptTimePrecise(&qpc) + period100ns;
+             }
+             ExSetTimer(vidpn->m_vsyncTimer, -period100ns, phaseLocked ? 0 : period100ns, NULL);
+         }
+@@ -2992,6 +3018,18 @@
+         }
+         if (wait == STATUS_WAIT_0)
+         {
++            const LONGLONG woke = KeQueryPerformanceCounter(NULL).QuadPart;
++            const BOOLEAN tracing = registered && EtwEventEnabled(handle, &tick);
++            Timing sample = {};
++            if (tracing)
++            {
++                sample.mode = mode;
++                sample.period100ns = period100ns;
++                sample.grid100ns = grid;
++                sample.target100ns = deadline;
++                sample.callbackQpc = InterlockedCompareExchange64(&vidpn->m_timerCallbackQpc, 0, 0);
++                sample.wakeQpc = woke;
++            }
+             if (phaseLocked)
+             {
+                 // Only the flip thread owns and re-arms this one-shot. Fence
+@@ -3003,19 +3041,26 @@
+                     ExSetTimer(vidpn->m_vsyncTimer, now - deadline, 0, NULL);
+                     continue;
+                 }
+-                // Preserve the original phase even when service is late.
+-                // Skip elapsed deadlines and ensure >= half a real period
+-                // until the next tick, avoiding a burst after a long stall.
+-                const LONGLONG elapsed = now - deadline;
+-                deadline += (elapsed / period100ns + 1) * period100ns;
+-                if (deadline - now < period100ns / 2)
++                deadline = PhaseNext(&grid, now, period100ns, mode == 2);
++                if (tracing)
+                 {
+-                    deadline += period100ns;
++                    sample.now100ns = now;
++                    sample.clockQpc = (LONGLONG)qpc;
++                    sample.next100ns = deadline;
+                 }
+                 // Arm BEFORE any potentially blocking scanout operation.
+                 ExSetTimer(vidpn->m_vsyncTimer, now - deadline, 0, NULL);
+             }
+-            vidpn->Flip();
++            ++sequence;
++            vidpn->Flip(tracing ? &sample : NULL);
++            if (tracing)
++            {
++                sample.sequence = sequence;
++                EVENT_DATA_DESCRIPTOR data = {};
++                data.Ptr = (ULONGLONG)(ULONG_PTR)&sample;
++                data.Size = sizeof(sample);
++                EtwWrite(handle, &tick, NULL, 1, &data);
++            }
+         }
+         else
+         {
+@@ -3024,6 +3069,7 @@
+     }
+
+     ExCancelTimer(vidpn->m_vsyncTimer, NULL);
++    if (registered) EtwUnregister(handle);
+ }
+
+ // Runs at DISPATCH_LEVEL on every expiry of the periodic vsync timer.  It
+@@ -3033,6 +3079,7 @@
+ {
+     UNREFERENCED_PARAMETER(Timer);
+     VioGpuVidPN *vidpn = reinterpret_cast<VioGpuVidPN *>(Context);
++    InterlockedExchange64(&vidpn->m_timerCallbackQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+     KeSetEvent(&vidpn->m_vsyncEvent, IO_NO_INCREMENT, FALSE);
+ }
+
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_vidpn.h
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_vidpn.h
+@@ -109,7 +109,8 @@
+                             _In_ INT PositionX,
+                             _In_ INT PositionY);
+
+-    void Flip();
++    struct Timing;
++    void Flip(Timing *timing);
+     static void FlipThread(void *ctx);
+
+     // How long an armed flip may wait for its render dependency before it is
+@@ -308,6 +309,8 @@
+     // a KTIMER period is whole milliseconds expiring on the default ~15.6
+     // ms clock, which turns 120 Hz into 125 Hz with a tick's worth of
+     // jitter on top.
++    // Written by the timer DPC, sampled by the display thread.
++    DECLSPEC_ALIGN(8) volatile LONG64 m_timerCallbackQpc = 0;
+     PEX_TIMER m_vsyncTimer = NULL;
+     static EXT_CALLBACK VsyncTimerCallback;
+
+--- /dev/null
++++ b/src/kmd3d/viogpu/viogpu3d/phase57.h
+@@ -0,0 +1,20 @@
++#pragma once
++// The phase grid is independent of the one-shot target. Call only on a
++// non-stale timer wake, with now >= target >= *grid and period > 0.
++static inline LONGLONG PhaseNext(LONGLONG *grid, LONGLONG now,
++                                 LONGLONG period100ns, int recovery)
++{
++    const LONGLONG elapsed = now - *grid;
++    *grid += (elapsed / period100ns + 1) * period100ns;
++    if (*grid - now < period100ns / 2)
++    {
++        if (recovery)
++        {
++            // Defer the next edge just enough to avoid a burst. Keep the
++            // original grid so the following edge can recover its phase.
++            return now + period100ns / 2;
++        }
++        *grid += period100ns;
++    }
++    return *grid;
++}

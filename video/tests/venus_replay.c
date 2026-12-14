@@ -4,6 +4,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef EVQ_TEST_GPU_OUTPUT
+#include "venus_gpu_replay.h"
+#define replay_open gpu_open
+#define replay_submit gpu_submit
+#else
+#define replay_open evq_av1_open
+#define replay_submit evq_av1_submit
+#endif
 
 int main(int argc, char **argv)
 {
@@ -32,7 +40,7 @@ int main(int argc, char **argv)
     if (!in || !data || fread(first, sizeof(first), 1, in) != 1 ||
         first[0] != 1 || first[1] != sizeof(pic)) goto done;
     const uint32_t w = first[4], h = first[5];
-    if (!evq_av1_open(&d, w, h, flags, &err)) goto done;
+    if (!replay_open(&d, w, h, flags, &err)) goto done;
     if ((flags & EVQ_AV1_DEFER_RESOURCES) && evq_av1_restart(d, w, h)) goto done;
     fprintf(stderr, "adapter=%s size=%ux%u\n", evq_av1_device(d), w, h);
     const size_t bytes = w * h * 3u / 2u;
@@ -41,6 +49,11 @@ int main(int argc, char **argv)
     for (unsigned long iteration = 0; iteration < loops; ++iteration) {
         uint8_t ready[32] = {0};
         if (iteration && !evq_av1_restart(d, w, h)) goto done;
+#ifdef EVQ_TEST_GPU_OUTPUT
+        /* Exercise private -> declared shared -> private on the same decoder.
+         * This tests selection/lifetime, not a platform-specific export. */
+        if (test.rebind) test.t.shared = iteration % 2;
+#endif
         if (fseek(in, 0, SEEK_SET)) goto done;
         for (;;) {
             uint32_t r[4];
@@ -56,7 +69,7 @@ int main(int argc, char **argv)
                 fread(pic, sizeof(pic), 1, in) != 1 || fread(tiles, 16, r[2], in) != r[2] ||
                 fread(data, 1, r[3], in) != r[3]) goto done;
             const uint8_t *nv12 = NULL;
-            if (!evq_av1_submit(d, pic, r[1], tiles, r[2] * 16, data, r[3], &nv12, &err)) goto done;
+            if (!replay_submit(d, pic, r[1], tiles, r[2] * 16, data, r[3], &nv12, &err)) goto done;
             unsigned index = pic[16];
             if (index >= 32) goto done;
             if (!frames[index]) frames[index] = malloc(bytes);
@@ -70,6 +83,9 @@ int main(int argc, char **argv)
 done:
     if (err.where) fprintf(stderr, "failure=%s code=%d\n", err.where, (int)err.result);
     evq_av1_close(d);
+#ifdef EVQ_TEST_GPU_OUTPUT
+    if (!gpu_close()) result = 1;
+#endif
     free(data);
     for (unsigned i = 0; i < 32; i++) free(frames[i]);
     if (in) fclose(in);

@@ -1,0 +1,362 @@
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_allocation.h
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_allocation.h
+@@ -17,6 +17,7 @@
+   private:
+ };
+
++#include "window_wire.h"
+ class VioGpuAllocation;
+
+ class VioGpuAllocationLockGuard
+@@ -179,7 +180,17 @@
+     // TRANSFER_TO_HOST / host copy / TRANSFER_FROM_HOST round trip.  FALSE
+     // (nothing copied) when either side is a blob, not 32 bpp linear or not
+     // fully resident; the caller then takes the virgl path.
+-    BOOLEAN CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy);
++    BOOLEAN CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy, UINT ticket = 0);
++    volatile LONG m_WindowWatch=0, m_WindowMatched=0, m_WindowGenerated=0;
++    volatile LONG m_WindowCopied=0, m_WindowFlags=0;
++    BOOLEAN FrameBind(const evq_frame_binding &binding);
++    BOOLEAN IsFrameSource() { return InterlockedCompareExchange(&m_FrameStream,0,0) != 0; }
++    void FrameMark(UINT stage);
++    BOOLEAN FramePair(VioGpuAllocation *dst, const evq_frame_request &r);
++    BOOLEAN FrameNotify(const evq_frame_request &r);
++    UINT FrameClaim();
++    void FrameEnd(UINT ticket, BOOLEAN ok, UINT route, BOOLEAN waited);
++    BOOLEAN FrameCopy(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy, UINT ticket, UINT route);
+     // The static part of CpuBltTo's checks (formats, sizes, no blobs): whether a copy can be deferred.
+     BOOLEAN CanCpuBltTo(VioGpuAllocation *dst);
+
+@@ -332,6 +343,11 @@
+     // dropped whenever residency changes a page (allocation lock held).
+     PMDL m_CpuMdl = NULL;
+     PVOID m_CpuVa = NULL;
++    evq_frame_wire *FrameMap();
++    KEVENT m_FrameReady;
++    volatile LONG m_FrameStream = 0;
++    UINT m_FrameIndex = 0, m_FrameActive = 0, m_FrameLast = 0;
++    LONG64 m_FrameOrder = 0, m_LastWindowCopy = 0;
+     PVOID CpuMapLocked();
+     void DropCpuMappingLocked();
+
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_allocation.cpp
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_allocation.cpp
+@@ -804,6 +804,8 @@
+     return va;
+ }
+
++#include "window_consumer.inc"
++
+ BOOLEAN VioGpuAllocation::CanCpuBltTo(VioGpuAllocation *dst)
+ {
+     PAGED_CODE();
+@@ -819,7 +821,7 @@
+            (ULONGLONG)dw * 4 * dh <= dst->m_Size;
+ }
+
+-BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy)
++BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UINT count, INT dx, INT dy, UINT ticket)
+ {
+     PAGED_CODE();
+
+@@ -843,6 +845,14 @@
+     {
+         return FALSE;
+     }
++    if (IsFrameSource()) {
++        if (!ticket || m_FrameActive != ticket || m_FrameOrder <= dst->m_LastWindowCopy) return FALSE;
++        evq_frame_wire *p = FrameMap();
++        if (!p || !evq_frame_valid((UINT)m_FrameStream,m_FrameIndex,FrameRead(&p->stream),FrameRead(&p->index)) ||
++            evq_frame_state(ticket,FrameRead(&p->issued),FrameRead(&p->written),FrameRead(&p->rejected)) != 1)
++            return FALSE;
++        dst->m_LastWindowCopy = m_FrameOrder;
++    } else if (ticket) return FALSE;
+     for (UINT i = 0; i < count; i++)
+     {
+         // Clip to the destination, then to where the source exists.
+@@ -863,6 +873,7 @@
+                           s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
+         }
+     }
++    if (m_WindowWatch) InterlockedIncrement(&m_WindowCopied);
+     return TRUE;
+ }
+
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_device.h
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_device.h
+@@ -51,6 +51,9 @@
+   friend class VioGpuCommander;
+   public:
+     VioGpuDevice(VioGpuAdapter *pAdapter);
++    // Count the actual DDI entry even when DXGI remaps the source.
++    volatile LONG m_WindowProbe=0, m_WindowBlt=0, m_WindowFlip=0;
++    volatile LONG m_WindowRender=0, m_WindowOther=0;
+     ~VioGpuDevice();
+
+     //NTSTATUS Init(VIOGPU_CTX_INIT_REQ *pOptions);
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_device.cpp
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_device.cpp
+@@ -81,6 +81,11 @@
+ {
+     VioGpuAllocation *src = srcDev->GetAllocation();
+     VioGpuAllocation *dst = dstDev->GetAllocation();
++    if (src->m_WindowWatch) {
++        LONG f=(dst->IsCoherent()?16:0) | (dst->IsPrimary()?32:0) | (dst->IsBlob()?64:0);
++        InterlockedOr(&src->m_WindowFlags,f);
++        InterlockedIncrement(&src->m_WindowGenerated);
++    }
+
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s\n", __FUNCTION__));
+
+@@ -146,6 +151,10 @@
+     {
+         VIOGPU_BLT_CPU_COPY_CMD body;
+         RtlZeroMemory(&body, sizeof(body));
++        if (src->IsFrameSource()) {
++            body.reserved = src->FrameClaim();
++            if (!body.reserved) return STATUS_INVALID_PARAMETER;
++        }
+         body.dx = dx;
+         body.dy = dy;
+         if (pPresent->SubRectCnt <= VIOGPU_BLT_CPU_COPY_MAX_RECTS)
+@@ -172,12 +181,14 @@
+             pPresent->pDmaBuffer = dmaBuf;
+             return STATUS_SUCCESS;
+         }
+-        if (src->CpuBltTo(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy))
++        if (src->FrameCopy(dst, pPresent->pDstSubRects, pPresent->SubRectCnt, dx, dy, body.reserved, 1))
+         {
+             return STATUS_SUCCESS;
+         }
+     }
+
++    // No transfer packet may bypass a private CPU ready/consumed pair.
++    if (src->IsFrameSource()) return STATUS_NOT_SUPPORTED;
+     // If source requires coherency (staging or shadow surface) then emit transfer
+     if (src->IsCoherent())
+     {
+@@ -400,6 +411,24 @@
+     // Mark the private data as ours so the submit phase never mistakes this
+     // packet for a paging packet; paths below that build a command stamp its
+     // cookie over the cleared slot.
++    if (m_WindowProbe) {
++        if (pPresent->Flags.Flip) InterlockedIncrement(&m_WindowFlip);
++        else if (pPresent->Flags.Blt) InterlockedIncrement(&m_WindowBlt);
++        else InterlockedIncrement(&m_WindowOther);
++    }
++    if ((pPresent->Flags.Flip || pPresent->Flags.Blt) && pPresent->pAllocationInfo) {
++        HANDLE h=pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
++        auto open=h ? VioGpuDeviceAllocation::FromHandle(h) : NULL;
++        auto a=open ? open->GetAllocation() : NULL;
++        if (a && a->m_WindowWatch) {
++            LONG f=pPresent->Flags.Flip ? 2 : 1;
++            if (pPresent->pDmaBuffer) f|=4;
++            if (pPresent->Flags.Blt &&
++                pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation) f|=8;
++            InterlockedOr(&a->m_WindowFlags,f);
++            InterlockedIncrement(&a->m_WindowMatched);
++        }
++    }
+     VioGpuDmaPrivClaim(pPresent->pDmaBufferPrivateData, pPresent->DmaBufferPrivateDataSize);
+
+     if (pPresent->Flags.Flip)
+@@ -416,6 +445,7 @@
+             VioGpuDeviceAllocation *srcDev =
+                 VioGpuDeviceAllocation::FromHandle(dxgk_src->hDeviceSpecificAllocation);
+             srcAlloc = srcDev ? srcDev->GetAllocation() : NULL;
++            if (srcAlloc && srcAlloc->IsFrameSource()) srcAlloc->FrameMark(15);
+             // Latch only the RESOURCE here. With FlipOnVSyncMmIo the
+             // flip's PrimaryAddress is programmed by
+             // DxgkDdiSetVidPnSourceAddress, and THAT address must be
+@@ -566,6 +596,8 @@
+
+     if (pPresent->Flags.Blt)
+     {
++        if (src && src->GetAllocation() && src->GetAllocation()->IsFrameSource())
++            src->GetAllocation()->FrameMark(!dst ? 11 : !pPresent->pDmaBuffer ? 12 : 13);
+         // The blt-present src is the back buffer DWM just rendered into.
+         // When it is a flip primary, latch it as the active VidPnSource so
+         // the vsync FlushToScreen scans out the resource directly -- no
+@@ -616,7 +648,12 @@
+         if (pPresent->pDmaBuffer && dst && src)
+         {
+             char *bodyStart = (char *)pPresent->pDmaBuffer;
+-            GenerateBltPresent(pPresent, src, dst);
++            NTSTATUS generated = GenerateBltPresent(pPresent, src, dst);
++            if (!NT_SUCCESS(generated) && src->GetAllocation()->IsFrameSource()) {
++                m_pAdapter->commander.Unstamp(cmd);
++                cmd->FreeUnrun();
++                return generated;
++            }
+             // Built here, never by the UMD: the body may carry BLT_CPU_COPY.
+             cmd->SetKmdAuthored();
+             // Carry the just-built body to SubmitCommandVirtual by
+@@ -652,6 +689,7 @@
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+
+     // See Present.
++    if (m_WindowProbe) InterlockedIncrement(&m_WindowRender);
+     VioGpuDmaPrivClaim(pRender->pDmaBufferPrivateData, pRender->DmaBufferPrivateDataSize);
+
+     char *pDmaBufStart = (char *)pRender->pDmaBuffer;
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_command.cpp
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_command.cpp
+@@ -661,7 +661,7 @@
+                         return;
+                     }
+                     DropPending();
+-                    if (!src->CpuBltTo(dst, body.rects, body.count, body.dx, body.dy))
++                    if (!src->FrameCopy(dst, body.rects, body.count, body.dx, body.dy, body.reserved, 2))
+                     {
+                         DbgPrint(TRACE_LEVEL_ERROR, ("%s fence_id=%d BLT_CPU_COPY failed\n", __FUNCTION__, m_FenceId));
+                     }
+--- a/src/kmd3d/viogpu/viogpu3d/viogpu_adapter.cpp
++++ b/src/kmd3d/viogpu/viogpu3d/viogpu_adapter.cpp
+@@ -1574,6 +1574,96 @@
+                 }
+                 break;
+             }
++        case EVQ_FRAME_PROBE:
++        {
++            if (!pEscape->hDevice || pVioGpuEscape->DataLength!=sizeof(evq_frame_probe))
++                return STATUS_INVALID_PARAMETER;
++            evq_frame_probe q={};
++            RtlCopyMemory(&q,&pVioGpuEscape->Id,sizeof(q));
++            if (!q.cookie || q.version!=EVQ_FRAME_V1 || q.accepted) return STATUS_INVALID_PARAMETER;
++            VioGpuDevice *dev=VioGpuDevice::FromHandle(pEscape->hDevice);
++            VioGpuAllocation *a=EscapeAllocationRef(q.cookie,0);
++            if (!a) return STATUS_INVALID_PARAMETER;
++            if (!a->IsOpenOn(dev) || !a->IsCoherent() || a->IsBlob() || a->IsPrimary()) {
++                a->Release();
++                return STATUS_NOT_SUPPORTED;
++            }
++            InterlockedExchange(&dev->m_WindowProbe,1);
++            InterlockedExchange(&a->m_WindowWatch,1);
++            q.blt=dev->m_WindowBlt;
++            q.flip=dev->m_WindowFlip;
++            q.render=dev->m_WindowRender;
++            q.other=dev->m_WindowOther;
++            q.matched=a->m_WindowMatched;
++            q.generated=a->m_WindowGenerated;
++            q.copied=a->m_WindowCopied;
++            q.flags=a->m_WindowFlags;
++            a->Release();
++            q.accepted=EVQ_FRAME_V1;
++            RtlCopyMemory(&pVioGpuEscape->Id,&q,sizeof(q));
++            break;
++        }
++        case EVQ_FRAME_READY:
++        {
++            if (!pEscape->hDevice || pVioGpuEscape->DataLength!=sizeof(evq_frame_request))
++                return STATUS_INVALID_PARAMETER;
++            evq_frame_request r={};
++            RtlCopyMemory(&r,&pVioGpuEscape->Id,sizeof(r));
++            if (!r.src || r.dst || r.version!=EVQ_FRAME_V1 || r.accepted || r.reserved)
++                return STATUS_INVALID_PARAMETER;
++            VioGpuAllocation *a=EscapeAllocationRef(r.src,0);
++            if (!a) return STATUS_INVALID_PARAMETER;
++            BOOLEAN ok=a->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice)) && a->FrameNotify(r);
++            a->Release();
++            if (!ok) return STATUS_NOT_SUPPORTED;
++            r.accepted=EVQ_FRAME_V1;
++            RtlCopyMemory(&pVioGpuEscape->Id,&r,sizeof(r));
++            break;
++        }
++        case EVQ_FRAME_QUEUE:
++        {
++            if (!pEscape->hDevice || pVioGpuEscape->DataLength != sizeof(evq_frame_request))
++                return STATUS_INVALID_PARAMETER;
++            evq_frame_request r = {};
++            RtlCopyMemory(&r,&pVioGpuEscape->Id,sizeof(r));
++            if (!r.src || !r.dst || r.src==r.dst || r.version!=EVQ_FRAME_V1 || r.accepted || r.reserved)
++                return STATUS_INVALID_PARAMETER;
++            VioGpuDevice *dev=VioGpuDevice::FromHandle(pEscape->hDevice);
++            VioGpuAllocation *a=EscapeAllocationRef(r.src,0);
++            VioGpuAllocation *b=EscapeAllocationRef(r.dst,0);
++            if (a && b && a->IsOpenOn(dev) && b->IsOpenOn(dev) && a->FramePair(b,r)) {
++                VIOGPU_BLT_CPU_COPY_CMD body={};
++                body.reserved=a->FrameClaim();
++                body.count=1;
++                body.rects[0].right=(LONG)r.width;
++                body.rects[0].bottom=(LONG)r.height;
++                if (body.reserved && body.reserved==r.ticket && BltDefer(a,b,&body,NULL,NULL)) {
++                    r.accepted=EVQ_FRAME_V1;
++                    RtlCopyMemory(&pVioGpuEscape->Id,&r,sizeof(r));
++                    break;
++                }
++                if (body.reserved) a->FrameEnd(body.reserved,FALSE,4,FALSE);
++            }
++            if (b) b->Release();
++            if (a) a->Release();
++            return STATUS_NOT_SUPPORTED;
++        }
++        case EVQ_FRAME_BIND:
++        {
++            if (!pEscape->hDevice || pVioGpuEscape->DataLength != sizeof(evq_frame_binding))
++                return STATUS_INVALID_PARAMETER;
++            evq_frame_binding b = {};
++            RtlCopyMemory(&b, &pVioGpuEscape->Id, sizeof(b));
++            if (!b.cookie || b.accepted || b.version != EVQ_FRAME_V1) return STATUS_INVALID_PARAMETER;
++            VioGpuAllocation *a = EscapeAllocationRef(b.cookie,0);
++            if (!a) return STATUS_INVALID_PARAMETER;
++            BOOLEAN ok = a->IsOpenOn(VioGpuDevice::FromHandle(pEscape->hDevice)) && a->FrameBind(b);
++            a->Release();
++            if (!ok) return STATUS_NOT_SUPPORTED;
++            b.accepted = EVQ_FRAME_V1;
++            RtlCopyMemory(&pVioGpuEscape->Id, &b, sizeof(b));
++            break;
++        }
+         case VIOGPU_RES_INFO:
+             {
+                 size = sizeof(VIOGPU_RES_INFO_REQ);
+@@ -3884,7 +3974,7 @@
+     // Not composing: copy now.  Waiting longer than the composition would cap the
+     // app at DWM's frame rate -- dxgkrnl lets a window's next blt present through
+     // only once the previous one completed.
+-    if (m_pBltThread == NULL || m_bStopBltThread || !DwmComposing(KeQueryInterruptTime()))
++    if (m_pBltThread == NULL || m_bStopBltThread || (!body->reserved && !DwmComposing(KeQueryInterruptTime())))
+     {
+         return FALSE;
+     }
+@@ -3902,6 +3992,11 @@
+     d->Queued = KeQueryInterruptTime();
+     KIRQL irql;
+     KeAcquireSpinLock(&m_BltLock, &irql);
++    if (m_bStopBltThread) {
++        KeReleaseSpinLock(&m_BltLock, irql);
++        delete d;
++        return FALSE;
++    }
+     InsertTailList(&m_BltPending, &d->Entry);
+     KeReleaseSpinLock(&m_BltLock, irql);
+     KeSetEvent(&m_BltEvent, IO_NO_INCREMENT, FALSE);
+@@ -3967,7 +4062,7 @@
+     {
+         BLT_DEFER *p = CONTAINING_RECORD(e, BLT_DEFER, Entry);
+         e = e->Flink;
+-        if (all || endSeq != p->Seq || !composing || now - p->Queued > VIOGPU_BLT_MAX_HOLD_100NS)
++        if (all || !p->Cb || endSeq != p->Seq || !composing || now - p->Queued > VIOGPU_BLT_MAX_HOLD_100NS)
+         {
+             RemoveEntryList(&p->Entry);
+             InsertTailList(&due, &p->Entry);
+@@ -3978,11 +4073,18 @@
+     while (!IsListEmpty(&due))
+     {
+         BLT_DEFER *p = CONTAINING_RECORD(RemoveHeadList(&due), BLT_DEFER, Entry);
+-        if (copy && !p->Src->CpuBltTo(p->Dst, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy))
++        if (!copy && p->Body.reserved)
++            p->Src->FrameEnd(p->Body.reserved,FALSE,3,FALSE);
++        if (copy && !p->Src->FrameCopy(p->Dst, p->Body.rects, p->Body.count, p->Body.dx, p->Body.dy, p->Body.reserved, p->Cb ? 3 : 4))
+         {
+             DbgPrint(TRACE_LEVEL_ERROR, ("%s deferred blt copy failed\n", __FUNCTION__));
+         }
+-        p->Cb(p->Ctx, NULL, NULL);
++        if (p->Cb) p->Cb(p->Ctx, NULL, NULL);
++        else {
++            // Private packets own both references until completion/cancel.
++            p->Dst->Release();
++            p->Src->Release();
++        }
+         delete p;
+     }
+ }

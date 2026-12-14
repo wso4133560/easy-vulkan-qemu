@@ -47,6 +47,12 @@ launch=(python3 scripts/vgpu3d/workbench-vgpu3d.py launch \
 
 启动器前台运行，打印 VNC 和 QMP 的 UNIX 套接字。在宿主的另一个终端用 `vncviewer /实际路径/vnc.sock` 打开画面。默认 4 vCPU、8 GiB RAM、4 GiB hostmem、单个 virtio 显示适配器，来宾网络关闭。可指定 `--cpus`、`--memory-mib` 和 `--qemu`。迁移旧 VM 时可用 `--machine pc-q35-6.2` 等参数保留原 q35 机型版本。加 `--dry-run` 仅输出参数。来宾完整关机后可去掉 `--cdrom` 再启动。安装和升级前保存打开的文件。[TigerVNC 套接字用法](https://tigervnc.org/doc/vncviewer.html)
 
+对 Windows 桌面调度敏感的应用，可在 `launch` 上试用 `--hv-time`，对应 `-cpu host,hv-time`。这个选项只改新建的 QEMU 进程。若已有其他 Hyper-V 兼容配置，先用 `--dry-run` 核对完整参数。更改前先正常关闭客体。参考 [QEMU Hyper-V 时钟说明](https://www.qemu.org/docs/master/system/i386/hyperv.html) 和 [视频呈现诊断](../video/guest/venus/README.md#窗口呈现与时钟)。默认仍是 `-cpu host`。
+
+在 NVIDIA 宿主上，可为 `launch` 追加 `--nvidia-shader-cache`。启动器为每个镜像在同目录建立一个模式为 0700 的私有缓存目录。例如 `windows.qcow2` 使用 `.windows.qcow2.nvidia-cache`。只为本次启动的进程树设置 `__GL_SHADER_DISK_CACHE=1` 和 `__GL_SHADER_DISK_CACHE_PATH`，不修改全局设置。未指定选项则沿用宿主环境。`--dry-run` 只显示变量，不创建目录。自定义运行环境必须让渲染进程能写入该路径，项目内的 `run-in-runtime` 会在相同路径挂载虚拟机目录。
+
+首次编译仍有开销。测试时记录初始目录状态、生成的缓存量及每次首播结果，重新启动浏览器并核对实际用时。缓存文件增长只能说明有写入。需要回退时，正常关闭客体，下次启动去掉选项即可。切换驱动版本或清理缓存后要重新测量。不要在多个不相关的客体之间共用目录。
+
 首次部署建议先用 `check --install-display` 检查 KVM、VNC 和标准 VGA，上例已指定 `--install-display`，可以用标准 VGA 登录。`Stage.cmd` 会验证上游 ZIP 哈希，用本来宾的测试证书签名，然后用 Windows DriverStore 预置固定版本。第一次启用测试签名时，请保留标准 VGA、重启并再次运行 `Stage.cmd`。看到 DriverStore 版本确认后完整关机，在原终端运行 `"${launch[@]}"`，以单个 Venus 适配器启动，再运行正式安装程序。已有可见 VirtIO 桌面的来宾可以直接安装。
 
 1. 在 Windows 打开 `VGPU3D` 光盘，运行 `Install.cmd`，接受 UAC，阅读变更并键入 `INSTALL`。缺少系统 Vulkan 加载器时，脚本先运行 LunarG 安装程序。随后上游安装程序按需启用测试签名，建立并信任本地测试证书，签名并安装 WDDM 驱动。固件的 Secure Boot 设置需要事先满足测试签名条件。

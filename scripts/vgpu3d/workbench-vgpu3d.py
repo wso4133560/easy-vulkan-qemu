@@ -180,9 +180,10 @@ def launch_command(args):
     for path in (qmp, vnc):
         if len(os.fsencode(path.absolute())) >= 108:
             raise ValueError(f"Linux UNIX socket path is too long: {path}. Use a shorter --state-dir.")
+    cpu = "host,hv-time" if getattr(args, "hv_time", False) else "host"
     args_list = [args.qemu, "-machine", args.machine + ",accel=kvm,memory-backend=ram",
                  "-object", f"memory-backend-memfd,id=ram,size={ram}M,share=on",
-                 "-m", ram, "-cpu", "host", "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1",
+                 "-m", ram, "-cpu", cpu, "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1",
                  "-rtc", "base=localtime", "-drive",
                  "if=pflash,unit=0,format=raw,readonly=on,file=" + option_path(args.ovmf_code),
                  "-drive", "if=pflash,unit=1,format=raw,file=" + option_path(args.ovmf_vars),
@@ -203,9 +204,26 @@ def launch_command(args):
     return runtime_command(args, *args_list)
 
 
+def nvidia_shader_cache(disk, create):
+    """Use a per-image persistent directory visible to the VM's render server."""
+    path = disk.absolute().with_name(f".{disk.name}.nvidia-cache")
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    if create or os.path.lexists(path):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or not os.access(path, os.W_OK | os.X_OK)):
+            raise ValueError(f"Expected a private shader cache directory with mode 0700: {path}")
+    return {"__GL_SHADER_DISK_CACHE": "1", "__GL_SHADER_DISK_CACHE_PATH": str(path)}
+
+
 def launch(args):
     command = launch_command(args)
+    use_cache = getattr(args, "nvidia_shader_cache", False)
     if args.dry_run:
+        if use_cache:
+            cache = nvidia_shader_cache(args.disk, create=False)
+            command = ["env", *(f"{k}={v}" for k, v in cache.items()), *command]
         print(shlex.join(command))
         return
     state = args.state_dir
@@ -221,7 +239,12 @@ def launch(args):
             if os.path.lexists(state / name):
                 raise ValueError(f"{state / name} already exists. Check for an active VM or use a new state directory.")
         print(f"VNC: {state.absolute() / 'vnc.sock'}\nQMP: {state.absolute() / 'qmp.sock'}", flush=True)
-        with subprocess.Popen(command) as vm:
+        env = None
+        if use_cache:
+            cache = nvidia_shader_cache(args.disk, create=True)
+            env = {**os.environ, **cache}
+            print(f"NVIDIA shader cache: {cache['__GL_SHADER_DISK_CACHE_PATH']}", flush=True)
+        with subprocess.Popen(command, env=env) as vm:
             def forward(signum, _frame):
                 vm.send_signal(signum)
             handlers = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
@@ -253,6 +276,10 @@ def main():
         vm.add_argument("--" + flag, type=Path, required=True)
     vm.add_argument("--cdrom", type=Path)
     vm.add_argument("--serial-log", type=Path, help="append guest COM1 output to this separate file")
+    vm.add_argument("--nvidia-shader-cache", action="store_true",
+                    help="use a private persistent NVIDIA shader cache next to the VM disk")
+    vm.add_argument("--hv-time", action="store_true",
+                    help="expose the Hyper-V reference clock to the Windows guest (opt-in)")
     vm.add_argument("--cpus", type=positive, default=4)
     vm.add_argument("--memory-mib", type=positive, default=8192)
     vm.add_argument("--machine", default="q35", help="q35 or an existing VM's pc-q35-VERSION machine")

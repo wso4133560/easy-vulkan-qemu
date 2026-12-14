@@ -1,0 +1,118 @@
+--- a/src/dxvk/evq_map_clock.h
++++ b/src/dxvk/evq_map_clock.h
+@@ -28,11 +28,13 @@
+     uint32_t stage;
+     uint64_t start;
+     Span(uint32_t kind, bool active=true) : stage(kind), start(active && enabled() ? now() : 0) { }
+-    ~Span() {
++    ~Span() { finish(); }
++    void finish() {
+       if (!start) return;
+       auto end=now();
+-      if ((stage==61 || stage==62 || stage==63) && end-start<80) return;
++      if ((stage==61 || stage==62 || stage==63 || stage>=65) && end-start<80) { start=0; return; }
+       const Entry e={start,end,GetCurrentThreadId(),stage};
++      start=0;
+       AcquireSRWLockExclusive(&lock);
+       history[written++ % 256]=e;
+       ReleaseSRWLockExclusive(&lock);
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -1100,7 +1100,9 @@
+         return DxvkGraphicsPipelineHandle();
+ 
+       // Prevent other threads from adding new instances and check again
++      mclock::Span l65(65);
+       std::unique_lock<dxvk::mutex> lock(m_mutex);
++      l65.finish();
+       instance = this->findInstance(state);
+ 
+       if (!instance) {
+@@ -1207,6 +1209,7 @@
+   DxvkGraphicsPipelineInstance* DxvkGraphicsPipeline::createInstance(
+     const DxvkGraphicsPipelineStateInfo& state,
+           bool                           doCreateBasePipeline) {
++    mclock::Span part66(66);
+     VkPipeline baseHandle = VK_NULL_HANDLE;
+     VkPipeline fastHandle = VK_NULL_HANDLE;
+ 
+@@ -1346,6 +1349,7 @@
+ 
+   VkPipeline DxvkGraphicsPipeline::getBasePipeline(
+     const DxvkGraphicsPipelineStateInfo& state) {
++    mclock::Span part67(67);
+     DxvkGraphicsPipelineVertexInputState    viState(m_device, state, m_shaders);
+     DxvkGraphicsPipelineFragmentOutputState foState(m_device, state, m_shaders);
+ 
+@@ -1367,8 +1371,12 @@
+     const DxvkGraphicsPipelineBaseInstanceKey& key) const {
+     auto vk = m_device->vkd();
+ 
++    mclock::Span lib68(68);
+     DxvkShaderPipelineLibraryHandle vs = m_vsLibrary->acquirePipelineHandle();
++    lib68.finish();
++    mclock::Span lib69(69);
+     DxvkShaderPipelineLibraryHandle fs = m_fsLibrary->acquirePipelineHandle();
++    lib69.finish();
+ 
+     if (!vs.handle || !fs.handle)
+       return VK_NULL_HANDLE;
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -8,6 +8,8 @@
+ #include <algorithm>
+ #include <unordered_map>
+ #include <unordered_set>
++
++#include "evq_map_clock.h"
+ 
+ namespace dxvk {
+ 
+@@ -212,7 +214,9 @@
+ 
+ 
+   DxvkShaderPipelineLibraryHandle DxvkShaderPipelineLibrary::acquirePipelineHandle() {
++    mclock::Span l70(70);
+     std::lock_guard lock(m_mutex);
++    l70.finish();
+ 
+     if (m_device->mustTrackPipelineLifetime())
+       m_useCount += 1;
+@@ -272,6 +276,7 @@
+ 
+ 
+   DxvkShaderPipelineLibraryHandle DxvkShaderPipelineLibrary::compileShaderPipelineLocked() {
++    mclock::Span part71(71);
+     compileShaders();
+ 
+     // Increment stat counter the first time this
+@@ -432,7 +437,9 @@
+     info.basePipelineIndex    = -1;
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
++    VkResult vr;
++    { mclock::Span api(73);
++      vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline); }
+ 
+     if (vr && vr != VK_PIPELINE_COMPILE_REQUIRED_EXT)
+       Logger::err(str::format("DxvkShaderPipelineLibrary: Failed to create vertex shader pipeline: ", vr));
+@@ -536,7 +543,9 @@
+       info.pMultisampleState  = &msInfo;
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
++    VkResult vr;
++    { mclock::Span api(74);
++      vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline); }
+ 
+     if (vr && !(flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
+       Logger::err(str::format("DxvkShaderPipelineLibrary: Failed to create fragment shader pipeline: ", vr));
+@@ -661,6 +670,7 @@
+ 
+ 
+   void DxvkShaderPipelineLibrary::compileShaders() {
++    mclock::Span part72(72);
+     if (m_layout)
+       return;
+ 

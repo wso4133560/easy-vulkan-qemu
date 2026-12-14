@@ -39,6 +39,48 @@ class HostTests(unittest.TestCase):
         self.assertIn(f"if=ide,index=2,media=cdrom,readonly=on,format=raw,file={self.args.cdrom}", argv)
         self.assertFalse(self.args.state_dir.exists())
 
+    def test_windows_reference_time(self):
+        argv = cli.launch_command(self.args)
+        self.assertEqual(argv[argv.index("-cpu") + 1], "host")
+        self.args.hv_time = True
+        argv = cli.launch_command(self.args)
+        self.assertEqual(argv[argv.index("-cpu") + 1], "host,hv-time")
+        self.assertEqual(argv.count("-cpu"), 1)
+
+    def test_shader_cache_dry_run_and_runtime(self):
+        self.args.nvidia_shader_cache = True
+        with patch("builtins.print") as out:
+            cli.launch(self.args)
+        self.assertIn("__GL_SHADER_DISK_CACHE=1", out.call_args.args[0])
+        cache = self.root / ".a,disk image.nvidia-cache"
+        self.assertFalse(cache.exists())
+        wrapper = self.root / "test-runtime"
+        wrapper.write_text('#!/bin/sh\nset -eu\ntest "$__GL_SHADER_DISK_CACHE" = 1\n'
+                           'test -d "$__GL_SHADER_DISK_CACHE_PATH"\n'
+                           'touch "$__GL_SHADER_DISK_CACHE_PATH/observed"\n')
+        wrapper.chmod(0o700)
+        self.args.runtime_wrapper = str(wrapper)
+        self.args.dry_run = False
+        original = dict(os.environ)
+        cli.launch(self.args)
+        self.assertEqual(os.environ, original)
+        self.assertTrue((cache / "observed").is_file())
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        cli.launch(self.args)  # A second process shares only this disk's cache.
+        cache.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "private"):
+            cli.launch(self.args)
+
+    def test_default_launch_leaves_shader_cache_alone(self):
+        with patch("builtins.print") as out:
+            cli.launch(self.args)
+        self.assertNotIn("SHADER_DISK_CACHE", out.call_args.args[0])
+        cache = self.root / ".a,disk image.nvidia-cache"
+        cache.symlink_to(self.root)
+        self.args.nvidia_shader_cache = True
+        with self.assertRaisesRegex(ValueError, "private"):
+            cli.launch(self.args)
+
     def test_temporary_install_display(self):
         self.args.install_display = True
         argv = cli.launch_command(self.args)

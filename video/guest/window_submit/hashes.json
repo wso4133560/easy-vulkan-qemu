@@ -1,0 +1,24 @@
+{
+  "feedback": {
+    "src/virtio/vulkan/vn_common.c": [
+      "6daec52952ca486e4e3a46ef2d9638809d74e0398b6309fd88f14384c00720c6",
+      "efb6872036f99253b87ba9260c666f8b4dc47353c2aac0f18067671fc256d64c"
+    ]
+  },
+  "planes-submit": {
+    "guest/triton/av1_planes.h": [
+      "2d1337e0077763a611e8441522d987199e4bfb42f13260d341e99da89652498f",
+      "026b3a32eb0026f9f62f3d09b07ca979a2e0ce398e2bc5357908323b3956a9ca"
+    ]
+  },
+  "staged-submit": {
+    "src/virtio/neptune/triton/tritonDxgi.c": [
+      "bd1a8e01cd4ae2efe06e1edfbad3b2363c37f6b6f95bf89f5628953992e1092d",
+      "93004556599423a9c26fec7fa72f82a186f4ef17d432a26fd68396b49a9db511"
+    ],
+    "src/virtio/neptune/triton/tritonState.c": [
+      "674bb189a828bc2225eeb85a83d86b43a13d417b0156edad040c1cb533371aa8",
+      "04a7f00d8b08d64ff4b4be261ce142f7fa55e80a4fb7d009792f8f9b40ff2336"
+    ]
+  }
+}

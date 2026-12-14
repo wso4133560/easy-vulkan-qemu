@@ -1,0 +1,78 @@
+--- a/src/virtio/neptune/triton/tritonResource.c
++++ b/src/virtio/neptune/triton/tritonResource.c
+@@ -235,6 +235,10 @@
+     r->MiscFlags   = pArgs->MiscFlags;
+     r->MapFlags    = pArgs->MapFlags;
+     r->Usage       = pArgs->Usage;
++    /* Opt-in trace: give staging resources a process-local, non-address ID. */
++    UINT64 stageCreate = r->Usage == D3D10_DDI_USAGE_STAGING ? vgpuAv1TraceBegin() : 0;
++    if (stageCreate)
++        r->Av1Id = vgpuAv1TraceId();
+     r->SampleDesc  = pArgs->SampleDesc;
+     r->ByteStride  = pArgs->ByteStride;
+     r->pResource        = NULL;
+@@ -620,6 +624,7 @@
+         vgpuAv1TraceEnd(companionStart, 40, !!r->pPresentCompanion, 0,
+                         r->Av1Id, r->Width, r->Height);
+     }
++    vgpuAv1TraceEnd(stageCreate, 77, r->Format, 0, r->Av1Id, r->Width, r->Height);
+     vgpuAv1TraceEnd(bufferStart, 39, needCompanion, windowId, r->Av1Id, r->Width, r->Height);
+ }
+ 
+@@ -925,8 +930,12 @@
+     if (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) mapFlags |= D3D11_MAP_FLAG_DO_NOT_WAIT;
+ 
+     D3D11_MAPPED_SUBRESOURCE m = {};
++    UINT64 stageMap = (DDIMap == D3D10_DDI_MAP_READ || DDIMap == D3D10_DDI_MAP_READWRITE)
++        ? vgpuAv1TraceBegin() : 0;
+     HRESULT hr = ID3D11DeviceContext1_Map(pD->pCtx1, r->pResource, Subresource,
+                                           (D3D11_MAP)DDIMap, mapFlags, &m);
++    vgpuAv1TraceEnd(stageMap, SUCCEEDED(hr) ? 79 : 81, r->Format, Subresource,
++                    r->Av1Id, r->Width, r->Height);
+     if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+         /* DO_NOT_WAIT + GPU busy: propagate to runtime so the app gets the
+          * DXGI status from the next API call instead of reading garbage. */
+@@ -958,7 +967,9 @@
+     PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hResource.pDrvPrivate);
+     if (!pD || !r || !r->pResource) return;
++    UINT64 stageUnmap = r->Usage == D3D10_DDI_USAGE_STAGING ? vgpuAv1TraceBegin() : 0;
+     ID3D11DeviceContext1_Unmap(pD->pCtx1, r->pResource, Subresource);
++    vgpuAv1TraceEnd(stageUnmap, 80, r->Format, Subresource, r->Av1Id, r->Width, r->Height);
+ }
+ 
+ /* No side-effect-free busy query reaches the host: probing with a Map/Unmap
+@@ -1012,7 +1023,9 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    UINT64 stageCopy = d->Usage == D3D10_DDI_USAGE_STAGING ? vgpuAv1TraceBegin() : 0;
+     ID3D11DeviceContext1_CopyResource(pD->pCtx1, d->pResource, s->pResource);
++    vgpuAv1TraceEnd(stageCopy, 78, d->Format, 0, d->Av1Id, d->Width, d->Height);
+     if (d->Av1Reader) vgpuAv1ReaderWrite(d->Av1Reader, (ID3D11DeviceContext *)pD->pCtx1, UINT_MAX);
+ }
+ 
+@@ -1027,9 +1040,11 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    UINT64 stageCopy = d->Usage == D3D10_DDI_USAGE_STAGING ? vgpuAv1TraceBegin() : 0;
+     ID3D11DeviceContext1_CopySubresourceRegion(
+         pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
+         s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox));
++    vgpuAv1TraceEnd(stageCopy, 78, d->Format, DstSubresource, d->Av1Id, d->Width, d->Height);
+     if (d->Av1Reader) vgpuAv1ReaderWrite(d->Av1Reader, (ID3D11DeviceContext *)pD->pCtx1, DstSubresource);
+ }
+ 
+@@ -1044,9 +1059,11 @@
+     PTRITON_RESOURCE d  = (PTRITON_RESOURCE)(hDst.pDrvPrivate);
+     PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
+     if (!pD || !d || !s || !d->pResource || !s->pResource) return;
++    UINT64 stageCopy = d->Usage == D3D10_DDI_USAGE_STAGING ? vgpuAv1TraceBegin() : 0;
+     ID3D11DeviceContext1_CopySubresourceRegion1(
+         pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
+         s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox), CopyFlags);
++    vgpuAv1TraceEnd(stageCopy, 78, d->Format, DstSubresource, d->Av1Id, d->Width, d->Height);
+     if (d->Av1Reader) vgpuAv1ReaderWrite(d->Av1Reader, (ID3D11DeviceContext *)pD->pCtx1, DstSubresource);
+ }
+ 

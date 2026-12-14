@@ -1,0 +1,105 @@
+--- a/src/virtio/neptune/triton/tritonState.c
++++ b/src/virtio/neptune/triton/tritonState.c
+@@ -565,6 +565,10 @@
+ }
+ 
+ /* ---------- Draw + dispatch ---------- */
++#ifdef VGPU_DXVK_INPROC
++void vgpuAv1SubmitDraw(PTRITON_DEVICE dev);
++#endif
++
+ 
+ void APIENTRY
+ tritonDraw(D3D10DDI_HDEVICE hDevice, UINT VertexCount, UINT StartVertexLocation)
+@@ -572,6 +576,9 @@
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
+     ID3D11DeviceContext1_Draw(pD->pCtx1, VertexCount, StartVertexLocation);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+@@ -581,6 +588,9 @@
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
+     ID3D11DeviceContext1_DrawIndexed(pD->pCtx1, IndexCount, StartIndexLocation, BaseVertexLocation);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+@@ -592,6 +602,9 @@
+     if (!pD) return;
+     ID3D11DeviceContext1_DrawInstanced(pD->pCtx1, VertexCountPerInstance, InstanceCount,
+                                        StartVertexLocation, StartInstanceLocation);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+@@ -604,6 +617,9 @@
+     ID3D11DeviceContext1_DrawIndexedInstanced(pD->pCtx1, IndexCountPerInstance, InstanceCount,
+                                               StartIndexLocation, BaseVertexLocation,
+                                               StartInstanceLocation);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+@@ -612,6 +628,9 @@
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD) return;
+     ID3D11DeviceContext1_DrawAuto(pD->pCtx1);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+@@ -623,6 +642,9 @@
+     if (!pD || !r || !r->pResource) return;
+     ID3D11DeviceContext1_DrawInstancedIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+@@ -634,6 +656,9 @@
+     if (!pD || !r || !r->pResource) return;
+     ID3D11DeviceContext1_DrawIndexedInstancedIndirect(
+         pD->pCtx1, (ID3D11Buffer *)r->pResource, Offset);
++#ifdef VGPU_DXVK_INPROC
++    if (pD->Av1Bindings) vgpuAv1SubmitDraw(pD);
++#endif
+ }
+ 
+ void APIENTRY
+--- a/src/virtio/neptune/triton/tritonDxgi.c
++++ b/src/virtio/neptune/triton/tritonDxgi.c
+@@ -574,9 +574,19 @@
+    if (!pD->presentLockInit)
+       return pD->pfnPresentCb(pD->hRTDevice.handle, cb);
+    const double t0 = TRITON_PT_NOW();
++#ifdef VGPU_DXVK_INPROC
++   UINT64 kt = vgpuAv1TraceBegin();
++#endif
+    EnterCriticalSection(&pD->kmCtxLock);
++#ifdef VGPU_DXVK_INPROC
++   if (kt) vgpuAv1TraceEnd(kt, 83, 0, 0, 0, 0, 0);
++   kt = vgpuAv1TraceBegin();
++#endif
+    HRESULT hr = pD->pfnPresentCb(pD->hRTDevice.handle, cb);
+    LeaveCriticalSection(&pD->kmCtxLock);
++#ifdef VGPU_DXVK_INPROC
++   if (kt) vgpuAv1TraceEnd(kt, 84, SUCCEEDED(hr), 0, 0, 0, 0);
++#endif
+    if (NPT_DEBUG(PRESENT_TIMING))
+       InterlockedAdd64(&g_pt.cb_us, (LONG64)(TRITON_PT_NOW() - t0));
+    return hr;

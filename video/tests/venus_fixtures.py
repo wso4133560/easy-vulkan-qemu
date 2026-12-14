@@ -1,6 +1,7 @@
 """Optional hardware regression for the AV1 bridge, using the IV42 fixtures."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -33,12 +34,21 @@ def main():
     ap.add_argument("fixtures", type=Path, nargs="+", help="directory with decode.bin and reference.sha256")
     ap.add_argument("--mode", choices=("native", "venus"), default="venus")
     ap.add_argument("--loops", type=int, default=3)
+    ap.add_argument("--gpu-output", choices=("copy", "async", "direct", "rebind"),
+                    help="use evq-venus-gpu-replay with an independent graphics consumer")
     args = ap.parse_args()
+    if args.gpu_output:
+        if args.gpu_output == "rebind" and args.loops < 3:
+            ap.error("rebind needs three or more loops")
+        os.environ["EVQ_REPLAY_OUTPUT"] = args.gpu_output
+    elif os.environ.get("EVQ_REPLAY_OUTPUT"):
+        ap.error("use --gpu-output explicitly instead of EVQ_REPLAY_OUTPUT")
     if not 1 <= args.loops <= 1000:
         ap.error("Use 1 to 1000 loops")
     with tempfile.TemporaryDirectory() as tmp:
         for fixture in args.fixtures:
-            for mode in (args.mode, "deferred-" + args.mode):
+            modes = ("deferred-" + args.mode,) if args.gpu_output else (args.mode, "deferred-" + args.mode)
+            for mode in modes:
                 run(args.exe.resolve(), mode, fixture, args.loops, Path(tmp) / "frames.nv12")
 
 

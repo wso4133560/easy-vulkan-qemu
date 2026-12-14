@@ -1,0 +1,10 @@
+# Preserve context and removed lines in upstream patch files.
+dxvk-clock.patch text eol=lf whitespace=-blank-at-eol
+dxvk-library.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+dxvk-ready.patch text eol=lf whitespace=-blank-at-eol
+stage-timer.patch text eol=lf whitespace=-blank-at-eol
+test-stage-timer.patch text eol=lf whitespace=-blank-at-eol
+triton-clock.patch text eol=lf whitespace=-blank-at-eol
+triton-readback.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+virgl-clock.patch text eol=lf whitespace=-blank-at-eol
+virgl-readback.patch text eol=lf whitespace=-blank-at-eol

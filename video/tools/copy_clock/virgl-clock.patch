@@ -1,0 +1,470 @@
+--- a/src/venus/vkr_command_buffer.h
++++ b/src/venus/vkr_command_buffer.h
+@@ -12,6 +12,7 @@
+ 
+ struct vkr_command_pool {
+    struct vkr_object base;
++   bool clock_family;
+ 
+    struct list_head command_buffers;
+ };
+@@ -19,6 +20,8 @@
+ 
+ struct vkr_command_buffer {
+    struct vkr_object base;
++   bool clock_primary, clock_allowed;
++   unsigned clock_mask;
+ 
+    struct vkr_device *device;
+ 
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -14,6 +14,7 @@
+ 
+ struct vkr_device {
+    struct vkr_object base;
++   struct evq_copy_clock *copy_clock;
+ 
+    struct vkr_physical_device *physical_device;
+ 
+--- /dev/null
++++ b/src/venus/vkr_copy_clock.h
+@@ -0,0 +1,171 @@
++/* Diagnostic build only. No cross-process handles or guest-visible objects. */
++#ifndef VKR_COPY_CLOCK_H
++#define VKR_COPY_CLOCK_H
++#include "vkr_device.h"
++#include "vkr_physical_device.h"
++#include "vkr_command_buffer.h"
++#include <time.h>
++#include <unistd.h>
++#include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
++#define EVQ_SAMPLES 16u
++struct evq_sample {
++   uint64_t record, submit, returned;
++   unsigned kind;
++};
++struct evq_copy_clock {
++   VkQueryPool pool;
++   unsigned next, pending;
++   bool serial;
++   struct evq_sample samples[EVQ_SAMPLES];
++};
++
++static inline uint64_t evq_now(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static inline bool evq_supported(struct vkr_physical_device *pd)
++{
++   const char *opt = getenv("EVQ_COPY_CLOCK");
++   if (!opt || (*opt != '1' && *opt != '2')) return false;
++   struct vn_physical_device_proc_table *v = &pd->proc_table;
++   VkPhysicalDevice p = pd->base.handle.physical_device;
++   if (!v->GetPhysicalDeviceCalibrateableTimeDomainsKHR) return false;
++   VkTimeDomainKHR times[8];
++   uint32_t n = 8;
++   if (v->GetPhysicalDeviceCalibrateableTimeDomainsKHR(p, &n, times) != VK_SUCCESS) return false;
++   bool gpu = false, cpu = false;
++   for (uint32_t i = 0; i < n; ++i) {
++      gpu |= times[i] == VK_TIME_DOMAIN_DEVICE_KHR;
++      cpu |= times[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
++   }
++   if (!gpu || !cpu) return false;
++   VkExtensionProperties ext[512];
++   n = 512;
++   if (v->EnumerateDeviceExtensionProperties(p, NULL, &n, ext) != VK_SUCCESS) return false;
++   for (uint32_t i = 0; i < n; ++i)
++      if (!strcmp(ext[i].extensionName, "VK_KHR_calibrated_timestamps")) return true;
++   return false;
++}
++
++static inline void evq_clock_init(struct vkr_device *dev)
++{
++   if (!dev->proc_table.GetCalibratedTimestampsKHR) return;
++   struct evq_copy_clock *s = calloc(1, sizeof(*s));
++   if (!s) return;
++   VkQueryPoolCreateInfo ci = {
++      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++      .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = EVQ_SAMPLES * 3
++   };
++   if (dev->proc_table.CreateQueryPool(dev->base.handle.device, &ci, NULL, &s->pool)) {
++      free(s);
++      return;
++   }
++   s->serial = getenv("EVQ_COPY_CLOCK")[0] == '2';
++   const char *serial = getenv("EVQ_COPY_CLOCK_SERIAL_FILE");
++   if (serial) s->serial = access(serial, F_OK) == 0;
++   dev->copy_clock = s;
++   vkr_log("EVQC ready serial=%u", (unsigned)s->serial);
++}
++
++static inline unsigned evq_clock_begin(struct vkr_command_buffer *cmd,
++                                      unsigned kind, bool match)
++{
++   struct vkr_device *dev = cmd->device;
++   struct evq_copy_clock *s = dev->copy_clock;
++   if (!s || !match || !cmd->clock_allowed || cmd->in_video_coding_scope) return 0;
++   if (__atomic_load_n(&s->next, __ATOMIC_RELAXED) >= EVQ_SAMPLES) return 0;
++   unsigned i = __atomic_fetch_add(&s->next, 1, __ATOMIC_RELAXED);
++   if (i >= EVQ_SAMPLES) return 0;
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   VkCommandBuffer cb = cmd->base.handle.command_buffer;
++   s->samples[i].record = evq_now();
++   s->samples[i].kind = kind;
++   cmd->clock_mask |= 1u << i;
++   vk->CmdResetQueryPool(cb, s->pool, 3*i, 3);
++   vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->pool, 3*i);
++   vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->pool, 3*i+1);
++   /* Control build: ensure that later transfer work cannot overlap the
++    * pre-copy marker. Report separately from the passive measurements. */
++   if (s->serial)
++      vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
++   return i + 1;
++}
++
++static inline void evq_clock_end(struct vkr_command_buffer *cmd, unsigned slot)
++{
++   if (slot)
++      cmd->device->proc_table.CmdWriteTimestamp(cmd->base.handle.command_buffer,
++         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cmd->device->copy_clock->pool, 3*slot-1);
++}
++
++static inline void evq_clock_read(struct vkr_device *dev)
++{
++   struct evq_copy_clock *s = dev->copy_clock;
++   if (!s) return;
++   struct vn_device_proc_table *v = &dev->proc_table;
++   VkDevice d = dev->base.handle.device;
++   unsigned todo = __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE);
++   for (unsigned i = 0; todo; ++i, todo >>= 1) {
++      if (!(todo & 1)) continue;
++      const struct evq_sample *r = &s->samples[i];
++      if (evq_now() < r->returned + 30000000) continue;
++      if (!(__atomic_fetch_and(&s->pending, ~(1u << i), __ATOMIC_ACQ_REL) & (1u << i))) continue;
++      uint64_t t[3];
++      VkResult res = v->GetQueryPoolResults(d, s->pool, i*3, 3, sizeof(t), t, sizeof(t[0]),
++                                             VK_QUERY_RESULT_64_BIT);
++      if (res != VK_SUCCESS) {
++         if (res == VK_NOT_READY) __atomic_fetch_or(&s->pending, 1u << i, __ATOMIC_RELEASE);
++         continue;
++      }
++      const VkCalibratedTimestampInfoKHR info[2] = {
++         {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR},
++         {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR}
++      };
++      uint64_t best = UINT64_MAX, gpu = 0, cpu = 0;
++      for (unsigned z = 0; z < 3; ++z) {
++         uint64_t a[2], error;
++         if (!v->GetCalibratedTimestampsKHR(d, 2, info, a, &error) && error < best) {
++            best = error; gpu = a[0]; cpu = a[1];
++         }
++      }
++      if (best == UINT64_MAX) continue;
++      vkr_log("EVQC stamp kind=%u serial=%u record=%"PRIu64" submit=%"PRIu64
++              " ret=%"PRIu64" top=%"PRIu64" prev=%"PRIu64" done=%"PRIu64
++              " gpu=%"PRIu64" cpu=%"PRIu64" error=%"PRIu64" period=%.6f",
++              r->kind, (unsigned)s->serial, r->record, r->submit, r->returned,
++              t[0], t[1], t[2], gpu, cpu, best,
++              (double)dev->physical_device->properties.limits.timestampPeriod);
++   }
++}
++
++static inline void evq_submitted(struct vkr_device *dev, unsigned mask, uint64_t before)
++{
++   struct evq_copy_clock *s = dev->copy_clock;
++   if (!s) return;
++   uint64_t now = evq_now();
++   if (now - before > 1000000)
++      vkr_log("EVQC slow op=submit start=%"PRIu64" end=%"PRIu64, before, now);
++   for (unsigned i = 0; mask; ++i, mask >>= 1) {
++      if (!(mask & 1)) continue;
++      struct evq_sample *r = &s->samples[i];
++      r->submit = before;
++      r->returned = now;
++      __atomic_fetch_or(&s->pending, 1u << i, __ATOMIC_RELEASE);
++   }
++   evq_clock_read(dev);
++}
++
++static inline void evq_clock_destroy(struct vkr_device *dev)
++{
++   struct evq_copy_clock *s = dev->copy_clock;
++   if (!s) return;
++   dev->proc_table.DestroyQueryPool(dev->base.handle.device, s->pool, NULL);
++   free(s);
++}
++#endif
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -8,6 +8,7 @@
+ 
+ #include "vkr_command_buffer_gen.h"
+ #include "vkr_video_reject.h"
++#include "vkr_copy_clock.h"
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -57,11 +58,18 @@
+ vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkCreateCommandPool *args)
+ {
++   const struct vkr_device *dev = vkr_device_from_handle(args->device);
++   const uint32_t family = args->pCreateInfo->queueFamilyIndex;
+    struct vkr_command_pool *pool = vkr_command_pool_create_and_add(dispatch->data, args);
+    if (!pool)
+       return;
+ 
+    list_inithead(&pool->command_buffers);
++   const struct vkr_physical_device *pd = dev->physical_device;
++   pool->clock_family = dev->copy_clock && family < pd->queue_family_property_count &&
++      pd->queue_family_properties[family].timestampValidBits == 64 &&
++      (pd->queue_family_properties[family].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) &&
++      !(args->pCreateInfo->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
+ }
+ 
+ static void
+@@ -118,6 +126,10 @@
+    if (vkr_command_buffer_create_array(ctx, args, &arr) != VK_SUCCESS)
+       return;
+ 
++   for (uint32_t i = 0; i < arr.count; ++i) {
++      struct vkr_command_buffer *cb = arr.objects[i];
++      cb->clock_primary = pool->clock_family && args->pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++   }
+    vkr_command_buffer_add_array(ctx, dev, pool, &arr);
+ }
+ 
+@@ -173,6 +185,9 @@
+ 
+    vn_replace_vkBeginCommandBuffer_args_handle(args);
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
++   cmd->clock_mask = 0;
++   cmd->clock_allowed = cmd->clock_primary && args->ret == VK_SUCCESS &&
++      (args->pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+ }
+ 
+ static void
+@@ -349,15 +364,23 @@
+ vkr_dispatch_vkCmdCopyBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkCmdCopyBuffer *args)
+ {
++   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
++   const unsigned slot = evq_clock_begin(cb, 5,
++      args->regionCount == 1 && args->pRegions[0].size == 4096);
+    VKR_CMD_CALL(CmdCopyBuffer, args, args->srcBuffer, args->dstBuffer, args->regionCount,
+                 args->pRegions);
++   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdCopyBuffer2(UNUSED struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkCmdCopyBuffer2 *args)
+ {
++   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
++   const unsigned slot = evq_clock_begin(cb, 6,
++      args->pCopyBufferInfo->regionCount == 1 && args->pCopyBufferInfo->pRegions[0].size == 4096);
+    VKR_CMD_CALL(CmdCopyBuffer2, args, args->pCopyBufferInfo);
++   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -373,8 +396,12 @@
+       return;
+    }
+ 
++   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
++   const unsigned slot = evq_clock_begin(cb, 3,
++      args->regionCount == 1 && args->pRegions[0].extent.width == 32 && args->pRegions[0].extent.height == 32 && args->pRegions[0].extent.depth == 1);
+    VKR_CMD_CALL(CmdCopyImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
+                 args->dstImageLayout, args->regionCount, args->pRegions);
++   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -386,7 +413,11 @@
+       return;
+    }
+ 
++   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
++   const unsigned slot = evq_clock_begin(cb, 4,
++      args->pCopyImageInfo->regionCount == 1 && args->pCopyImageInfo->pRegions[0].extent.width == 32 && args->pCopyImageInfo->pRegions[0].extent.height == 32 && args->pCopyImageInfo->pRegions[0].extent.depth == 1);
+    VKR_CMD_CALL(CmdCopyImage2, args, args->pCopyImageInfo);
++   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -452,8 +483,12 @@
+       return;
+    }
+ 
++   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
++   const unsigned slot = evq_clock_begin(cb, 1,
++      args->regionCount == 1 && args->pRegions[0].imageExtent.width == 32 && args->pRegions[0].imageExtent.height == 32 && args->pRegions[0].imageExtent.depth == 1);
+    VKR_CMD_CALL(CmdCopyImageToBuffer, args, args->srcImage, args->srcImageLayout,
+                 args->dstBuffer, args->regionCount, args->pRegions);
++   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -465,7 +500,11 @@
+       return;
+    }
+ 
++   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
++   const unsigned slot = evq_clock_begin(cb, 2,
++      args->pCopyImageToBufferInfo->regionCount == 1 && args->pCopyImageToBufferInfo->pRegions[0].imageExtent.width == 32 && args->pCopyImageToBufferInfo->pRegions[0].imageExtent.height == 32 && args->pCopyImageToBufferInfo->pRegions[0].imageExtent.depth == 1);
+    VKR_CMD_CALL(CmdCopyImageToBuffer2, args, args->pCopyImageToBufferInfo);
++   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -14,6 +14,7 @@
+ #include "vkr_metal_helpers.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
++#include "vkr_copy_clock.h"
+ 
+ static VkResult
+ vkr_device_create_queues(struct vkr_context *ctx,
+@@ -152,6 +153,12 @@
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
++   const bool profile = evq_supported(physical_dev);
++   bool add_clock = profile;
++   for (unsigned i = 0; i < ext_count; i++)
++      if (!strcmp(args->pCreateInfo->ppEnabledExtensionNames[i], "VK_KHR_calibrated_timestamps"))
++         add_clock = false;
++   ext_count += add_clock;
+    ext_count += physical_dev->EXT_external_memory_metal;
+    ext_count += physical_dev->EXT_metal_objects;
+    ext_count += physical_dev->KHR_portability_subset;
+@@ -181,6 +188,8 @@
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
++      if (add_clock)
++         exts[ext_count++] = "VK_KHR_calibrated_timestamps";
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+@@ -229,6 +238,8 @@
+ 
+    mtx_init(&dev->object_mutex, mtx_plain);
+    list_inithead(&dev->objects);
++   dev->copy_clock = NULL;
++   if (profile) evq_clock_init(dev);
+ 
+    list_add(&dev->base.track_head, &physical_dev->devices);
+ 
+@@ -360,6 +371,7 @@
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+ 
++   evq_clock_destroy(dev);
+    mtx_destroy(&dev->object_mutex);
+ 
+    if (!list_is_empty(&dev->objects)) {
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -12,6 +12,7 @@
+ #include "vkr_context.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
++#include "vkr_copy_clock.h"
+ 
+ static struct vkr_queue_sync *
+ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+@@ -376,12 +377,23 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
++   unsigned mask = 0;
++   if (queue->device->copy_clock) {
++      for (uint32_t i = 0; i < args->submitCount; ++i)
++         for (uint32_t j = 0; j < args->pSubmits[i].commandBufferCount; ++j) {
++            struct vkr_command_buffer *cb =
++               vkr_command_buffer_from_handle(args->pSubmits[i].pCommandBuffers[j]);
++            if (cb) mask |= cb->clock_mask;
++         }
++   }
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
++   uint64_t before = queue->device->copy_clock ? evq_now() : 0;
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   if (before && args->ret == VK_SUCCESS) evq_submitted(queue->device, mask, before);
+ }
+ 
+ static void
+@@ -433,12 +445,23 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
++   unsigned mask = 0;
++   if (queue->device->copy_clock) {
++      for (uint32_t i = 0; i < args->submitCount; ++i)
++         for (uint32_t j = 0; j < args->pSubmits[i].commandBufferInfoCount; ++j) {
++            struct vkr_command_buffer *cb =
++               vkr_command_buffer_from_handle(args->pSubmits[i].pCommandBufferInfos[j].commandBuffer);
++            if (cb) mask |= cb->clock_mask;
++         }
++   }
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
++   uint64_t before = queue->device->copy_clock ? evq_now() : 0;
+    args->ret =
+       vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);
++   if (before && args->ret == VK_SUCCESS) evq_submitted(queue->device, mask, before);
+ }
+ 
+ static void
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_pipeline.h"
++#include "vkr_copy_clock.h"
+ 
+ #include "vkr_pipeline_gen.h"
+ 
+@@ -114,8 +115,12 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
++   uint64_t t0 = dev->copy_clock ? evq_now() : 0;
+    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+       return;
++   uint64_t t1 = t0 ? evq_now() : 0;
++   if (t1 - t0 > 500000)
++      vkr_log("EVQC slow op=graphics start=%"PRIu64" end=%"PRIu64, t0, t1);
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }
+@@ -129,8 +134,12 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
++   uint64_t t0 = dev->copy_clock ? evq_now() : 0;
+    if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+       return;
++   uint64_t t1 = t0 ? evq_now() : 0;
++   if (t1 - t0 > 500000)
++      vkr_log("EVQC slow op=compute start=%"PRIu64" end=%"PRIu64, t0, t1);
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
+ }

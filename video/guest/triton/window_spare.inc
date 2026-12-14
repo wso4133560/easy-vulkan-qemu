@@ -1,0 +1,204 @@
+/* Included by tritonResource.c. These are fresh, unpublished textures.
+ * No worker touches a decoder layer, immediate context or KMD callback.
+ * After a hit the texture belongs exclusively to the new DDI resource. */
+#include "window_blt.h"
+BOOL vgpuWindowSpareEnabled(void);
+BOOL vgpuWindowPairEnabled(void);
+BOOL vgpuWindowHintEnabled(void);
+
+struct window_spare;
+struct spare_slot {
+    struct window_spare *owner;
+    PTP_WORK work;
+    D3D11_TEXTURE2D_DESC desc;
+    BOOL pending;
+    ID3D11Texture2D *ready;
+};
+struct window_spare {
+    SRWLOCK lock;
+    ID3D11Device1 *device;
+    unsigned count, next;
+    BOOL hint;
+    LONG probes, submitted;
+    D3D11_TEXTURE2D_DESC outer;
+    struct spare_slot slot[2];
+};
+
+static void CALLBACK spare_prepare(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP_WORK work)
+{
+    (void)instance;
+    (void)work;
+    struct spare_slot *c = arg;
+    struct window_spare *s = c->owner;
+    ID3D11Texture2D *image = NULL;
+    /* A pending slot is immutable until this worker publishes or fails. */
+    UINT64 start = vgpuAv1TraceBegin();
+    HRESULT hr = ID3D11Device1_CreateTexture2D(s->device, &c->desc, NULL, &image);
+    vgpuAv1TraceEnd(start, 44, SUCCEEDED(hr) && image, (UINT)(c - s->slot), c->desc.Format,
+                    c->desc.Width, c->desc.Height);
+    AcquireSRWLockExclusive(&s->lock);
+    c->ready = SUCCEEDED(hr) ? image : NULL;
+    c->pending = FALSE;
+    ReleaseSRWLockExclusive(&s->lock);
+}
+
+static void spare_destroy(struct window_spare *s)
+{
+    if (!s) return;
+    for (unsigned i=0; i<s->count; ++i) {
+        struct spare_slot *c = &s->slot[i];
+        if (c->work) {
+            WaitForThreadpoolWorkCallbacks(c->work, TRUE);
+            CloseThreadpoolWork(c->work);
+        }
+        if (c->ready) ID3D11Texture2D_Release(c->ready);
+    }
+    HeapFree(GetProcessHeap(), 0, s);
+}
+
+static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_DESC *d)
+{
+    if (!vgpuWindowSpareEnabled() || !evq_spare_size(d->Width, d->Height) ||
+        d->MipLevels != 1 || d->ArraySize != 1 || d->SampleDesc.Count != 1 ||
+        d->SampleDesc.Quality || d->Usage != D3D11_USAGE_DEFAULT || d->CPUAccessFlags ||
+        d->MiscFlags != D3D11_RESOURCE_MISC_SHARED ||
+        (d->Format != DXGI_FORMAT_B8G8R8A8_UNORM && d->Format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
+        (ID3D11Device1_GetCreationFlags(dev->pDev1) & D3D11_CREATE_DEVICE_SINGLETHREADED))
+        return NULL;
+    struct window_spare *s = InterlockedCompareExchangePointer(&dev->WindowSpare, NULL, NULL);
+    if (s) return s;
+    s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
+    if (!s) return NULL;
+    InitializeSRWLock(&s->lock);
+    s->device = dev->pDev1;
+    s->hint = vgpuWindowHintEnabled();
+    s->count = vgpuWindowPairEnabled() ? 2 : 1;
+    for (unsigned i=0; i<s->count; ++i) {
+        s->slot[i].owner = s;
+        s->slot[i].work = CreateThreadpoolWork(spare_prepare, &s->slot[i], NULL);
+        if (!s->slot[i].work) {
+            spare_destroy(s);
+            return NULL;
+        }
+    }
+    struct window_spare *existing = InterlockedCompareExchangePointer(&dev->WindowSpare, s, NULL);
+    if (!existing) return s;
+    spare_destroy(s);
+    return existing;
+}
+
+static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
+{
+    UINT64 start = vgpuAv1TraceBegin();
+    ID3D11Texture2D *image = NULL, *old = NULL;
+    struct spare_slot *launch = NULL;
+    unsigned matches=0, pending=0, ready=0, index=0;
+    AcquireSRWLockExclusive(&s->lock);
+    for (unsigned i=0; i<s->count; ++i) {
+        struct spare_slot *c = &s->slot[i];
+        if (c->pending) pending |= 1u << i;
+        if (c->ready) ready |= 1u << i;
+        if (!memcmp(&c->desc, d, sizeof(*d))) matches |= 1u << i;
+    }
+    if (s->hint && d->Width * d->Height > s->outer.Width * s->outer.Height)
+        s->outer = *d;
+    if (s->count == 2) {
+        /* Start the twin BEFORE the foreground texture is created or
+         * registered. A hit consumes it, without automatically requesting
+         * a third member of a two-buffer swap chain. */
+        evq_pair_plan plan = evq_pair_choose(matches, pending, ready, s->next);
+        index = plan.slot;
+        struct spare_slot *c = &s->slot[index];
+        if (plan.op == EVQ_PAIR_PREPARE && !s->hint) {
+            old = c->ready;
+            c->ready = NULL;
+            c->pending = TRUE;
+            c->desc = *d;
+            s->next = index ^ 1u;
+            launch = c;
+        } else if (plan.op == EVQ_PAIR_TAKE) {
+            image = c->ready;
+            c->ready = NULL;
+        }
+    } else if (matches & ready) {
+        image = s->slot[0].ready;
+        s->slot[0].ready = NULL;
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    if (old) ID3D11Texture2D_Release(old);
+    if (launch) SubmitThreadpoolWork(launch->work);
+    BOOL busy = s->count == 2 ? !!(pending & matches) : !!pending;
+    vgpuAv1TraceEnd(start, image ? 45 : 46, busy, index, d->Format, d->Width, d->Height);
+    return image;
+}
+
+/* Preserve the original one-slot experiment for comparison. */
+static void spare_schedule(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
+{
+    if (s->count != 1) return;
+    ID3D11Texture2D *old = NULL;
+    struct spare_slot *c = &s->slot[0];
+    AcquireSRWLockExclusive(&s->lock);
+    if (evq_spare_replace(c->pending, !!c->ready,
+                          c->desc.Width*c->desc.Height, d->Width*d->Height)) {
+        old = c->ready;
+        c->ready = NULL;
+        c->pending = TRUE;
+        c->desc = *d;
+        SubmitThreadpoolWork(c->work);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    if (old) ID3D11Texture2D_Release(old);
+}
+
+void vgpuWindowSpareDestroy(PTRITON_DEVICE dev)
+{
+    spare_destroy(InterlockedExchangePointer(&dev->WindowSpare, NULL));
+}
+
+/* Observe the existing rendering geometry while the application still
+ * samples NV12. Never guess a fixed page scale or query the desktop.
+ * Only the caller reads the state; workers build fresh textures. */
+void vgpuWindowVideoHint(PTRITON_DEVICE dev, UINT frameW, UINT frameH)
+{
+    struct window_spare *s = InterlockedCompareExchangePointer(&dev->WindowSpare, NULL, NULL);
+    if (!s || !s->hint || InterlockedCompareExchange(&s->probes, 0, 0) >= 12) return;
+    D3D11_TEXTURE2D_DESC d;
+    AcquireSRWLockShared(&s->lock);
+    d = s->outer;
+    ReleaseSRWLockShared(&s->lock);
+    if (!d.Width || InterlockedIncrement(&s->probes) > 12) return;
+
+    UINT64 start = vgpuAv1TraceBegin();
+    UINT n = 1, w = 0, h = 0, origin = 0;
+    D3D11_RECT r = {0};
+    ID3D11DeviceContext1_RSGetScissorRects(dev->pCtx1, &n, &r);
+    if (n == 1 && r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top) {
+        w = (UINT)(r.right - r.left);
+        h = (UINT)(r.bottom - r.top);
+        if (evq_video_extent(w, h, frameW, frameH, d.Width, d.Height)) origin = 1;
+    }
+    if (!origin) {
+        D3D11_VIEWPORT vp = {0};
+        n = 1;
+        ID3D11DeviceContext1_RSGetViewports(dev->pCtx1, &n, &vp);
+        if (n == 1 && vp.Width > 0 && vp.Width <= d.Width && vp.Height > 0 && vp.Height <= d.Height) {
+            w = (UINT)(vp.Width + 0.5f);
+            h = (UINT)(vp.Height + 0.5f);
+            if (evq_video_extent(w, h, frameW, frameH, d.Width, d.Height)) origin = 2;
+        }
+    }
+    vgpuAv1TraceEnd(start, 56, origin, 0, d.Format, w, h);
+    if (!origin || InterlockedCompareExchange(&s->submitted, 1, 0)) return;
+    InterlockedExchange(&s->probes, 12);
+    d.Width = w;
+    d.Height = h;
+    AcquireSRWLockExclusive(&s->lock);
+    for (unsigned i = 0; i < s->count; ++i) {
+        struct spare_slot *c = &s->slot[i];
+        c->desc = d;
+        c->pending = TRUE;
+        SubmitThreadpoolWork(c->work);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+}

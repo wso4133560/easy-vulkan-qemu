@@ -4,7 +4,9 @@
 
 ## D3D11 与 Venus Vulkan Video
 
-新增可选的 [Windows D3D11 AV1 解码入口](guest/venus/README.md)和[两端运行库补丁](../patches/venus_video/README.md)。实验驱动可按进程选择 Venus 或自动回退，默认仍使用 IV42。新路径已通过样片逐帧校验，当前仍会读回并重新上传 NV12，播放丢帧需单独衡量。
+[Windows D3D11 AV1 入口](guest/venus/README.md)和[两端运行库补丁](../patches/venus_video/README.md)提供按进程选择的实验路径。默认仍使用 IV42。安装匹配的 [DXVK 桥接组件](guest/dxvk/README.md)后，`EVQ_AV1_BACKEND=venus` 配合 `EVQ_AV1_OUTPUT=queued` 可以把解码结果直接写入合格的 D3D11 NV12 数组。其他合格的输出可走一次 GPU 内复制。这里的直接写入只覆盖解码输出到视频处理输入这一段，桌面显示可能仍有读回。
+
+[五种模式的 Edge 实测结果](../openspec/changes/pipeline-d3d11-venus-output/results.md)分别列出首播、同页重播、连续播放及约 6 秒后的丢帧率，另含独立诊断和硬解证据。
 
 ## IV42 数据路径
 
@@ -219,3 +221,62 @@ python3 -B video/tools/presentation_audit.py events.csv --stages stages.csv --wi
 - 紧凑 AV1 映射依赖当前画面在下一次提交前已交付，重复展示使用客体自己的纹理。采用延后取帧、跨设备或跨虚拟机共享时需要另外管理寿命、资源代次、同步和故障回退。
 - [Windows Edge 实测与分析](../openspec/changes/optimize-vgpu-video-pipeline/results.md)记录了普通页面、同页重播、连续播放、显存与图形等待的测量条件和局限。
 - 设计与验收清单见 [OpenSpec 变更](../openspec/changes/optimize-vgpu-video-pipeline/design.md)。接口依据可查阅 [NVIDIA NVDEC 编程指南](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvdec-video-decoder-api-prog-guide/index.html)、[CUDA 主机内存登记](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html)、[CUDA 外部资源互操作](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EXTRES__INTEROP.html)和 [Vulkan 同步规范](https://docs.vulkan.org/spec/latest/chapters/synchronization.html)。
+
+### 定位 25 fps Edge 样片跳帧
+
+在项目目录中运行 `python3 -B video/tools/edge_selection.py trace.json page.json driver.avt --numeric timing.json`。支持本项目同一份 6 秒、150 帧短片的 hold52 标记、网页 QPC 锚点和可选的 Triton 事件。缺少驱动追踪时省略最后一个输入，相关占用字段留空。保存的 timing.json 仅含白名单事件和数值信息，可代替原始浏览器追踪重复计算。首播和同页复播分别报告，正式丢帧率始终采用无追踪轮次。
+
+工具在同一播放器内查找相邻选帧时间戳前进 120 ms 的候选，复核 Render、丢帧通知和两张缺失图像到达时间。另列出每次页面分析读回的起止时间与 GPU 主线程活动。上下文栏保留丢帧通知前 200 ms 内各类任务中与最近选帧区间重叠最长的一次，重叠相同时取总时长较长者。重叠只用于定位，不单独证明因果。
+
+`tools/venus_placement.py` 只用于实验。由调用端确认隔离 QEMU 身份、渲染子进程、原始亲和性和组间恢复，调用 `gpu_layout` 计算同节点物理核，`plan` 按 KVM 线程编号分配，`apply` 执行并在异常时恢复已调整的线程。该实验不绑定内存。默认启动不改变调度。NVIDIA 缓存可通过[宿主启动器](../docs/vgpu3d-backend.md)单独启用。
+
+### 分解 Edge 页面像素读回的等待
+
+在独立诊断构建中按 [读回计时与单次预创建](tools/copy_clock/README.md) 启用 Triton 事件 77 至 81 和宿主校准标记。在项目根目录运行 `python3 -B video/tools/edge_readback.py timing.json page.json driver.avt run.clock render.srv`。同一轮需要保留页面、GPU 主线程、虚拟显卡与宿主四处证据。工具输出 Map 内的六个互斥区间和独立的创建、映射后访问耗时。实验性暂存纹理预创建仅在打补丁的隔离副本中可用，常规构建没有启用该路径。
+
+### 分解窗口 Map 和 DirectComposition
+
+[窗口实验说明](guest/window_submit/README.md) 给出 x64 可选补丁、开关、呈现约束和独立复测方式。edge_window 使用 edge_selection 的数字事件、同次页面 JSON、客体 AVT、双时钟采样和宿主服务日志。默认按 960×540 拆分，另可指定 1024×736 或 1024×720。命令在项目根目录执行。
+
+~~~sh
+python3 -B video/tools/edge_window.py events.json page.json bar0.avt clock.csv server.log
+python3 -B video/tools/edge_window.py events.json page.json bar0.avt clock.csv server.log --width 1024 --height 736
+python3 -B video/tools/edge_window.py events.json page.json bar0.avt --commits
+~~~
+
+分段以微秒计，检查同进程、资源、序号、线程和校准标记。rejected 行不参与分段分位数。--commits 只用前三个文件计算每次播放首秒与六秒内的交集。仅统计 GPU 主线程提交，工作线程的读回须落在唯一的 Present 内。输出为截到边界的时间并集，不直接表示错过刷新或呈现期限的原因。
+
+### 窗口 Blt 的逐缓冲区完成信号
+
+实验开关 `EVQ_WINDOW_BLT=buffer` 仅影响新进程的窗口 Blt。与 `adaptive` 对照时其余设置保持一致。未设置时继续使用既有默认路径。每个 coherent 槽拥有独立的工作项、GPU 围栏和 CPU 回执。工作线程 Map 与调用线程的分配和锁定可重叠。DDI 线程必须收到匹配资源流、槽位及 64 位代次的写入回执，并成功解锁后才交付当前缓冲区。设备移除、超时和错误回执均不能触发旧帧发布。此阶段没有提前返回到内核，也没有修改主表面翻转逻辑。
+
+在项目根目录检查从进程启动前开始、无缺失的独立 AVT 诊断轮。
+
+~~~sh
+python3 -B video/tools/window_receipts.py diagnostic.avt > receipts.json
+python3 -B video/tests/test_window_receipts.py
+~~~
+
+检查器匹配事件 85–88 与同一 Blt 的提交、锁定、Map、复制和交付记录。事件 89、回退、代次缺口、重复记录和不完整的交付会使校验失败。诊断代次只记录低 32 位，适用于短时采集。`fence_ready` 表示工作线程首次查询时已完成。`wait_us` 是目标锁定后调用方等待写入回执的时间，与 Map 和行复制存在重叠。正式播放关闭追踪，截图和诊断数据单独保存。
+
+检查器另将每次等待区间切为六段，字段依次为 `wait_before_map_us`、`wait_map_us`、`wait_before_copy_us`、`wait_copy_us`、`wait_after_copy_us`、`wait_resume_us`。六项之和等于 `wait_us`。Map 若在调用方开始等待前已经结束，该次重叠记为零。恢复段从生产者记录完成到调用方记录等待结束，包含事件通知和恢复调度开销。
+
+### WDDM 内核消费回执
+
+[内核窗口实验](guest/window_present/README.md) 提供按槽位检查写入代次、消费回执和失败状态的配对驱动及复测方法。EVQ_WINDOW_BLT=queue 只让内核提前接收私有复制请求。系统实际读取窗口的路径尚未证实受同一信号约束，当前在回执和解锁之后交付。保留现有默认路径。
+
+### 同尺寸窗口目标池
+
+[设备级复用与系统跟踪](guest/window_present/README.md#device-local-reuse-and-system-tracing) 提供可选的 pool、pool-queue、pool-delay 实验、双窗口 D3D11 帧序检查和 Windows 图形事件采集。池仅面向适用的窗口 Blt，按设备和资源描述符管理，默认关闭。回执只覆盖私有复制，无法作为系统读取完成的证明。
+
+[WDDM 交付与实际桌面验证](guest/triton/window_diagnostics.md) 说明如何在隔离测试构建中检查 Redirected Flip 和 DirectComposition。两种原生路径在限定更新矩形后均通过有等待与无等待对照。实验中的等待只约束同一上下文后续提交，不能阻止改写已经可见的区域。普通构建仍保留同步读回。
+
+### GPU producer and redirected windows
+
+在新进程中设置 `EVQ_WINDOW_BLT=gpu-sync` 或 `gpu-wait` 可以比较两种共享源交付方式。两者都要求窗口直接交付单平面、单采样、默认用法的 BGRA8 或 RGBA8 共享纹理。前者在提交线程等真实 D3D11 生产围栏，后者在同一 WDDM 上下文的 Present 回调前排入等待，工作线程观察到生产围栏后通知 WDDM。未配置时保留原有行为。仅限隔离测试，结束后清除进程环境变量并重启应用。
+
+每设备最多六个在途槽。每槽持有独立的生产围栏、代次和源纹理引用。按内层图像或内核分配匹配重叠区域，缺少脏矩形时保守覆盖整个资源。在复用前等待该槽的回调结束及通知完成。发布后不会由工作线程再写源图像。该保护只管理本驱动的生产与通知，不能替代 Windows 对读者的所有权管理。未承诺 DWM 已读完，也不允许据此提前覆写。设备移除、等待超时或通知失败不得伪造成功，已排队的等待仍依赖系统恢复。
+
+诊断时启用 `EVQ_AV1_TRACE=1`，使用 `python tools/window_producer.py trace.avt route.csv --csv chain.csv`。省略 ETW 文件时只检查驱动代次和完成顺序。124 记录排入生产信号，125 区分 CPU 同步、排队等待及已就绪，126 记录观察到完成的时刻，127 记录 WDDM 通知调用区间，128 记录回调区间，130 记录回退或失败，131 和 132 记录更新范围、脏矩形数和冲突数。126 不是 GPU 硬件时间戳。禁止将没有表面标识的 Composition 记录绑定到时间最近的 DWM 事件。
+
+`video_window_visual flip --stress` 和 `video_window_visual surface --stress` 使用两个窗口、连续的半幅更新、交换链调整或合成表面替换检查最终像素。常规模式另外检查未更新窗口、连续采样和早期读数。正式播放计时必须关闭跟踪和截图暂停。

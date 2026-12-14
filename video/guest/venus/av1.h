@@ -28,6 +28,13 @@ typedef struct evq_av1_adapter {
     void *instance;
     void *physical;
 } evq_av1_adapter;
+/* Optional CPU wall-time observer. Called synchronously on the submitter.
+ * No callback or data pointer is retained across a successful restart. */
+enum evq_av1_event {
+    EVQ_REALIZE = 2, EVQ_QUEUE = 3, EVQ_FENCE = 4, EVQ_RETIRE = 11, EVQ_INPUT = 31
+};
+typedef void (*evq_av1_observer)(void *user, enum evq_av1_event event, int begin);
+void evq_av1_observe(evq_av1 *decoder, evq_av1_observer observer, void *user);
 int evq_av1_available(const evq_av1_adapter *adapter);
 int evq_av1_open_on(evq_av1 **out, uint32_t width, uint32_t height, unsigned flags,
                     const evq_av1_adapter *adapter, evq_av1_error *error);

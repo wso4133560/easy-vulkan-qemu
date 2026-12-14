@@ -1,0 +1,133 @@
+--- a/src/virtio/neptune/triton/tritonResource.c
++++ b/src/virtio/neptune/triton/tritonResource.c
+@@ -480,6 +480,9 @@
+ #ifdef VGPU_DXVK_INPROC
+         pool = nv12_try(pD, r, pArgs, &d);
+         if (pool) tex = nv12_take(pD, r);
++        if (!pool && !isShared && d.Usage == D3D11_USAGE_STAGING &&
++            !pArgs->pInitialDataUP && !initData && readback_enabled())
++            tex = readback_take(pD, &d);
+         if (!pool && isShared && (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) &&
+             !pArgs->pInitialDataUP && !initData) {
+             spare = spare_for(pD, &d);
+--- a/src/virtio/neptune/triton/window_spare.inc
++++ b/src/virtio/neptune/triton/window_spare.inc
+@@ -19,6 +19,7 @@
+     ID3D11Device1 *device;
+     unsigned count, next;
+     BOOL hint;
++    PTP_TIMER timer;
+     LONG probes, submitted;
+     D3D11_TEXTURE2D_DESC outer;
+     struct spare_slot slot[2];
+@@ -45,6 +46,12 @@
+ static void spare_destroy(struct window_spare *s)
+ {
+     if (!s) return;
++    /* Drain the timer before joining the work it may have submitted. */
++    if (s->timer) {
++        SetThreadpoolTimer(s->timer, NULL, 0, 0);
++        WaitForThreadpoolTimerCallbacks(s->timer, TRUE);
++        CloseThreadpoolTimer(s->timer);
++    }
+     for (unsigned i=0; i<s->count; ++i) {
+         struct spare_slot *c = &s->slot[i];
+         if (c->work) {
+@@ -156,11 +163,97 @@
+     spare_destroy(InterlockedExchangePointer(&dev->WindowSpare, NULL));
+ }
+ 
++/* One-shot readback experiment. Window spare modes own WindowSpare exclusively
++ * when enabled. Otherwise this device may reserve ONE fresh staging texture.
++ * The existing spare_destroy() joins/cancels the worker before device release. */
++static BOOL CALLBACK readback_choose(PINIT_ONCE once, PVOID param, PVOID *ctx)
++{
++    (void)once;
++    (void)ctx;
++    WCHAR mode[4];
++    *(BOOL *)param = GetEnvironmentVariableW(L"EVQ_STAGE_AHEAD", mode, ARRAYSIZE(mode)) == 1
++                     && mode[0] == L'1' && !vgpuWindowSpareEnabled();
++    return TRUE;
++}
++
++static BOOL readback_enabled(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    static BOOL enabled;
++    return InitOnceExecuteOnce(&once, readback_choose, &enabled, NULL) && enabled;
++}
++
++static void CALLBACK readback_timer(PTP_CALLBACK_INSTANCE instance, PVOID ctx, PTP_TIMER timer)
++{
++    (void)instance;
++    (void)timer;
++    struct window_spare *s = ctx;
++    spare_schedule(s, &s->outer);
++}
++
++static void readback_hint(PTRITON_DEVICE dev, UINT w, UINT h)
++{
++    if (w < 256 || h < 256 || (UINT64)w * h > 1024u * 1024u ||
++        (ID3D11Device1_GetCreationFlags(dev->pDev1) & D3D11_CREATE_DEVICE_SINGLETHREADED))
++        return;
++    struct window_spare *s = InterlockedCompareExchangePointer(&dev->WindowSpare, NULL, NULL);
++    if (!s) {
++        s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
++        if (!s) return;
++        InitializeSRWLock(&s->lock);
++        s->device = dev->pDev1;
++        s->count = 1;
++        s->slot[0].owner = s;
++        s->slot[0].work = CreateThreadpoolWork(spare_prepare, &s->slot[0], NULL);
++        if (!s->slot[0].work) {
++            spare_destroy(s);
++            return;
++        }
++        s->timer = CreateThreadpoolTimer(readback_timer, s, NULL);
++        if (!s->timer) {
++            spare_destroy(s);
++            return;
++        }
++        struct window_spare *prior = InterlockedCompareExchangePointer(&dev->WindowSpare, s, NULL);
++        if (prior) {
++            spare_destroy(s);
++            s = prior;
++        }
++    }
++    /* Luma views can stay bound for hundreds of frames. Count neither
++     * frames nor view rebinds. Arm a single relative timer per device. */
++    if (InterlockedCompareExchange(&s->submitted, 1, 0)) return;
++    D3D11_TEXTURE2D_DESC d = {};
++    d.Width = w;
++    d.Height = h;
++    d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
++    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    d.Usage = D3D11_USAGE_STAGING;
++    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    s->outer = d;
++    LARGE_INTEGER due;
++    due.QuadPart = -10000000LL;  /* relative delay, one second */
++    FILETIME ft = { due.LowPart, (DWORD)due.HighPart };
++    SetThreadpoolTimer(s->timer, &ft, 0, 0);
++}
++
++static ID3D11Texture2D *readback_take(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_DESC *d)
++{
++    struct window_spare *s = InterlockedCompareExchangePointer(&dev->WindowSpare, NULL, NULL);
++    /* spare_take compares the whole descriptor under the slot lock and
++     * transfers ownership exactly once. It cannot schedule work in this mode. */
++    return s ? spare_take(s, d) : NULL;
++}
++
+ /* Observe the existing rendering geometry while the application still
+  * samples NV12. Never guess a fixed page scale or query the desktop.
+  * Only the caller reads the state; workers build fresh textures. */
+ void vgpuWindowVideoHint(PTRITON_DEVICE dev, UINT frameW, UINT frameH)
+ {
++    if (readback_enabled()) {
++        readback_hint(dev, frameW, frameH);
++        return;
++    }
+     struct window_spare *s = InterlockedCompareExchangePointer(&dev->WindowSpare, NULL, NULL);
+     if (!s || !s->hint || InterlockedCompareExchange(&s->probes, 0, 0) >= 12) return;
+     D3D11_TEXTURE2D_DESC d;

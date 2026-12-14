@@ -1,0 +1,273 @@
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -185,7 +185,7 @@
+ 
+    vn_replace_vkBeginCommandBuffer_args_handle(args);
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+-   cmd->clock_mask = 0;
++   memset(cmd->clock_mask, 0, sizeof(cmd->clock_mask));
+    cmd->clock_allowed = cmd->clock_primary && args->ret == VK_SUCCESS &&
+       (args->pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+ }
+@@ -364,23 +364,15 @@
+ vkr_dispatch_vkCmdCopyBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkCmdCopyBuffer *args)
+ {
+-   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
+-   const unsigned slot = evq_clock_begin(cb, 5,
+-      args->regionCount == 1 && args->pRegions[0].size == 4096);
+    VKR_CMD_CALL(CmdCopyBuffer, args, args->srcBuffer, args->dstBuffer, args->regionCount,
+                 args->pRegions);
+-   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdCopyBuffer2(UNUSED struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkCmdCopyBuffer2 *args)
+ {
+-   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
+-   const unsigned slot = evq_clock_begin(cb, 6,
+-      args->pCopyBufferInfo->regionCount == 1 && args->pCopyBufferInfo->pRegions[0].size == 4096);
+    VKR_CMD_CALL(CmdCopyBuffer2, args, args->pCopyBufferInfo);
+-   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -396,12 +388,8 @@
+       return;
+    }
+ 
+-   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
+-   const unsigned slot = evq_clock_begin(cb, 3,
+-      args->regionCount == 1 && args->pRegions[0].extent.width == 32 && args->pRegions[0].extent.height == 32 && args->pRegions[0].extent.depth == 1);
+    VKR_CMD_CALL(CmdCopyImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
+                 args->dstImageLayout, args->regionCount, args->pRegions);
+-   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -413,11 +401,7 @@
+       return;
+    }
+ 
+-   struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
+-   const unsigned slot = evq_clock_begin(cb, 4,
+-      args->pCopyImageInfo->regionCount == 1 && args->pCopyImageInfo->pRegions[0].extent.width == 32 && args->pCopyImageInfo->pRegions[0].extent.height == 32 && args->pCopyImageInfo->pRegions[0].extent.depth == 1);
+    VKR_CMD_CALL(CmdCopyImage2, args, args->pCopyImageInfo);
+-   evq_clock_end(cb, slot);
+ }
+ 
+ static void
+@@ -484,8 +468,8 @@
+    }
+ 
+    struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
+-   const unsigned slot = evq_clock_begin(cb, 1,
+-      args->regionCount == 1 && args->pRegions[0].imageExtent.width == 32 && args->pRegions[0].imageExtent.height == 32 && args->pRegions[0].imageExtent.depth == 1);
++   const unsigned slot = args->regionCount == 1
++      ? evq_clock_begin(cb, 1, args->pRegions[0].imageExtent) : 0;
+    VKR_CMD_CALL(CmdCopyImageToBuffer, args, args->srcImage, args->srcImageLayout,
+                 args->dstBuffer, args->regionCount, args->pRegions);
+    evq_clock_end(cb, slot);
+@@ -501,8 +485,8 @@
+    }
+ 
+    struct vkr_command_buffer *cb = vkr_command_buffer_from_handle(args->commandBuffer);
+-   const unsigned slot = evq_clock_begin(cb, 2,
+-      args->pCopyImageToBufferInfo->regionCount == 1 && args->pCopyImageToBufferInfo->pRegions[0].imageExtent.width == 32 && args->pCopyImageToBufferInfo->pRegions[0].imageExtent.height == 32 && args->pCopyImageToBufferInfo->pRegions[0].imageExtent.depth == 1);
++   const unsigned slot = args->pCopyImageToBufferInfo->regionCount == 1
++      ? evq_clock_begin(cb, 2, args->pCopyImageToBufferInfo->pRegions[0].imageExtent) : 0;
+    VKR_CMD_CALL(CmdCopyImageToBuffer2, args, args->pCopyImageToBufferInfo);
+    evq_clock_end(cb, slot);
+ }
+--- a/src/venus/vkr_command_buffer.h
++++ b/src/venus/vkr_command_buffer.h
+@@ -21,7 +21,8 @@
+ struct vkr_command_buffer {
+    struct vkr_object base;
+    bool clock_primary, clock_allowed;
+-   unsigned clock_mask;
++   #define EVQ_MASK_WORDS 32u
++   unsigned clock_mask[EVQ_MASK_WORDS];
+ 
+    struct vkr_device *device;
+ 
+--- a/src/venus/vkr_copy_clock.h
++++ b/src/venus/vkr_copy_clock.h
+@@ -9,14 +9,14 @@
+ #include <inttypes.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#define EVQ_SAMPLES 16u
++#define EVQ_SAMPLES (32u * EVQ_MASK_WORDS)
+ struct evq_sample {
+    uint64_t record, submit, returned;
+-   unsigned kind;
++   unsigned kind, width, height;
+ };
+ struct evq_copy_clock {
+    VkQueryPool pool;
+-   unsigned next, pending;
++   unsigned next, pending[EVQ_MASK_WORDS];
+    bool serial;
+    struct evq_sample samples[EVQ_SAMPLES];
+ };
+@@ -73,11 +73,11 @@
+ }
+ 
+ static inline unsigned evq_clock_begin(struct vkr_command_buffer *cmd,
+-                                      unsigned kind, bool match)
++                                      unsigned kind, VkExtent3D size)
+ {
+    struct vkr_device *dev = cmd->device;
+    struct evq_copy_clock *s = dev->copy_clock;
+-   if (!s || !match || !cmd->clock_allowed || cmd->in_video_coding_scope) return 0;
++   if (!s || size.depth != 1 || !cmd->clock_allowed || cmd->in_video_coding_scope) return 0;
+    if (__atomic_load_n(&s->next, __ATOMIC_RELAXED) >= EVQ_SAMPLES) return 0;
+    unsigned i = __atomic_fetch_add(&s->next, 1, __ATOMIC_RELAXED);
+    if (i >= EVQ_SAMPLES) return 0;
+@@ -85,7 +85,9 @@
+    VkCommandBuffer cb = cmd->base.handle.command_buffer;
+    s->samples[i].record = evq_now();
+    s->samples[i].kind = kind;
+-   cmd->clock_mask |= 1u << i;
++   s->samples[i].width = size.width;
++   s->samples[i].height = size.height;
++   cmd->clock_mask[i / 32] |= 1u << (i % 32);
+    vk->CmdResetQueryPool(cb, s->pool, 3*i, 3);
+    vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->pool, 3*i);
+    vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->pool, 3*i+1);
+@@ -110,53 +112,58 @@
+    if (!s) return;
+    struct vn_device_proc_table *v = &dev->proc_table;
+    VkDevice d = dev->base.handle.device;
+-   unsigned todo = __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE);
+-   for (unsigned i = 0; todo; ++i, todo >>= 1) {
+-      if (!(todo & 1)) continue;
+-      const struct evq_sample *r = &s->samples[i];
+-      if (evq_now() < r->returned + 30000000) continue;
+-      if (!(__atomic_fetch_and(&s->pending, ~(1u << i), __ATOMIC_ACQ_REL) & (1u << i))) continue;
+-      uint64_t t[3];
+-      VkResult res = v->GetQueryPoolResults(d, s->pool, i*3, 3, sizeof(t), t, sizeof(t[0]),
+-                                             VK_QUERY_RESULT_64_BIT);
+-      if (res != VK_SUCCESS) {
+-         if (res == VK_NOT_READY) __atomic_fetch_or(&s->pending, 1u << i, __ATOMIC_RELEASE);
+-         continue;
++   for (unsigned k = 0; k < EVQ_MASK_WORDS; k++) {
++      unsigned todo = __atomic_load_n(&s->pending[k], __ATOMIC_ACQUIRE);
++      for (unsigned i = k * 32; todo; ++i, todo >>= 1) {
++         if (!(todo & 1)) continue;
++         const struct evq_sample *r = &s->samples[i];
++         if (evq_now() < r->returned + 30000000) continue;
++         if (!(__atomic_fetch_and(&s->pending[k], ~(1u << (i % 32)), __ATOMIC_ACQ_REL) & (1u << (i % 32)))) continue;
++         uint64_t t[3];
++         VkResult res = v->GetQueryPoolResults(d, s->pool, i*3, 3, sizeof(t), t, sizeof(t[0]),
++                                                VK_QUERY_RESULT_64_BIT);
++         if (res != VK_SUCCESS) {
++            if (res == VK_NOT_READY) __atomic_fetch_or(&s->pending[k], 1u << (i % 32), __ATOMIC_RELEASE);
++            continue;
++         }
++         const VkCalibratedTimestampInfoKHR info[2] = {
++            {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR},
++            {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR}
++         };
++         uint64_t best = UINT64_MAX, gpu = 0, cpu = 0;
++         for (unsigned z = 0; z < 3; ++z) {
++            uint64_t a[2], error;
++            if (!v->GetCalibratedTimestampsKHR(d, 2, info, a, &error) && error < best) {
++               best = error; gpu = a[0]; cpu = a[1];
++            }
++         }
++         if (best == UINT64_MAX) continue;
++         vkr_log("EVQC stamp kind=%u width=%u height=%u slot=%u serial=%u record=%"PRIu64" submit=%"PRIu64
++                 " ret=%"PRIu64" top=%"PRIu64" prev=%"PRIu64" done=%"PRIu64
++                 " gpu=%"PRIu64" cpu=%"PRIu64" error=%"PRIu64" period=%.6f",
++                 r->kind, r->width, r->height, i, (unsigned)s->serial, r->record, r->submit, r->returned,
++                 t[0], t[1], t[2], gpu, cpu, best,
++                 (double)dev->physical_device->properties.limits.timestampPeriod);
+       }
+-      const VkCalibratedTimestampInfoKHR info[2] = {
+-         {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR},
+-         {.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR}
+-      };
+-      uint64_t best = UINT64_MAX, gpu = 0, cpu = 0;
+-      for (unsigned z = 0; z < 3; ++z) {
+-         uint64_t a[2], error;
+-         if (!v->GetCalibratedTimestampsKHR(d, 2, info, a, &error) && error < best) {
+-            best = error; gpu = a[0]; cpu = a[1];
+-         }
+-      }
+-      if (best == UINT64_MAX) continue;
+-      vkr_log("EVQC stamp kind=%u serial=%u record=%"PRIu64" submit=%"PRIu64
+-              " ret=%"PRIu64" top=%"PRIu64" prev=%"PRIu64" done=%"PRIu64
+-              " gpu=%"PRIu64" cpu=%"PRIu64" error=%"PRIu64" period=%.6f",
+-              r->kind, (unsigned)s->serial, r->record, r->submit, r->returned,
+-              t[0], t[1], t[2], gpu, cpu, best,
+-              (double)dev->physical_device->properties.limits.timestampPeriod);
+    }
+ }
+ 
+-static inline void evq_submitted(struct vkr_device *dev, unsigned mask, uint64_t before)
++static inline void evq_submitted(struct vkr_device *dev, const unsigned *slots, uint64_t before)
+ {
+    struct evq_copy_clock *s = dev->copy_clock;
+    if (!s) return;
+    uint64_t now = evq_now();
+    if (now - before > 1000000)
+       vkr_log("EVQC slow op=submit start=%"PRIu64" end=%"PRIu64, before, now);
+-   for (unsigned i = 0; mask; ++i, mask >>= 1) {
+-      if (!(mask & 1)) continue;
+-      struct evq_sample *r = &s->samples[i];
+-      r->submit = before;
+-      r->returned = now;
+-      __atomic_fetch_or(&s->pending, 1u << i, __ATOMIC_RELEASE);
++   for (unsigned k = 0; k < EVQ_MASK_WORDS; k++) {
++      unsigned mask = slots[k];
++      for (unsigned i = k * 32; mask; ++i, mask >>= 1) {
++         if (!(mask & 1)) continue;
++         struct evq_sample *r = &s->samples[i];
++         r->submit = before;
++         r->returned = now;
++         __atomic_fetch_or(&s->pending[k], 1u << (i % 32), __ATOMIC_RELEASE);
++      }
+    }
+    evq_clock_read(dev);
+ }
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -377,13 +377,15 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
+-   unsigned mask = 0;
++   unsigned mask[EVQ_MASK_WORDS] = {0};
+    if (queue->device->copy_clock) {
+       for (uint32_t i = 0; i < args->submitCount; ++i)
+          for (uint32_t j = 0; j < args->pSubmits[i].commandBufferCount; ++j) {
+             struct vkr_command_buffer *cb =
+                vkr_command_buffer_from_handle(args->pSubmits[i].pCommandBuffers[j]);
+-            if (cb) mask |= cb->clock_mask;
++            if (cb)
++               for (unsigned k = 0; k < EVQ_MASK_WORDS; ++k)
++                  mask[k] |= cb->clock_mask[k];
+          }
+    }
+    vn_replace_vkQueueSubmit_args_handle(args);
+@@ -445,13 +447,15 @@
+    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
+-   unsigned mask = 0;
++   unsigned mask[EVQ_MASK_WORDS] = {0};
+    if (queue->device->copy_clock) {
+       for (uint32_t i = 0; i < args->submitCount; ++i)
+          for (uint32_t j = 0; j < args->pSubmits[i].commandBufferInfoCount; ++j) {
+             struct vkr_command_buffer *cb =
+                vkr_command_buffer_from_handle(args->pSubmits[i].pCommandBufferInfos[j].commandBuffer);
+-            if (cb) mask |= cb->clock_mask;
++            if (cb)
++               for (unsigned k = 0; k < EVQ_MASK_WORDS; ++k)
++                  mask[k] |= cb->clock_mask[k];
+          }
+    }
+    vn_replace_vkQueueSubmit2_args_handle(args);

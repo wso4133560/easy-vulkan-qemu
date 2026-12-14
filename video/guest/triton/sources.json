@@ -15,26 +15,28 @@
     "src/virtio/neptune/triton/tritonQueue12.c": "5f62d485db6d8a94eaf89463a5edeb412afbacb17ac2d988a3c32cf0cff707af",
     "src/virtio/neptune/triton/tritonResource.c": "08e1571a23d80639e3bc71235d698f28ae34ce3b770f664320da1030691b6045",
     "src/virtio/neptune/triton/tritonResource12.c": "f4f29c63ab6b0d9528bd69ee94191d92dfff48beb36038915c9ecf0f4121a60d",
+    "src/virtio/neptune/triton/tritonView.c": "066dbe538956d8f24fec4c210cd04f27bfbeb8abccfc50a835f2ee08d0ef2c55",
     "src/virtio/virtio-gpu/wddm_hw.h": "dd969b574a690daae91fe6c7b72ec83fea4ebacacc3287fffb4425e2be715e78",
     "src/umd3d/vgpu_triton_backend.c": "7257e6b3099e2553caada18f56f48ea1f60c3976bbb7eabba63a839c1e5fa120",
     "src/umd3d/vgpu_d3d12_backend.c": "232c09c0f7006c81f19660a8ee371d5062e1da8328a3f5a869a0787f8df468de"
   },
   "after": {
-    "src/virtio/neptune/triton/triton.h": "5ed7f6b34411cf114e1905aadb61fc485185f745ef1301d9f739a423a57fcc2d",
+    "src/virtio/neptune/triton/triton.h": "f4de1b2721f56decd0c2d6db7eef858896df4253e55c801bf1afaae9d3528cdf",
     "src/virtio/neptune/triton/triton12.h": "d203b958a50c9217e6c51c97142f670b1ea4a5059387b531cfee2f69c4975246",
-    "src/virtio/neptune/triton/tritonDDI.c": "e5df84da69ae0833134979ca838780ab7e7a923c3edc0420d2abf47dd9719f52",
+    "src/virtio/neptune/triton/tritonDDI.c": "3cb65cc992b41ee16105296df6973ca23d01a62174d069d3938145ff7e3644a0",
     "src/virtio/neptune/triton/tritonDDI12.c": "9666bfea0b4ff5d79b9d1c9df44ab2f8297610048e8cdd1072e51f757253936e",
     "src/virtio/neptune/triton/tritonDescriptor12.c": "8239047778129a28f2fd6c2673edd2c402859b7aef1260930d5b8f4f3207200b",
-    "src/virtio/neptune/triton/tritonDxgi.c": "3c571f7d4bc1ef04df8a7d48d364dfc680e2698109d2d457fe0a5bf076b968aa",
+    "src/virtio/neptune/triton/tritonDxgi.c": "8a1e88479245908c0f3fe66e101189947d717fe40c24527fb42b61f7554033d5",
     "src/virtio/neptune/triton/tritonKm.c": "21c9ba59f88b6d35ce7648ffce2d5d690ba43f18f8a9bd5ed63602701633f94c",
     "src/virtio/neptune/triton/tritonKm.h": "0aa785ba25fd3431f8be9156d1e9115b86a9f3aab0810f65496505338e956d8b",
     "src/virtio/neptune/triton/tritonList12.c": "b4fcfa8e9163258b5907db567f227052f65de908c044a420428f97c80e0d28a9",
     "src/virtio/neptune/triton/tritonPresent12.c": "13ba74616148ff1ba156d87ec3fb237229474c7c367809de30af492069cca3bd",
     "src/virtio/neptune/triton/tritonQueue12.c": "6888bec24de420e3405ab7cfa154e2eabd59819b0f461ea2d14343641c4981dd",
-    "src/virtio/neptune/triton/tritonResource.c": "515abe8b01c16ee6ce179138dd07d8a2007440696c1aada6bce28109775566b5",
+    "src/virtio/neptune/triton/tritonResource.c": "528b7d1300c76221d0c57e827f65142812dc7758f8306b2c4e64aa144936c8e2",
     "src/virtio/neptune/triton/tritonResource12.c": "f4262643e14a90f5d56c4bbce1f1a8fab26d4f1d6c99c7559d50962ddbc25cb2",
+    "src/virtio/neptune/triton/tritonView.c": "6dccceac43298a6631cdb38b4e5f67767b381bb0f82323de354887d8cec82c7c",
     "src/virtio/virtio-gpu/wddm_hw.h": "b1e1bd8bb8961121dc899a8a65a8e9ba98f0cfdf4981f7156b3904d42fe08b76",
-    "src/umd3d/vgpu_triton_backend.c": "04d459f3b262f948d0b253092be918d1b6e390f66a5eec96fc78639762fc5594",
+    "src/umd3d/vgpu_triton_backend.c": "11514312c04223bb1335f0d74a513a669e696a86f6f9c0f7bf4e7c5a7803771a",
     "src/umd3d/vgpu_d3d12_backend.c": "8016647d34dd3dea30c4721a95650a3aabb20dcf2e9af3a63ba233dd707e0798"
   }
 }

@@ -1,0 +1,4 @@
+# Preserve context and removed lines in upstream patch files.
+feedback.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+planes-submit.patch text eol=lf whitespace=-blank-at-eol
+staged-submit.patch text eol=lf whitespace=-blank-at-eol

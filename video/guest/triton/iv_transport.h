@@ -76,7 +76,7 @@ static void iv42_acquire(UINT origin)
  * acquire one on the first supported video decoder request. */
 void iv42_prepare_device(void)
 {
-    if (backend_mode() == EVQ_VENUS) return;
+    if (backend_mode() == EVQ_VENUS && !__atomic_load_n(&trace_enabled, __ATOMIC_ACQUIRE)) return;
     const WCHAR *arg = wcsstr(GetCommandLineW(), L"--type=gpu-process");
     if (arg && (arg[18] == 0 || arg[18] == L' ' || arg[18] == L'"' || arg[18] == L'\t'))
         iv42_acquire(2);
