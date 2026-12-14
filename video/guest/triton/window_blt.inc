@@ -11,7 +11,7 @@ enum window_path { WINDOW_ORIGINAL, WINDOW_WORKER, WINDOW_REUSE, WINDOW_INLINE, 
 
 /* Independent of the producer fence choice. The existing one-slot
  * spare contains a fresh image, never a previously presented allocation. */
-static BOOL window_refill;
+static BOOL window_refill, window_dual, window_event, window_defer, window_layout;
 static BOOL CALLBACK window_choose(PINIT_ONCE once, PVOID param, PVOID *unused)
 {
    (void)once;
@@ -42,9 +42,17 @@ static BOOL CALLBACK window_choose(PINIT_ONCE once, PVOID param, PVOID *unused)
       if (!wcscmp(value, L"fence")) *mode = WINDOW_FENCE;
       if (!wcscmp(value, L"pair-fence")) *mode = WINDOW_PAIR_FENCE;
       if (!wcscmp(value, L"inline")) *mode = WINDOW_INLINE;
-      if ((*mode == WINDOW_GPU_SYNC || *mode == WINDOW_GPU_WAIT) &&
-          GetEnvironmentVariableW(L"EVQ_WINDOW_REFILL", value, ARRAYSIZE(value)) == 1)
-          window_refill = value[0] == L'1';
+      if (*mode == WINDOW_GPU_SYNC || *mode == WINDOW_GPU_WAIT) {
+         n = GetEnvironmentVariableW(L"EVQ_WINDOW_REFILL", value, ARRAYSIZE(value));
+         window_refill = n == 1 && value[0] == L'1';
+         window_layout = n == 6 && !wcscmp(value, L"layout");
+         window_defer = window_layout || (n == 5 && !wcscmp(value, L"defer"));
+         window_dual = window_defer || (n == 4 && !wcscmp(value, L"pool"));
+      }
+      if (*mode == WINDOW_GPU_SYNC) {
+         n = GetEnvironmentVariableW(L"EVQ_WINDOW_COMPLETION", value, ARRAYSIZE(value));
+         window_event = n == 5 && !wcscmp(value, L"event");
+      }
    }
    return TRUE;
 }
@@ -73,10 +81,28 @@ BOOL vgpuWindowPairEnabled(void)
    return m == WINDOW_HINT || m == WINDOW_PAIR || m == WINDOW_PAIR_FENCE;
 }
 
+BOOL vgpuWindowDualEnabled(void)
+{
+   window_mode();
+   return window_dual;
+}
+
+BOOL vgpuWindowDeferEnabled(void)
+{
+   window_mode();
+   return window_defer;
+}
+
+BOOL vgpuWindowLayoutEnabled(void)
+{
+   window_mode();
+   return window_layout;
+}
+
 BOOL vgpuWindowSpareEnabled(void)
 {
    enum window_path mode = window_mode();
-   return mode == WINDOW_SPARE || window_refill || vgpuWindowPairEnabled();
+   return mode == WINDOW_SPARE || window_refill || window_dual || vgpuWindowPairEnabled();
 }
 
 struct window_cache {

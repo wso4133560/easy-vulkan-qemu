@@ -181,6 +181,9 @@ def launch_command(args):
         if len(os.fsencode(path.absolute())) >= 108:
             raise ValueError(f"Linux UNIX socket path is too long: {path}. Use a shorter --state-dir.")
     cpu = "host,hv-time" if getattr(args, "hv_time", False) else "host"
+    if getattr(args, "hv_stimer", False):
+        # QEMU requires all three dependencies for synthetic timers.
+        cpu = "host,hv-time,hv-vpindex,hv-synic,hv-stimer"
     args_list = [args.qemu, "-machine", args.machine + ",accel=kvm,memory-backend=ram",
                  "-object", f"memory-backend-memfd,id=ram,size={ram}M,share=on",
                  "-m", ram, "-cpu", cpu, "-smp", f"{args.cpus},sockets=1,cores={args.cpus},threads=1",
@@ -280,6 +283,8 @@ def main():
                     help="use a private persistent NVIDIA shader cache next to the VM disk")
     vm.add_argument("--hv-time", action="store_true",
                     help="expose the Hyper-V reference clock to the Windows guest (opt-in)")
+    vm.add_argument("--hv-stimer", action="store_true",
+                    help="opt in to Hyper-V synthetic timers including hv-time, hv-vpindex and hv-synic")
     vm.add_argument("--cpus", type=positive, default=4)
     vm.add_argument("--memory-mib", type=positive, default=8192)
     vm.add_argument("--machine", default="q35", help="q35 or an existing VM's pc-q35-VERSION machine")

@@ -37,7 +37,11 @@ STAGES = ("", "submit", "realize", "queue", "fence", "upload", "processor",
           "pool-return", "probe-error", "pool-written", "os-wait", "os-signal", "os-write", "os-error", "os-marker",
           "image-bounds", "image-marker", "image-verified",
           "producer-submit", "producer-wait", "producer-done", "producer-signal",
-          "producer-return", "producer-reserved", "producer-fallback", "producer-area", "producer-coverage")
+          "producer-return", "producer-reserved", "producer-fallback", "producer-area", "producer-coverage",
+          "producer-flush-event",
+          "export-handle", "export-query", "export-open", "export-info", "export-close",
+          "export-layout", "export-layout-call", "resident-request", "resident-paging",
+          "layout-prefetch", "layout-consume")
 FIELDS = ("start", "end", "kind", "pid", "thread", "session", "seq", "view", "info", "aux")
 
 

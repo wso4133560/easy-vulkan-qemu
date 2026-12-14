@@ -11,7 +11,7 @@
 typedef struct { ID3D11Device1 *pDev1; void *volatile WindowSpare; } test_device, *PTRITON_DEVICE;
 static HANDLE proceed, entered;
 static LONG live, fail_next, creates;
-static BOOL pair = TRUE, hint;
+static BOOL pair = TRUE, hint, dual;
 static D3D11_RECT scissor;
 static D3D11_VIEWPORT viewport;
 #define ID3D11DeviceContext1_RSGetScissorRects(ctx,n,r) do { *(r) = scissor; } while (0)
@@ -42,9 +42,28 @@ static void release_mock(ID3D11Texture2D *image)
 #define ID3D11Texture2D_Release release_mock
 #define vgpuAv1TraceBegin() 0
 #define vgpuAv1TraceEnd(t,k,s,q,v,i,a) do { (void)(t); (void)(s); } while (0)
+static UINT vgpuAv1TraceId(void) { return 1; }
 #include "../guest/triton/window_spare.inc"
+static BOOL prefetch, layout_fail;
+BOOL vgpuWindowDeferEnabled(void) { return prefetch; }
+BOOL vgpuWindowLayoutEnabled(void) { return prefetch; }
+BOOL vgpuWindowPrepareLayout(void *tex, struct evq_window_layout *layout)
+{
+    layout->owner = tex;
+    layout->pitch = 8192;
+    layout->offset = 64;
+    return !layout_fail;
+}
+static ID3D11Texture2D *take_plain(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
+{
+    struct evq_window_layout empty;
+    ID3D11Texture2D *tex = spare_take(s,d,&empty);
+    CHECK(!empty.owner && !empty.pitch);
+    return tex;
+}
 
 BOOL vgpuWindowHintEnabled(void) { return hint; }
+BOOL vgpuWindowDualEnabled(void) { return dual; }
 BOOL vgpuWindowPairEnabled(void) { return pair; }
 BOOL vgpuWindowSpareEnabled(void) { return TRUE; }
 static void drain(struct window_spare *s)
@@ -53,7 +72,7 @@ static void drain(struct window_spare *s)
 }
 static void take(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
 {
-    ID3D11Texture2D *image = spare_take(s, d);
+    ID3D11Texture2D *image = take_plain(s, d);
     CHECK(image && !memcmp(image, d, sizeof(*d)));
     release_mock(image);
 }
@@ -75,38 +94,38 @@ int main(void)
     CHECK(!spare_for(&dev,&a)); flags = 0;
     struct window_spare *s = spare_for(&dev,&a);
     CHECK(s && s->count == 2 && s == spare_for(&dev,&b));
-    CHECK(!spare_take(s,&a));
+    CHECK(!take_plain(s,&a));
     CHECK(WaitForSingleObject(entered, 5000)==WAIT_OBJECT_0);
-    CHECK(!spare_take(s,&a)); /* exact pending */
-    CHECK(!spare_take(s,&b));
-    CHECK(!spare_take(s,&c)); /* both busy */
+    CHECK(!take_plain(s,&a)); /* exact pending */
+    CHECK(!take_plain(s,&b));
+    CHECK(!take_plain(s,&c)); /* both busy */
     SetEvent(proceed);
     drain(s);
     CHECK(creates==2 && live==2);
     take(s,&b);
-    CHECK(!spare_take(s,&c)); /* same extent, different bind flags */
+    CHECK(!take_plain(s,&c)); /* same extent, different bind flags */
     drain(s);
     take(s,&a);
     take(s,&c);
     CHECK(creates==3 && !live);
     fail_next = 1;
-    CHECK(!spare_take(s,&a)); drain(s);
+    CHECK(!take_plain(s,&a)); drain(s);
     CHECK(!live && creates==4);
-    CHECK(!spare_take(s,&a)); drain(s);
+    CHECK(!take_plain(s,&a)); drain(s);
     take(s,&a);
-    CHECK(!spare_take(s,&a)); drain(s);
-    CHECK(!spare_take(s,&b)); drain(s);
-    CHECK(!spare_take(s,&c)); drain(s);
+    CHECK(!take_plain(s,&a)); drain(s);
+    CHECK(!take_plain(s,&b)); drain(s);
+    CHECK(!take_plain(s,&c)); drain(s);
     CHECK(live==2);
     vgpuWindowSpareDestroy(&dev);
     CHECK(!dev.WindowSpare && !live);
     pair = FALSE;
     s = spare_for(&dev,&a);
     CHECK(s && s->count==1);
-    CHECK(!spare_take(s,&a)); drain(s);
+    CHECK(!take_plain(s,&a)); drain(s);
     CHECK(!live);
     spare_schedule(s,&a); drain(s);
-    CHECK(!spare_take(s,&b)); spare_schedule(s,&b); drain(s);
+    CHECK(!take_plain(s,&b)); spare_schedule(s,&b); drain(s);
     take(s,&a);
     vgpuWindowSpareDestroy(&dev);
     CHECK(!dev.WindowSpare && !live);
@@ -116,7 +135,7 @@ int main(void)
         viewport = (D3D11_VIEWPORT){0};
         s = spare_for(&dev,&a);
         CHECK(s && s->hint);
-        CHECK(!spare_take(s,&a));
+        CHECK(!take_plain(s,&a));
         scissor = (D3D11_RECT){0,0,500,500};
         vgpuWindowVideoHint(&dev,1280,720);
         CHECK(!s->submitted && !live);
@@ -125,13 +144,55 @@ int main(void)
         vgpuWindowVideoHint(&dev,1280,720);
         drain(s);
         CHECK(s->submitted && live==2);
-        CHECK(!spare_take(s,&c)); /* wrong flags cannot take either */
+        CHECK(!take_plain(s,&c)); /* wrong flags cannot take either */
         take(s,&b); take(s,&b);
         vgpuWindowVideoHint(&dev,1280,720);
         drain(s);
-        CHECK(!live && !spare_take(s,&b));
+        CHECK(!live && !take_plain(s,&b));
         vgpuWindowSpareDestroy(&dev);
     }
+    pair = hint = FALSE;
+    dual = TRUE;
+    s = spare_for(&dev,&a);
+    CHECK(s && s->dual && s->count == 2);
+    LONG baseline = creates;
+    ResetEvent(proceed);
+    CHECK(!take_plain(s,&a) && creates == baseline);
+    spare_prime(s,&a); spare_prime(s,&a);
+    spare_prime(s,&b); spare_prime(s,&c);
+    CHECK(!take_plain(s,&a) && !take_plain(s,&b));
+    SetEvent(proceed); drain(s);
+    CHECK(creates == baseline + 2 && live == 2);
+    spare_prime(s,&a); drain(s);
+    CHECK(creates == baseline + 2 && !take_plain(s,&c));
+    take(s,&b); spare_prime(s,&b); drain(s);
+    take(s,&a); take(s,&b);
+    CHECK(!live && creates == baseline + 3);
+    fail_next = 1; spare_prime(s,&c); drain(s);
+    CHECK(!live && !take_plain(s,&c));
+    spare_prime(s,&c); drain(s);
+    spare_prime(s,&a); drain(s);
+    spare_prime(s,&b); drain(s);
+    CHECK(live == 2 && !take_plain(s,&c));
+    take(s,&a); take(s,&b);
+    spare_prime(s,&a);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(!dev.WindowSpare && !live);
+    prefetch = TRUE;
+    s = spare_for(&dev,&a);
+    CHECK(s && s->defer && s->prefetch);
+    struct evq_window_layout result;
+    spare_prime(s,&a); drain(s);
+    ID3D11Texture2D *fresh = spare_take(s,&a,&result);
+    CHECK(fresh && evq_layout_matches(&result,fresh) && !evq_layout_matches(&result,&dev));
+    CHECK(result.pitch == 8192 && result.offset == 64);
+    CHECK(!spare_take(s,&a,&result) && !result.owner);
+    release_mock(fresh);
+    layout_fail = TRUE;
+    spare_prime(s,&b); drain(s);
+    take(s,&b); /* an invalid layout must not poison the texture or a future hit */
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(!live);
     CloseHandle(entered); CloseHandle(proceed);
     puts("Windows pool PASS: pending, exact descriptor, two sizes, failure/retry, eviction, teardown, single slot, scissor and viewport hints");
     return 0;

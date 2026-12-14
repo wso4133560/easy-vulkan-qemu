@@ -27,16 +27,16 @@
     "src/virtio/neptune/triton/tritonDDI12.c": "9666bfea0b4ff5d79b9d1c9df44ab2f8297610048e8cdd1072e51f757253936e",
     "src/virtio/neptune/triton/tritonDescriptor12.c": "8239047778129a28f2fd6c2673edd2c402859b7aef1260930d5b8f4f3207200b",
     "src/virtio/neptune/triton/tritonDxgi.c": "8a1e88479245908c0f3fe66e101189947d717fe40c24527fb42b61f7554033d5",
-    "src/virtio/neptune/triton/tritonKm.c": "21c9ba59f88b6d35ce7648ffce2d5d690ba43f18f8a9bd5ed63602701633f94c",
-    "src/virtio/neptune/triton/tritonKm.h": "0aa785ba25fd3431f8be9156d1e9115b86a9f3aab0810f65496505338e956d8b",
+    "src/virtio/neptune/triton/tritonKm.c": "f485141fd6a8c425434e662be4bb59ed85ff46c3e9a3882a036d0cdad8bbcca7",
+    "src/virtio/neptune/triton/tritonKm.h": "fcad0467744ed3ee62e14956acc82ef753701cf929ddc3c764fba8db31b08670",
     "src/virtio/neptune/triton/tritonList12.c": "b4fcfa8e9163258b5907db567f227052f65de908c044a420428f97c80e0d28a9",
     "src/virtio/neptune/triton/tritonPresent12.c": "13ba74616148ff1ba156d87ec3fb237229474c7c367809de30af492069cca3bd",
     "src/virtio/neptune/triton/tritonQueue12.c": "6888bec24de420e3405ab7cfa154e2eabd59819b0f461ea2d14343641c4981dd",
-    "src/virtio/neptune/triton/tritonResource.c": "528b7d1300c76221d0c57e827f65142812dc7758f8306b2c4e64aa144936c8e2",
+    "src/virtio/neptune/triton/tritonResource.c": "675eace1ce96f5f30986cdfe0ccde4ec62edd5adca1083883c8d3a728b481cb1",
     "src/virtio/neptune/triton/tritonResource12.c": "f4262643e14a90f5d56c4bbce1f1a8fab26d4f1d6c99c7559d50962ddbc25cb2",
     "src/virtio/neptune/triton/tritonView.c": "6dccceac43298a6631cdb38b4e5f67767b381bb0f82323de354887d8cec82c7c",
     "src/virtio/virtio-gpu/wddm_hw.h": "b1e1bd8bb8961121dc899a8a65a8e9ba98f0cfdf4981f7156b3904d42fe08b76",
-    "src/umd3d/vgpu_triton_backend.c": "11514312c04223bb1335f0d74a513a669e696a86f6f9c0f7bf4e7c5a7803771a",
+    "src/umd3d/vgpu_triton_backend.c": "1cdb93f90f49cc16f99b538983f333eb92db5c6169d8a501219a979e0419e57b",
     "src/umd3d/vgpu_d3d12_backend.c": "8016647d34dd3dea30c4721a95650a3aabb20dcf2e9af3a63ba233dd707e0798"
   }
 }

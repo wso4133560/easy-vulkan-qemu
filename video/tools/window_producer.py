@@ -22,7 +22,7 @@ def collect(events):
             legacy[e['pid'],e['thread']]+=1
         if kind in (13, 43, 94, 114, 119, 130):
             raise ValueError(f"failed or fallback event {kind}: {e['info']}, {e['aux']}")
-        if kind < 124:
+        if kind < 124 or 134 <= kind <= 144:
             continue
         key = tuple(e[k] for k in ('pid','session','seq','view'))
         if min(key)<=0 or not e['thread'] or kind in groups[key]:
@@ -36,7 +36,8 @@ def collect(events):
         raise ValueError('unaccounted CPU readback')
     rows, previous = [], {}
     for (pid,stream,seq,gen), g in sorted(groups.items(), key=lambda item:item[1][124]['start'] if 124 in item[1] else 0):
-        if set(g) not in ({124,125,126,128,131,132},{124,125,126,127,128,131,132}):
+        if set(g) not in ({124,125,126,128,131,132}, {124,125,126,127,128,131,132},
+                          {124,125,126,128,131,132,133}):
             raise ValueError('incomplete producer')
         submit,wait,done,ret,bounds,cover = [g[k] for k in (124,125,126,128,131,132)]
         tid = submit['thread']
@@ -46,6 +47,11 @@ def collect(events):
             raise ValueError('invalid callback markers')
         if not done['aux']==ret['aux']==1 or wait['aux'] or wait['info'] not in (0,1,2):
             raise ValueError('failed GPU completion or presentation')
+        flush = g.get(133)
+        if flush and (wait['info'] != 0 or done['info'] or flush['thread'] != tid or
+                      flush['info'] != 1 or flush['aux'] != 1 or
+                      not done['start'] <= flush['start'] <= flush['end'] <= done['end']):
+            raise ValueError('invalid Flush1 completion')
         if wait['info']==1:
             signal=g.get(127)
             if (not signal or not ret['info'] or signal['info']!=1 or signal['aux'] or
@@ -69,7 +75,8 @@ def collect(events):
         rows.append(dict(pid=pid,tid=tid,stream=stream,seq=seq,gen=gen,width=w,height=h,
                          left=l,top=t,right=r,bottom=b,rects=cover['info'],conflicts=cover['aux'],
                          submitted=submit['end'],begin=ret['start'],wait_end=wait['end'],
-                         route=wait['info'],complete=done['end'],
+                         route=wait['info'],complete=done['end'],flush_event=bool(flush),
+                         wait_us=wait['end']-wait['start'],polls=done['info'],
                          notify=g[127]['start'] if 127 in g else None,returned=ret['end']))
     return rows
 

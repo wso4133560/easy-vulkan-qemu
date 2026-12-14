@@ -638,7 +638,7 @@
  /* WDDM2 explicit residency.  GpuMmu allocations are not resident at create,
   * and VidMm refuses any DMA buffer that references an allocation holding no
   * residency request ("Failed to reference DMA buffer: Allocation is not
-@@ -120,14 +144,14 @@
+@@ -120,14 +144,20 @@
   * allocations it owns resident, never the ones pfnAllocateCb hands back to
   * the driver.  Requests are never revoked; the reference dies with the
   * allocation. */
@@ -646,6 +646,12 @@
 +HRESULT
  tritonKmRequestResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation)
  {
++   return tritonKmWindowResidency(km, hAllocation, 0);
++}
++
++HRESULT
++tritonKmWindowResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation, UINT windowId)
++{
     if (!hAllocation || !km->pCallbacks)
 -      return;
 +      return E_FAIL;
@@ -656,7 +662,7 @@
        EnterCriticalSection(km->pLock);
        if (!km->PagingQueueTried) {
           if (km->pCallbacks->pfnCreatePagingQueueCb &&
-@@ -150,7 +174,7 @@
+@@ -150,34 +180,27 @@
        LeaveCriticalSection(km->pLock);
     }
     if (!km->hPagingQueue)
@@ -665,9 +671,10 @@
 
     D3DDDI_MAKERESIDENT mr;
     memset(&mr, 0, sizeof(mr));
-@@ -158,26 +182,14 @@
+    mr.hPagingQueue   = km->hPagingQueue;
     mr.NumAllocations = 1;
     mr.AllocationList = &hAllocation;
++   UINT64 before = windowId ? vgpuAv1TraceBegin() : 0;
     HRESULT hr = km->pCallbacks->pfnMakeResidentCb(km->hRTDevice, &mr);
 -   if (hr == E_PENDING && km->PagingFenceVa) {
 -      /* Queued: a present built against the allocation before the paging
@@ -685,9 +692,13 @@
 -         Sleep(0);
 -      }
 -   } else if (FAILED(hr)) {
++   if (before) vgpuAv1TraceEnd(before, 141, SUCCEEDED(hr) || hr == E_PENDING,
++                                windowId, 0, hr == E_PENDING, (UINT)hr);
 +   /* Queued: a present built against the allocation before the paging
 +    * fence reaches mr.PagingFenceValue still dies as above. */
++   before = windowId && hr == E_PENDING ? vgpuAv1TraceBegin() : 0;
 +   hr = tritonKmWaitPaging(km, hr, mr.PagingFenceValue);
++   if (before) vgpuAv1TraceEnd(before, 142, SUCCEEDED(hr), windowId, 0, 0, (UINT)hr);
 +   if (FAILED(hr))
        TR_LOG("km: MakeResident(alloc=0x%x) FAILED 0x%08lx -- a blt-model "
               "present referencing it will remove the device",
@@ -697,18 +708,43 @@
  }
 
  BOOL
+@@ -191,7 +214,13 @@
+
+    struct triton_shared_texture_desc exp;
+    memset(&exp, 0, sizeof(exp));
++#ifdef VGPU_DXVK_INPROC
++   extern bool vgpuWindowExport(void *, struct triton_shared_texture_desc *,
++                                UINT, const struct evq_window_layout *);
++   if (!vgpuWindowExport(pResourceWrapper, &exp, d->windowId, d->layout)) {
++#else
+    if (!tritonSharedBridgeExportBlob(pResourceWrapper, &exp)) {
++#endif
+       TR_LOG("km: shared export failed %llux%u fmt=%d",
+              (unsigned long long)d->Width, d->Height, (int)d->Format);
+       return FALSE;
 --- a/src/virtio/neptune/triton/tritonKm.h
 +++ b/src/virtio/neptune/triton/tritonKm.h
-@@ -53,7 +53,8 @@
+@@ -53,7 +53,9 @@
 
  HRESULT tritonKmEscape(const TRITON_KM *km, VIOGPU_ESCAPE *esc);
  void    tritonKmEnsureRuntimeCtx(TRITON_KM *km);
 -void    tritonKmRequestResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation);
 +HRESULT tritonKmWaitPaging(TRITON_KM *km, HRESULT hr, UINT64 value);
 +HRESULT tritonKmRequestResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation);
++HRESULT tritonKmWindowResidency(TRITON_KM *km, D3DKMT_HANDLE hAllocation, UINT windowId);
 
  /* The D3D11 description of a texture being exported as a shared blob. */
  typedef struct TRITON_KM_SHARED_DESC {
+@@ -68,6 +70,9 @@
+     UINT         BindFlags;      /* D3D11_BIND_* */
+     UINT         CpuAccessFlags;
+     UINT         MiscFlags;      /* D3D11_RESOURCE_MISC_* */
++    /* Process-private instrumentation and optional image layout. */
++    UINT windowId;
++    const struct evq_window_layout *layout;
+ } TRITON_KM_SHARED_DESC;
+
+ /* Export the host texture behind pResourceWrapper (a Neptune COM wrapper)
 --- a/src/virtio/neptune/triton/tritonList12.c
 +++ b/src/virtio/neptune/triton/tritonList12.c
 @@ -36,7 +36,7 @@
@@ -1387,18 +1423,23 @@
  /* Exporter side of the shared/presentable texture plumbing.  The host
   * texture r->pResource was created with exportable (dmabuf) storage; stage
   * its export as this context's pending blob and create the shared KM
-@@ -122,7 +132,8 @@
+@@ -122,7 +132,9 @@
  tritonRegisterSharedBlob(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
                           ID3D11Resource *pTex,
                           UINT d3d11Usage, UINT d3d11Bind, UINT d3d11Cpu,
 -                         UINT d3d11Misc, DXGI_FORMAT hostFmt, BOOL primary)
 +                         UINT d3d11Misc, DXGI_FORMAT hostFmt, BOOL primary,
-+                         ULONGLONG *aliasCookie, UINT windowId)
++                         ULONGLONG *aliasCookie, UINT windowId,
++                         const struct evq_window_layout *layout)
  {
      if (!pD->KTCallbacks.pfnAllocateCb)
          return FALSE;
-@@ -148,7 +159,11 @@
+@@ -146,9 +158,15 @@
+     d.BindFlags      = d3d11Bind;
+     d.CpuAccessFlags = d3d11Cpu;
      d.MiscFlags      = d3d11Misc;
++    d.windowId = windowId;
++    d.layout = layout;
 
      VIOGPU_CREATE_ALLOCATION_EXCHANGE ax;
 -    if (!tritonKmFillSharedExchange(&ax, pTex, &d, primary))
@@ -1410,7 +1451,7 @@
          return FALSE;
 
      D3DDDI_ALLOCATIONINFO2 ai;
-@@ -166,7 +181,10 @@
+@@ -166,7 +184,10 @@
      cb.NumAllocations   = 1;
      cb.pAllocationInfo2 = &ai;
 
@@ -1421,7 +1462,7 @@
      if (FAILED(hr) || !ai.hAllocation) {
          TR_LOG("shared: pfnAllocateCb failed hr=0x%08lx", hr);
          return FALSE;
-@@ -174,7 +192,12 @@
+@@ -174,7 +195,12 @@
      r->hKMAllocation = ai.hAllocation;
      r->hKMAllocResource = cb.hResource;
      r->IsShared      = pTex == r->pResource;
@@ -1429,13 +1470,13 @@
 +    if (aliasCookie)
 +        *aliasCookie = VioGpuSharedTexCookie(ax.OptionsShared.create_ctx_id, ax.OptionsShared.blob_id);
 +    stage = windowId ? vgpuAv1TraceBegin() : 0;
-+    HRESULT residency = tritonKmRequestResidency(&pD->Km, ai.hAllocation);
++    HRESULT residency = tritonKmWindowResidency(&pD->Km, ai.hAllocation, windowId);
 +    if (stage)
 +        vgpuAv1TraceEnd(stage, 52, SUCCEEDED(residency), windowId, 0, r->Width, r->Height);
      TR_LOG_HOT("shared: exporter blob_id=0x%llx alloc=0x%x %ux%u primary=%d",
                 ax.OptionsShared.blob_id, ai.hAllocation, r->Width, r->Height,
                 primary);
-@@ -194,6 +217,17 @@
+@@ -194,6 +220,17 @@
          return;
      }
 
@@ -1453,7 +1494,7 @@
      r->hRTResource = hRTResource;
      r->Format      = pArgs->Format;
      r->MipLevels   = pArgs->MipLevels;
-@@ -207,6 +241,20 @@
+@@ -207,6 +244,20 @@
      r->pResource        = NULL;
      r->pPresentCompanion = NULL;
      r->pViewList        = NULL;
@@ -1474,7 +1515,7 @@
      /* A resource is a display primary only when the runtime supplies
       * pPrimaryDesc (d3d10umddi.h: "If pPrimaryDesc absent, blt/copy style
       * is implied when used with Present").  BIND_PRESENT alone marks any
-@@ -237,6 +285,22 @@
+@@ -237,6 +288,22 @@
       * textures.  A back buffer of any other shape keeps its own storage and
       * presents through a shared companion of that shape instead, filled at
       * present time (tritonResourceSyncPresentCompanion). */
@@ -1497,7 +1538,7 @@
      const BOOL is2D = !r->IsPresentable &&
                        pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D;
      const BOOL presentOnly = is2D &&
-@@ -245,10 +309,22 @@
+@@ -245,10 +312,22 @@
      const BOOL exportableShape = pArgs->MipLevels <= 1 &&
                                   pArgs->ArraySize <= 1 &&
                                   pArgs->SampleDesc.Count <= 1;
@@ -1520,12 +1561,12 @@
 
 
      /* Top-level dimensions come from the mip-0 entry of pMipInfoList. */
-@@ -322,11 +398,37 @@
+@@ -322,11 +401,37 @@
                                        D3D11_BIND_RENDER_TARGET |
                                        D3D11_BIND_SHADER_RESOURCE,
                                        0, D3D11_RESOURCE_MISC_SHARED,
 -                                      scFmt, TRUE)) {
-+                                      scFmt, TRUE, NULL, 0)) {
++                                      scFmt, TRUE, NULL, 0, NULL)) {
              ID3D11Resource_Release(r->pResource);
              r->pResource = NULL;
              tritonSetCreateError(pD, E_FAIL);
@@ -1560,11 +1601,12 @@
          return;
      }
 
-@@ -355,6 +457,11 @@
+@@ -355,6 +460,12 @@
          return;
      }
      HRESULT hr = E_NOTIMPL;
 +    BOOL pool = FALSE;
++    struct evq_window_layout prepared = {0};
 +#ifdef VGPU_DXVK_INPROC
 +    struct window_spare *spare = NULL;
 +    D3D11_TEXTURE2D_DESC nextDesc = {};
@@ -1572,7 +1614,7 @@
 
      switch (pArgs->ResourceDimension) {
      case D3D10DDIRESOURCE_TEXTURE2D: {
-@@ -370,9 +477,35 @@
+@@ -370,9 +481,38 @@
          d.CPUAccessFlags   = cpuAccess;
          d.MiscFlags        = misc;
          ID3D11Texture2D *tex = NULL;
@@ -1587,7 +1629,7 @@
 +            spare = spare_for(pD, &d);
 +            if (spare) {
 +                nextDesc = d;
-+                tex = spare_take(spare, &d);
++                tex = spare_take(spare, &d, &prepared);
 +            }
 +        }
 +#endif
@@ -1603,6 +1645,9 @@
 +        }
 +        if (SUCCEEDED(hr) && tex) {
              r->pResource = (ID3D11Resource *)tex;
++#ifdef VGPU_DXVK_INPROC
++            if (spare && !spare->defer) spare_prime(spare, &d);
++#endif
 +            if (d.Format == DXGI_FORMAT_NV12 && (d.BindFlags & D3D11_BIND_DECODER) &&
 +                (d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
 +                r->Av1Reader = vgpuAv1ReaderCreate(r);
@@ -1610,18 +1655,20 @@
          break;
      }
      case D3D10DDIRESOURCE_BUFFER:
-@@ -455,10 +588,17 @@
+@@ -455,10 +595,19 @@
      }
 
      if (isShared) {
 +        ULONGLONG cookie = 0;
          if (!tritonRegisterSharedBlob(pD, r, r->pResource, (UINT)usage, bind,
 -                                      cpuAccess, misc, r->Format, FALSE))
-+                                      cpuAccess, misc, r->Format, FALSE, pool ? &cookie : NULL, windowId))
++                                      cpuAccess, misc, r->Format, FALSE, pool ? &cookie : NULL, windowId, &prepared))
              TR_LOG("shared: registration failed; texture stays process-local");
 +#ifdef VGPU_DXVK_INPROC
-+        else if (spare)
-+            spare_schedule(spare, &nextDesc);
++        else if (spare) {
++            if (spare->defer) spare_prime(spare, &nextDesc);
++            else spare_schedule(spare, &nextDesc);
++        }
 +        if (pool) nv12_register(pD, r, cookie);
 +#endif
      } else if (needCompanion) {
@@ -1629,12 +1676,12 @@
          D3D11_TEXTURE2D_DESC cd = {};
          cd.Width            = r->Width;
          cd.Height           = r->Height;
-@@ -475,14 +615,17 @@
+@@ -475,14 +624,17 @@
              r->pPresentCompanion = (ID3D11Resource *)comp;
              if (!tritonRegisterSharedBlob(pD, r, r->pPresentCompanion,
                                            D3D11_USAGE_DEFAULT, cd.BindFlags, 0,
 -                                          cd.MiscFlags, r->Format, FALSE)) {
-+                                          cd.MiscFlags, r->Format, FALSE, NULL, windowId)) {
++                                          cd.MiscFlags, r->Format, FALSE, NULL, windowId, NULL)) {
                  ID3D11Resource_Release(r->pPresentCompanion);
                  r->pPresentCompanion = NULL;
              }
@@ -1649,7 +1696,7 @@
  }
 
  /* Fill a back buffer's present companion from its first subresource: a
-@@ -509,6 +652,20 @@
+@@ -509,6 +661,20 @@
      PTRITON_RESOURCE r = (PTRITON_RESOURCE)(hResource.pDrvPrivate);
      if (!r) return;
      PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
@@ -1670,7 +1717,7 @@
 
      /* Consumer: drop the transport-context attach rig before the host
       * texture; the imported texture keeps the dmabuf alive on its own. */
-@@ -523,6 +680,9 @@
+@@ -523,6 +689,9 @@
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1680,7 +1727,7 @@
      if (r->pPresentCompanion) {
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
-@@ -594,7 +754,12 @@
+@@ -594,7 +763,12 @@
      /* Set before any failure return: DestroyResource keys the close of the
       * opened allocation on it, and the fields below are only cleared once
       * the open has got further. */
@@ -1693,7 +1740,7 @@
 
      if (pArgs->NumAllocations < 1 || !pArgs->pOpenAllocationInfo) {
          TR_STUB("OpenResource: no allocation info");
-@@ -656,7 +821,6 @@
+@@ -656,7 +830,6 @@
          so = &ax->OptionsShared;
      }
 
@@ -1701,7 +1748,7 @@
      r->hRTResource        = hRTResource;
      r->Format             = (DXGI_FORMAT)so->format;
      r->Width              = so->width;
-@@ -754,6 +918,12 @@
+@@ -754,6 +927,12 @@
  {
      PTRITON_DEVICE   pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
      PTRITON_RESOURCE r  = (PTRITON_RESOURCE)(hResource.pDrvPrivate);
@@ -1714,7 +1761,7 @@
      if (!pD || !r || !r->pResource || !pMapped) return;
 
      UINT mapFlags = 0;
-@@ -821,6 +991,7 @@
+@@ -821,6 +1000,7 @@
      ID3D11DeviceContext1_UpdateSubresource(
          pD->pCtx1, r->pResource, DstSubresource,
          (const D3D11_BOX *)(pDstBox), pSrc, SrcRowPitch, SrcDepthPitch);
@@ -1722,7 +1769,7 @@
  }
 
  void APIENTRY
-@@ -835,6 +1006,7 @@
+@@ -835,6 +1015,7 @@
      ID3D11DeviceContext1_UpdateSubresource1(
          pD->pCtx1, r->pResource, DstSubresource,
          (const D3D11_BOX *)(pDstBox), pSrc, SrcRowPitch, SrcDepthPitch, CopyFlags);
@@ -1730,7 +1777,7 @@
  }
 
  void APIENTRY
-@@ -846,6 +1018,7 @@
+@@ -846,6 +1027,7 @@
      PTRITON_RESOURCE s  = (PTRITON_RESOURCE)(hSrc.pDrvPrivate);
      if (!pD || !d || !s || !d->pResource || !s->pResource) return;
      ID3D11DeviceContext1_CopyResource(pD->pCtx1, d->pResource, s->pResource);
@@ -1738,7 +1785,7 @@
  }
 
  void APIENTRY
-@@ -862,6 +1035,7 @@
+@@ -862,6 +1044,7 @@
      ID3D11DeviceContext1_CopySubresourceRegion(
          pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
          s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox));
@@ -1746,7 +1793,7 @@
  }
 
  void APIENTRY
-@@ -878,6 +1052,7 @@
+@@ -878,6 +1061,7 @@
      ID3D11DeviceContext1_CopySubresourceRegion1(
          pD->pCtx1, d->pResource, DstSubresource, DstX, DstY, DstZ,
          s->pResource, SrcSubresource, (const D3D11_BOX *)(pSrcBox), CopyFlags);
@@ -1999,11 +2046,12 @@
  // DDI's SubmitCommandCb (virtual contexts) both carry the command `body` by
 --- a/src/umd3d/vgpu_triton_backend.c
 +++ b/src/umd3d/vgpu_triton_backend.c
-@@ -21,9 +21,12 @@
+@@ -21,9 +21,13 @@
  #include "npt_env.h"
  #include "virtio-gpu/virgl_hw.h"
  #include "vgpu_blt.h"
 +#include "av1_capset.h"
++#include "window_layout.h"
  #include <vulkan/vulkan.h>
 
  static HMODULE g_self;
@@ -2012,7 +2060,7 @@
 
  BOOL WINAPI DllMain(HINSTANCE hInst, DWORD fdwReason, LPVOID lpvReserved)
  {
-@@ -33,6 +36,7 @@
+@@ -33,6 +37,7 @@
        DisableThreadLibraryCalls(hInst);
        TR_LOG("vgpu UMD (Triton DDI + DXVK) DLL_PROCESS_ATTACH");
     }
@@ -2020,7 +2068,7 @@
     return TRUE;
  }
 
-@@ -112,6 +116,7 @@
+@@ -112,6 +117,7 @@
     (void)DriverType;
     (void)Software;
 
@@ -2028,11 +2076,10 @@
     PFN_D3D11_CREATE_DEVICE_DXVK create = vgpu_dxvk_create_device();
     if (!create)
        return E_FAIL;
-@@ -283,6 +288,28 @@
- struct vgpu_interop {
+@@ -284,6 +290,28 @@
     const struct vgpu_interop_vtbl *lpVtbl;
  };
-+
+
 +/* Only borrow handles from the actual D3D11 device. Its pDev1 reference
 + * outlives all decoders and the one idle entry, including during teardown. */
 +BOOL vgpuAv1Adapter(PTRITON_DEVICE d, void **instance, void **physical)
@@ -2054,10 +2101,50 @@
 +   *physical = gpu;
 +   return TRUE;
 +}
-
++
  /* IDXGIVkInteropSurface (DXVK dxgi_interfaces.h), C vtable */
  static const GUID vgpu_IID_IDXGIVkInteropSurface =
-@@ -345,6 +372,7 @@
+    { 0x5546cf8c, 0x77e7, 0x4341, { 0xb0, 0x5d, 0x8d, 0x4d, 0x50, 0x00, 0xe7, 0x7d } };
+@@ -304,7 +332,7 @@
+  * LINEAR DRM-modifier images on the host (Venus vgpu patch), so plane 0 is
+  * what QEMU scans out (SET_SCANOUT_BLOB needs the real stride). */
+ static bool
+-vgpu_linear_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
++vgpu_linear_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset, UINT windowId)
+ {
+    vgpu_interop_surface *surf = NULL;
+    if (FAILED(tex->lpVtbl->QueryInterface(tex, &vgpu_IID_IDXGIVkInteropSurface, (void **)&surf)))
+@@ -329,7 +357,9 @@
+       if (layout_fn) {
+          VkImageSubresource sub = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 };
+          VkSubresourceLayout lay = { 0 };
++         UINT64 t = windowId ? vgpuAv1TraceBegin() : 0;
+          layout_fn(vkdev, img, &sub, &lay);
++         if (t) vgpuAv1TraceEnd(t, 140, !!lay.rowPitch, windowId, 0, 0, 0);
+          *pitch = lay.rowPitch;
+          *offset = lay.offset;
+          ok = lay.rowPitch != 0;
+@@ -338,6 +368,19 @@
+    }
+    surf->lpVtbl->Release(surf);
+    return ok;
++}
++
++/* The worker owns this still private texture. Only read plane layout.
++ * Handle export, KMT opens and residency remain on the DDI thread. */
++BOOL vgpuWindowPrepareLayout(void *texture, struct evq_window_layout *out)
++{
++   uint64_t pitch = 0, offset = 0;
++   if (!vgpu_linear_layout(texture, &pitch, &offset, 0) || !pitch)
++      return FALSE;
++   out->owner = texture;
++   out->pitch = pitch;
++   out->offset = offset;
++   return TRUE;
+ }
+
+ /* A private D3DKMT device on our adapter, used to resolve a global share
+@@ -345,6 +388,7 @@
  static struct {
     INIT_ONCE once;
     D3DKMT_HANDLE adapter, device;
@@ -2065,7 +2152,7 @@
     PFND3DKMT_QUERYRESOURCEINFO queryResourceInfo;
     PFND3DKMT_OPENRESOURCE openResource;
     PFND3DKMT_DESTROYALLOCATION destroyAllocation;
-@@ -388,6 +416,7 @@
+@@ -388,6 +432,7 @@
           D3DKMT_CREATEDEVICE cd = { .hAdapter = infos[i].hAdapter };
           if (NT_SUCCESS(createDevice(&cd))) {
              vgpu_kmt.adapter = infos[i].hAdapter;
@@ -2073,12 +2160,10 @@
              vgpu_kmt.device = cd.hDevice;
              continue;
           }
-@@ -399,6 +428,67 @@
-    if (!vgpu_kmt.device)
-       TR_LOG("vgpu: no viogpu D3DKMT adapter for share-handle lookups");
+@@ -401,16 +446,79 @@
     return TRUE;
-+}
-+
+ }
+
 +/* Query once for the sole VirtIO display adapter in the prototype VM.
 + * Missing or incompatible caps leave the process on the normal video path. */
 +static BOOL CALLBACK
@@ -2138,10 +2223,119 @@
 +      .PrivateDriverDataSize = sizeof(esc),
 +   };
 +   return vgpu_kmt.escape(&e);
++}
++
+ /* global share handle -> KMD res_id and size, via a transient open */
+ static bool
+-vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
++vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size, UINT windowId)
+ {
+    InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
+    if (!vgpu_kmt.device)
+       return false;
+
+    D3DKMT_QUERYRESOURCEINFO q = { .hDevice = vgpu_kmt.device, .hGlobalShare = global };
++   UINT64 t = windowId ? vgpuAv1TraceBegin() : 0;
+    NTSTATUS st = vgpu_kmt.queryResourceInfo(&q);
++   if (t) vgpuAv1TraceEnd(t, 135, NT_SUCCESS(st), windowId, 0, 0, (UINT)st);
+    if (!NT_SUCCESS(st) || q.NumAllocations < 1 || q.NumAllocations > 4) {
+       TR_LOG("vgpu: D3DKMTQueryResourceInfo(0x%x) failed 0x%lx n=%u", global, st,
+              q.NumAllocations);
+@@ -442,7 +550,9 @@
+       .pTotalPrivateDriverDataBuffer = drvdata,
+       .TotalPrivateDriverDataBufferSize = q.TotalPrivateDriverDataSize,
+    };
++   t = windowId ? vgpuAv1TraceBegin() : 0;
+    st = vgpu_kmt.openResource(&o);
++   if (t) vgpuAv1TraceEnd(t, 136, NT_SUCCESS(st), windowId, 0, 0, (UINT)st);
+    if (!NT_SUCCESS(st)) {
+       TR_LOG("vgpu: D3DKMTOpenResource(0x%x) failed 0x%lx", global, st);
+       return false;
+@@ -464,7 +574,9 @@
+       .pPrivateDriverData = &esc,
+       .PrivateDriverDataSize = sizeof(esc),
+    };
++   t = windowId ? vgpuAv1TraceBegin() : 0;
+    st = vgpu_kmt.escape(&e);
++   if (t) vgpuAv1TraceEnd(t, 137, NT_SUCCESS(st), windowId, 0, 0, (UINT)st);
+    bool ok = NT_SUCCESS(st) && esc.ResourceInfo.IsCreated && esc.ResourceInfo.Id;
+    if (ok) {
+       *res_id = esc.ResourceInfo.Id;
+@@ -475,7 +587,9 @@
+    }
+
+    D3DKMT_DESTROYALLOCATION d = { .hDevice = vgpu_kmt.device, .hResource = o.hResource };
+-   vgpu_kmt.destroyAllocation(&d);
++   t = windowId ? vgpuAv1TraceBegin() : 0;
++   NTSTATUS closed = vgpu_kmt.destroyAllocation(&d);
++   if (t) vgpuAv1TraceEnd(t, 138, NT_SUCCESS(closed), windowId, 0, 0, (UINT)closed);
+    return ok;
  }
 
- /* global share handle -> KMD res_id and size, via a transient open */
-@@ -1210,9 +1300,14 @@
+@@ -500,7 +614,8 @@
+ }
+
+ bool
+-tritonSharedBridgeExportBlob(void *pResourceWrapper, struct triton_shared_texture_desc *desc)
++vgpuWindowExport(void *pResourceWrapper, struct triton_shared_texture_desc *desc,
++                 UINT windowId, const struct evq_window_layout *prepared)
+ {
+    IUnknown *tex = pResourceWrapper;
+    IDXGIResource *dxgi = NULL;
+@@ -508,7 +623,10 @@
+    HRESULT hr = E_NOINTERFACE;
+    bool d3d12 = false;
+    if (SUCCEEDED(tex->lpVtbl->QueryInterface(tex, &vgpu_IID_IDXGIResource, (void **)&dxgi))) {
++      UINT64 t = windowId ? vgpuAv1TraceBegin() : 0;
+       hr = IDXGIResource_GetSharedHandle(dxgi, &share);
++      if (t) vgpuAv1TraceEnd(t, 134, SUCCEEDED(hr) && share && share != INVALID_HANDLE_VALUE,
++                             windowId, 0, 0, (UINT)hr);
+       IDXGIResource_Release(dxgi);
+    } else {
+       /* a vkd3d-proton ID3D12Resource on a shared heap: our vkd3d build
+@@ -524,7 +642,7 @@
+
+    uint32_t res_id = 0;
+    uint64_t size = 0;
+-   if (!vgpu_kmt_res_info((D3DKMT_HANDLE)(uintptr_t)share, &res_id, &size))
++   if (!vgpu_kmt_res_info((D3DKMT_HANDLE)(uintptr_t)share, &res_id, &size, windowId))
+       return false;
+
+    desc->blob_id = res_id;
+@@ -536,13 +654,30 @@
+    uint64_t pitch = 0, offset = 0;
+    /* D3D12 resources: no DXVK interop surface, and the stride only matters
+     * for blob scanout */
+-   if (!d3d12 && !vgpu_linear_layout(tex, &pitch, &offset))
+-      TR_LOG("vgpu: export res_id=%u: no linear layout (scanout stride unknown)", res_id);
++   if (!d3d12) {
++      UINT64 start = windowId ? vgpuAv1TraceBegin() : 0;
++      if (evq_layout_matches(prepared, tex)) {
++         pitch = prepared->pitch;
++         offset = prepared->offset;
++         if (start) vgpuAv1TraceEnd(start, 144, 1, windowId, prepared->work_id, 0, 0);
++      } else {
++         BOOL ok = vgpu_linear_layout(tex, &pitch, &offset, windowId);
++         if (start) vgpuAv1TraceEnd(start, 139, ok, windowId, 0, 0, 0);
++         if (!ok)
++            TR_LOG("vgpu: export res_id=%u: no linear layout (scanout stride unknown)", res_id);
++      }
++   }
+    desc->planes[0].offset = offset;
+    desc->planes[0].pitch = pitch;
+    TR_LOG("vgpu: export res_id=%u share=0x%x size=%llu pitch=%llu", res_id,
+           (unsigned)(uintptr_t)share, (unsigned long long)size, (unsigned long long)pitch);
+    return true;
++}
++
++bool
++tritonSharedBridgeExportBlob(void *texture, struct triton_shared_texture_desc *desc)
++{
++   return vgpuWindowExport(texture, desc, 0, NULL);
+ }
+
+ bool
+@@ -1210,9 +1345,14 @@
   * TRANSFER_TO_HOST + copy, the path ordinary windows already use.
   * Called under tritonPresentLock. */
 
@@ -2156,7 +2350,7 @@
     if (r->pVgpuStaging) {
        ID3D11Texture2D_Release(r->pVgpuStaging);
        r->pVgpuStaging = NULL;
-@@ -1393,9 +1488,11 @@
+@@ -1393,9 +1533,11 @@
            ((UINT)InterlockedIncrement(&counter) & 0x7fffffffu);
  }
 
@@ -2169,7 +2363,7 @@
  {
     /* The trailing lookup cookie makes the KMD's DxgkDdiOpenAllocation
      * resolve THIS allocation; without one it falls back to the KMT handle
-@@ -1407,6 +1504,10 @@
+@@ -1407,6 +1549,10 @@
     axe.LookupCookie = vgpuMintAllocCookie();
     VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax = &axe.Base;
     vgpuInitBltAllocation(ax, width, height);
@@ -2180,7 +2374,7 @@
 
     D3DDDI_ALLOCATIONINFO2 ai;
     memset(&ai, 0, sizeof(ai));
-@@ -1446,8 +1547,17 @@
+@@ -1446,8 +1592,17 @@
     return ai.hAllocation;
  }
 
@@ -2199,7 +2393,7 @@
  {
     *pAsync = FALSE;
     /* the companion holds the resolved / single-subresource copy of the frame */
-@@ -1466,7 +1576,25 @@
+@@ -1466,7 +1621,25 @@
        return 0;
     }
 
@@ -2225,7 +2419,7 @@
        vgpuBltSourceRelease(pD, src);
 
        for (UINT k = 0; k < VGPU_BLT_SOURCE_RING; k++) {
-@@ -1490,6 +1618,7 @@
+@@ -1490,6 +1663,7 @@
        }
        src->vgpuCoherentW = d.Width;
        src->vgpuCoherentH = d.Height;
@@ -2233,7 +2427,7 @@
     }
 
     LARGE_INTEGER bt[5];
-@@ -1505,7 +1634,8 @@
+@@ -1505,7 +1679,8 @@
     const bool fast = src->vgpuLastBltQpc && bt[0].QuadPart - src->vgpuLastBltQpc < qpf.QuadPart / 20;
     src->vgpuFastRun = fast ? min(src->vgpuFastRun + 1, 1000u) : 0;
     src->vgpuLastBltQpc = bt[0].QuadPart;
@@ -2243,7 +2437,7 @@
     ID3D11Texture2D *cur = src->pVgpuStaging, *prev = src->pVgpuStagingPrev;
     ID3D11DeviceContext1_CopySubresourceRegion(pD->pCtx1, (ID3D11Resource *)cur, 0, 0, 0, 0, copy_src, 0, NULL);
     ID3D11Texture2D *readback = pipelined ? prev : cur;
-@@ -1521,6 +1651,8 @@
+@@ -1521,6 +1696,8 @@
 
     /* next ring slot: the previous presents' slots may still be waiting in the KMD for DWM's
      * next frame boundary */
@@ -2252,7 +2446,7 @@
     const D3DKMT_HANDLE coherent = src->hVgpuCoherent[src->vgpuCoherentNext];
     src->vgpuCoherentNext = (src->vgpuCoherentNext + 1) % VGPU_BLT_SOURCE_RING;
     D3DDDICB_LOCK lock;
-@@ -1577,6 +1709,7 @@
+@@ -1577,6 +1754,7 @@
           TR_LOG("vgpu: blt source: lock failed 0x%08lx", hr);
     }
     ID3D11DeviceContext1_Unmap(pD->pCtx1, (ID3D11Resource *)readback, 0);

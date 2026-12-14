@@ -299,3 +299,58 @@ python3 -B video/tests/test_window_receipts.py
 使用 `python3 -B video/tools/edge_deadlines.py trace.json page.json [driver.avt] --numeric timing.json` 处理带有浏览器和页面时钟锚点的独立诊断。重放时用 timing.json 替换 trace.json。工具不需要附加到浏览器进程。适用范围为 25 fps、1 倍速、每遍 6 秒的现有测试页。跟踪需要 media、viz、gpu、toplevel 和 blink.user_timing 事件，正式播放计时单独关闭跟踪。
 
 `ack_us` 是 Viz 发出交换到收到回执的时间，包含排队及多项工作。`no_begin` 统计其中没有直接发出 BeginFrame 的垂直同步任务。`dispatch_us` 是同帧 Viz 事件至视频线程 BeginFrame 调用的间隔。`estimate.next_drift_us` 估算期限起点离下一顺序帧的显示区间有多远。`overlap_us` 列出从下一顺序帧开始四帧各自与目标窗口的交集。没有唯一帧时钟匹配、缺少媒体时间插值或实际速度偏离过大时保留空值。结果不代表 DWM 扫描时刻或浏览器内部日志。
+
+### Unpublished successors and event completion
+
+以下为独立的 WDDM 用户态驱动实验开关。在启动目标应用前设置，清除并重启该进程即可恢复。都无需修改浏览器命令行。
+
+| 条件 | 开关 | 行为 |
+| --- | --- | --- |
+| EVQ_WINDOW_BLT=gpu-sync 或 gpu-wait | EVQ_WINDOW_REFILL=pool | 每设备两个槽，每种完整描述符至多一个尚未发布的后继纹理 |
+| EVQ_WINDOW_BLT=gpu-sync | EVQ_WINDOW_COMPLETION=event | 在当前提交上使用 Flush1 完成事件，等待并检查设备状态后交付 |
+
+两项均默认关闭，EVQ_WINDOW_REFILL=1 保留单槽策略。资源准备只处理没有初始数据的单层单采样共享显示纹理，限多线程设备、默认用途、无 CPU 访问、普通 BGRA8 或 RGBA8。宽高分别至少 256，每槽不超过 2,097,152 像素。两槽合计最多 16 MiB 的逻辑像素，不含分配器开销及已经移交的资源。工作线程只准备空白纹理，资源注册和驻留仍在调用线程。已登记的分配不回收给其他窗口。
+
+事件路径只适用于已验证的直接同步交付条件。每槽一次只允许一个在途代次，成功消费后才能复用事件。事件创建失败沿用围栏。等待上限两秒，超时或设备移除时拒绝该帧。销毁时若仍有未送达的事件，为避免迟到的 SetEvent 命中已复用句柄，将该句柄保留到进程退出。普通成功路径会关闭事件。异步 GPU 等待和 CPU 兼容读回不受此开关影响。
+
+诊断事件 133 与 124、125、126、128 使用相同的进程、发布槽、提交序号和代次。info 为是否收到通知，aux 为是否完成且设备正常。事件 133 包含在 126 与 125 中，三段耗时不可相加。用 `python3 -B video/tools/window_producer.py trace.avt --csv frames.csv` 校验并导出 flush_event、wait_us 和 polls。纹理命中看同一 windowId 的事件 49 的 view 字段，事件 44 只表示后台创建。使用独立关闭跟踪的播放轮次统计丢帧。
+
+### 对齐虚拟显示时钟与浏览器选帧
+
+隔离测试用相同的系统盘分别启动两次。scripts/vgpu3d/workbench-vgpu3d.py 的 --hv-time 仅提供参考时钟。新增的 --hv-stimer 同时启用 hv-time、hv-vpindex、hv-synic 和 hv-stimer。两者均为可选项。切换后必须冷启动客体，并核对显示驱动版本、ActivePhaseLockedVSync 和刷新率。此选项仅改变 QEMU 提供的能力，不能据此断定 Windows 每一次唤醒都经过合成定时器。依赖关系见 [QEMU Hyper-V 文档](https://www.qemu.org/docs/master/system/i386/hyperv.html)。
+
+使用包含 guest/window_present/timing57.patch 的诊断驱动和相位锁定模式。MinGW 测试构建提供 video_window_clock.exe。只在单次诊断期间打开指定的时钟提供者，结束后停止采集，再读已关闭的 ETL。ETL 与 Edge 记录必须来自同一次开机。
+
+~~~bat
+logman start EvqDisplayClock -p "{412fcf7b-9668-4820-b9a3-f1c38cf94773}" 0x1 5 -ct perf -bs 64 -nb 4 18 -o ticks.etl -ets
+rem 在此处运行带 Edge 跟踪和 AVT 的诊断回放
+logman stop EvqDisplayClock -ets
+video_window_clock.exe ticks.etl ticks.csv 2>ticks.log
+~~~
+
+~~~sh
+python tools/edge_deadlines.py edge.json page.json capture.avt --numeric filtered.json > decisions.json
+python tools/window_clock.py ticks.csv ticks.log filtered.json decisions.json > selection.json
+python tools/window_export.py capture.avt > exports.json
+~~~
+
+时间单位为微秒。按 ETL 的 QPC 频率换算原始计数，target 来自同次中断时间与 QPC 的采样。timer 为从实际目标到定时器回调的差，wake 为回调到显示线程醒来的间隔，flip 为该线程醒来到通知前的处理。sample 为 Viz 使用的帧时间相对前一条通知入口的差，viz 为从该帧时间到 OnBeginFrame 事件的间隔，select 为该事件到选帧动作的间隔。lo 为视频选择窗口下界。只有半个刷新周期以内的唯一匹配才参与差分，无法匹配的选择保留 matched=false。跨层没有共同的帧标识。不能将配对结果当作物理扫描或 DWM 消费回执。页面丢帧计数也不等同于能够关联的选帧跳变数。
+
+### 拆分共享窗口导出与驻留
+
+| 环境变量 | 行为 |
+| --- | --- |
+| EVQ_WINDOW_REFILL=defer | 在双槽模式下等当前窗口纹理注册成功后再补充未发布的后继纹理 |
+| EVQ_WINDOW_REFILL=layout | 在 defer 基础上为后继纹理提前取得线性布局。仅在同一纹理移交时消费一次。失配、未命中和查询失败走原路径 |
+
+沿用 pool 的设备和描述符限制。开关默认关闭。后台任务不负责 WDDM 注册、驻留或提交完成。任何已交付纹理均不得根据尺寸或 GPU 写完信号回收。正式测量前关闭 ETW、AVT、浏览器跟踪和暂停截图。
+
+| AVT 编号 | 测量区间 | 归属 |
+| --- | --- | --- |
+| 134–138 | 取共享句柄、查资源、打开、查询资源信息、关闭 | 导出 50 内的五个区间 |
+| 139、140 | 前台获取布局、其中的 vkGetImageSubresourceLayout | 140 包含于 139，139 包含于 50 |
+| 51、52 | 创建 WDDM 分配、确保驻留 | 与 50 顺序执行 |
+| 141、142 | 驻留请求、请求返回待处理时的分页等待 | 两者包含于 52 |
+| 143、144 | 后台查询、前台命中 | 以进程和工作序号配对。144 代替 139，后台时间不能加进前台 |
+
+窗口序号在同一进程内关联。前台调用包含客户机调度、Venus 主命令环的提交与等待以及服务端工作，不能只凭该区间推断宿主 GPU 实际运行时长。预取命中只能证明本次前台省去一次同步查询。复测还需核对未命中、后台竞争、画面和整段丢帧。

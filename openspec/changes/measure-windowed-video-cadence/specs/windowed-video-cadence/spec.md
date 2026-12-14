@@ -396,3 +396,54 @@
 
 - **WHEN** 生产者短暂连续提交后停止工作
 - **THEN** 实验策略 MUST 同时限制延长期限和重试次数，空闲后清除状态。验收 SHALL 同时检查输出、播放质量和 CPU 成本
+
+### Requirement: Reuse only unpublished window successors
+
+新路径 SHALL 在设备内按完整纹理描述符复用未注册的空白窗口资源，最多两个槽。普通模式、单线程设备、不支持的形状、带初始数据的资源 MUST 保留原路径。
+
+#### Scenario: New window sizes alternate while creation is pending
+
+- **WHEN** 请求的描述符已在后台创建、命中缓存或两槽都忙
+- **THEN** 调用线程 MUST 不等待后台分配。取得就绪图像时只移交一次所有权，未就绪时走同步创建。同一描述符不得同时发起两次后台准备，已发布的纹理不得返回池中
+
+### Requirement: Synchronous GPU publication with a completion event
+
+同步窗口呈现可在显式选择后使用每槽独占的提交完成事件，SHALL 保持对外可观察的同步边界。
+
+#### Scenario: A completion is late or the device has failed
+
+- **WHEN** 等待的代次不符、事件超时或者设备失效
+- **THEN** 该次提交 MUST 不得报告成功。尚未消费的事件不得被新一代复用，迟到的通知不得使后续帧提前交付
+
+#### Scenario: Compare resource and synchronization policies
+
+- **WHEN** 评估两项独立策略及组合
+- **THEN** 验收 SHALL 分别记录实际命中、同步完成、参考画面和默认浏览器丢帧，并把带诊断或暂停截图的轮次排除在正式计时之外
+
+### Requirement: Correlate display timing and media decisions
+
+播放测量 SHALL 在同一客体性能计数器时间轴上关联内核定时器、垂直同步通知、Viz 帧时间与视频选帧。跨层没有共同标识时必须标注关联限制。
+
+#### Scenario: VSync evidence is incomplete or ambiguous
+
+- **WHEN** 捕获存在丢失、显示钟发生切换或一个通知对应多个候选帧
+- **THEN** 分析器 MUST 拒绝不连续的时钟记录或将歧义样本标为未匹配，保留覆盖率，不得按最近时间强行分派或据此认定物理扫描完成
+
+#### Scenario: Separate a scheduled frame from a delayed selection
+
+- **WHEN** 能唯一关联相邻两次选帧所用的显示通知
+- **THEN** 输出 SHALL 区分目标间隔、定时器迟到、翻转线程唤醒、通知前处理、浏览器采样相位和选帧调度，并独立列出媒体时间戳与选帧截止时间的变化
+
+### Requirement: Object-bound window export preparation
+
+窗口后台准备 SHALL 仅在显式启用时为尚未发布的后继纹理查询布局，不得凭尺寸借用另一图像的行跨度或偏移。
+
+#### Scenario: Worker result cannot be used
+
+- **WHEN** 未命中、查询失败、行跨度无效或对象不一致
+- **THEN** 驱动 MUST 走原有前台布局查询。后台任务不得调用 WDDM 分配与驻留回调，不得改变发布前的等待条件
+
+#### Scenario: Attribute export and residency time
+
+- **WHEN** 对比不同资源准备策略
+- **THEN** 工具 SHALL 按进程和窗口序号分别校验共享句柄、资源查询与打开、布局查询、注册、驻留请求和分页等待，拒绝重复消费或错误嵌套，防止将子调用重复计入总耗时

@@ -2,12 +2,14 @@
  * The worker only observes the inner D3D11 fence and signals a private KMT
  * handle. No runtime callbacks, DDI object pointers or atlas writes there. */
 #include "window_region.h"
+#include "window_flush.h"
 
 struct evq_publish_slot {
    evq_owner owner;
    UINT stream,seq;
    ID3D11Resource *image;
    ID3D11Fence *producer;
+   struct evq_flush flush;
    HANDLE timer;
    PTP_WORK work;
    D3DKMT_HANDLE wait_handle,signal_handle;
@@ -105,6 +107,14 @@ static bool publish_init(PTRITON_DEVICE d,struct evq_publisher *p,struct evq_pub
    if (!p->ctx && FAILED(ID3D11DeviceContext1_QueryInterface(d->pCtx1,&IID_ID3D11DeviceContext4,
                                                               (void **)&p->ctx))) return false;
    if (s->producer) return true;
+   /* DXVK delivers Flush1 callbacks through submission completion. Avoid
+    * another timeline and repeated counter queries in the synchronous
+    * path. A failure to allocate the event keeps the original fence path. */
+   if (!async && window_event && evq_flush_open(&s->flush)) {
+      if (!s->stream) s->stream=vgpuAv1TraceId();
+      return s->stream!=0;
+   }
+   if (s->flush.event) return false;
    ID3D11Device5 *dev=NULL;
    if (FAILED(ID3D11Device1_QueryInterface(d->pDev1,&IID_ID3D11Device5,(void **)&dev))) return false;
    HRESULT hr=ID3D11Device5_CreateFence(dev,0,D3D11_FENCE_FLAG_NONE,&IID_ID3D11Fence,(void **)&s->producer);
@@ -144,6 +154,7 @@ static void publish_destroy(PTRITON_DEVICE d,struct evq_publisher *p)
       }
       if (s->image) ID3D11Resource_Release(s->image);
       if (s->producer) ID3D11Fence_Release(s->producer);
+      evq_flush_close(&s->flush);
       if (s->timer) CloseHandle(s->timer);
       if (s->signal_handle) {
          D3DKMT_DESTROYSYNCHRONIZATIONOBJECT a={.hSyncObject=s->signal_handle};
@@ -224,7 +235,15 @@ void *vgpuPublishBegin(PTRITON_DEVICE d,PTRITON_RESOURCE src,BOOL simple,
    s->image=src->pResource;
    ID3D11Resource_AddRef(s->image);
    InterlockedExchange(&s->result,0);
-   HRESULT hr=ID3D11DeviceContext4_Signal(p->ctx,s->producer,s->owner.generation);
+   HRESULT hr=S_OK;
+   if (s->flush.event) {
+      if (!evq_flush_arm(&s->flush,s->owner.generation))
+         hr=E_FAIL;
+      else
+         ID3D11DeviceContext4_Flush1(p->ctx,D3D11_CONTEXT_TYPE_ALL,s->flush.event);
+   } else {
+      hr=ID3D11DeviceContext4_Signal(p->ctx,s->producer,s->owner.generation);
+   }
    if (FAILED(hr)) {
       p->disabled=true;
       evq_returned(&s->owner,s->owner.generation);
@@ -266,7 +285,17 @@ HRESULT vgpuPublishWait(PTRITON_DEVICE d,void *opaque)
          publish_log(s,t,130,10,(UINT)hr);
       }
    }
-   bool done=publish_complete(s);
+   bool done;
+   if (s->flush.event) {
+      BOOL notified=evq_flush_wait(&s->flush,s->owner.generation,2000);
+      /* DXVK may retire submissions during device loss. Never turn that
+       * notification into a successful presentation. */
+      done=notified && ID3D11Device1_GetDeviceRemovedReason(d->pDev1)==S_OK;
+      publish_log(s,t,133,notified,done);
+      publish_log(s,t,126,0,done);
+   } else {
+      done=publish_complete(s);
+   }
    InterlockedExchange(&s->result,done ? 1 : -1);
    publish_log(s,t,125,s->work ? 2 : 0,done ? 0 : 1);
    return done ? S_OK : DXGI_ERROR_DEVICE_REMOVED;

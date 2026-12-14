@@ -2,9 +2,13 @@
  * No worker touches a decoder layer, immediate context or KMD callback.
  * After a hit the texture belongs exclusively to the new DDI resource. */
 #include "window_blt.h"
+#include "window_layout.h"
+BOOL vgpuWindowDeferEnabled(void);
+BOOL vgpuWindowLayoutEnabled(void);
 BOOL vgpuWindowSpareEnabled(void);
 BOOL vgpuWindowPairEnabled(void);
 BOOL vgpuWindowHintEnabled(void);
+BOOL vgpuWindowDualEnabled(void);
 
 struct window_spare;
 struct spare_slot {
@@ -13,12 +17,13 @@ struct spare_slot {
     D3D11_TEXTURE2D_DESC desc;
     BOOL pending;
     ID3D11Texture2D *ready;
+    struct evq_window_layout layout;
 };
 struct window_spare {
     SRWLOCK lock;
     ID3D11Device1 *device;
     unsigned count, next;
-    BOOL hint;
+    BOOL hint, dual, defer, prefetch;
     LONG probes, submitted;
     D3D11_TEXTURE2D_DESC outer;
     struct spare_slot slot[2];
@@ -36,8 +41,19 @@ static void CALLBACK spare_prepare(PTP_CALLBACK_INSTANCE instance, PVOID arg, PT
     HRESULT hr = ID3D11Device1_CreateTexture2D(s->device, &c->desc, NULL, &image);
     vgpuAv1TraceEnd(start, 44, SUCCEEDED(hr) && image, (UINT)(c - s->slot), c->desc.Format,
                     c->desc.Width, c->desc.Height);
+    struct evq_window_layout layout = {0};
+    if (SUCCEEDED(hr) && image && s->prefetch) {
+        const UINT64 t = vgpuAv1TraceBegin();
+        const BOOL valid = vgpuWindowPrepareLayout(image, &layout);
+        if (!valid) layout = (struct evq_window_layout){0};
+        if (t) {
+            layout.work_id = vgpuAv1TraceId();
+            vgpuAv1TraceEnd(t, 143, valid, layout.work_id, 0, c->desc.Width, c->desc.Height);
+        }
+    }
     AcquireSRWLockExclusive(&s->lock);
     c->ready = SUCCEEDED(hr) ? image : NULL;
+    c->layout = layout;
     c->pending = FALSE;
     ReleaseSRWLockExclusive(&s->lock);
 }
@@ -72,7 +88,10 @@ static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_
     InitializeSRWLock(&s->lock);
     s->device = dev->pDev1;
     s->hint = vgpuWindowHintEnabled();
-    s->count = vgpuWindowPairEnabled() ? 2 : 1;
+    s->dual = vgpuWindowDualEnabled();
+    s->defer = s->dual && vgpuWindowDeferEnabled();
+    s->prefetch = s->defer && vgpuWindowLayoutEnabled();
+    s->count = (s->dual || vgpuWindowPairEnabled()) ? 2 : 1;
     for (unsigned i=0; i<s->count; ++i) {
         s->slot[i].owner = s;
         s->slot[i].work = CreateThreadpoolWork(spare_prepare, &s->slot[i], NULL);
@@ -87,8 +106,10 @@ static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_
     return existing;
 }
 
-static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
+static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d,
+                                   struct evq_window_layout *out)
 {
+    *out = (struct evq_window_layout){0};
     UINT64 start = vgpuAv1TraceBegin();
     ID3D11Texture2D *image = NULL, *old = NULL;
     struct spare_slot *launch = NULL;
@@ -102,7 +123,18 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
     }
     if (s->hint && d->Width * d->Height > s->outer.Width * s->outer.Height)
         s->outer = *d;
-    if (s->count == 2) {
+    if (s->dual) {
+        /* A hit transfers the only reference. Do not race the foreground
+         * miss with a speculative allocation. Prime only after success. */
+        if (matches & ready) {
+            index = (matches & ready & 1u) ? 0u : 1u;
+            image = s->slot[index].ready;
+            s->slot[index].ready = NULL;
+            *out = s->slot[index].layout;
+            s->slot[index].layout = (struct evq_window_layout){0};
+            s->next = index ^ 1u;
+        }
+    } else if (s->count == 2) {
         /* Start the twin BEFORE the foreground texture is created or
          * registered. A hit consumes it, without automatically requesting
          * a third member of a two-buffer swap chain. */
@@ -130,6 +162,39 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
     BOOL busy = s->count == 2 ? !!(pending & matches) : !!pending;
     vgpuAv1TraceEnd(start, image ? 45 : 46, busy, index, d->Format, d->Width, d->Height);
     return image;
+}
+
+/* Keep one unregistered successor for each of two distinct descriptors.
+ * The caller chooses between priming on allocation and after registration.
+ * Do not wait on a preparation during a miss. Pending/ready exact matches always suppress new
+ * work. Never hand out an allocation which has been registered with WDDM. */
+static void spare_prime(struct window_spare *s, const D3D11_TEXTURE2D_DESC *d)
+{
+    if (!s || !s->dual) return;
+    ID3D11Texture2D *old = NULL;
+    AcquireSRWLockExclusive(&s->lock);
+    unsigned pending = 0, ready = 0, matches = 0;
+    for (unsigned i = 0; i < s->count; ++i) {
+        struct spare_slot *c = &s->slot[i];
+        if (c->pending) pending |= 1u << i;
+        if (c->ready) ready |= 1u << i;
+        if (!memcmp(&c->desc, d, sizeof(*d))) matches |= 1u << i;
+    }
+    if (!(matches & (pending | ready))) {
+        evq_pair_plan p = evq_pair_choose(matches, pending, ready, s->next);
+        if (p.op == EVQ_PAIR_PREPARE) {
+            struct spare_slot *c = &s->slot[p.slot];
+            old = c->ready;
+            c->ready = NULL;
+            c->layout = (struct evq_window_layout){0};
+            c->desc = *d;
+            c->pending = TRUE;
+            s->next = p.slot ^ 1u;
+            SubmitThreadpoolWork(c->work);
+        }
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    if (old) ID3D11Texture2D_Release(old);
 }
 
 /* Preserve the original one-slot experiment for comparison. */

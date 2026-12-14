@@ -45,6 +45,15 @@ class HostTests(unittest.TestCase):
         self.args.hv_time = True
         argv = cli.launch_command(self.args)
         self.assertEqual(argv[argv.index("-cpu") + 1], "host,hv-time")
+
+    def test_synthetic_timer_dependencies(self):
+        self.args.hv_stimer = True
+        for reference_clock in (False, True):
+            self.args.hv_time = reference_clock
+            argv = cli.launch_command(self.args)
+            self.assertEqual(argv.count("-cpu"), 1)
+            self.assertEqual(argv[argv.index("-cpu") + 1],
+                             "host,hv-time,hv-vpindex,hv-synic,hv-stimer")
         self.assertEqual(argv.count("-cpu"), 1)
 
     def test_shader_cache_dry_run_and_runtime(self):

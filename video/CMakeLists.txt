@@ -42,7 +42,12 @@ if(BUILD_TESTING)
         target_link_libraries(video_window_pair PRIVATE d3d11 dxgi dxguid dwmapi gdi32)
         add_executable(video_window_route EXCLUDE_FROM_ALL tools/window_route_win32.c)
         target_link_libraries(video_window_route PRIVATE advapi32 tdh)
+        add_executable(video_window_clock tools/window_clock_win32.c)
+        target_link_libraries(video_window_clock PRIVATE advapi32)
         add_executable(video_window_spare tests/window_spare_win32.c)
+        add_executable(video_window_flush tests/window_flush_win32.c)
+        add_test(NAME video_window_flush COMMAND video_window_flush)
+        set_tests_properties(video_window_flush PROPERTIES TIMEOUT 20)
         add_executable(video_window_slot tests/window_slot_win32.c)
         add_test(NAME video_window_slot COMMAND video_window_slot)
         set_tests_properties(video_window_slot PROPERTIES TIMEOUT 20)
@@ -66,6 +71,8 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_venus_copy_clock.py")
         add_test(NAME video_window_timing COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_timing.py")
+        add_test(NAME video_window_clock_analysis COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_clock.py")
         add_test(NAME video_window_producer COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_window_producer.py")
         add_test(NAME video_window_pool_trace COMMAND Python3::Interpreter -B

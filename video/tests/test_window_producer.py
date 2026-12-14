@@ -41,6 +41,22 @@ class Producer(unittest.TestCase):
             self.assertIsNone(row['notify'])
             self.assertLess(row['complete'], row['returned'])
 
+    def test_flush_notification_is_bound_to_the_live_slot(self):
+        records = trace(0)
+        notice = dict(records[-1], kind=133, info=1)
+        self.assertTrue(collect(records+[notice])[0]['flush_event'])
+        self.assertFalse(collect(records)[0]['flush_event'])
+        for change in [dict(thread=7), dict(start=11), dict(end=14), dict(info=0),
+                       dict(aux=0), dict(seq=2), dict(view=2), dict(session=5)]:
+            with self.assertRaises(ValueError):
+                collect(records+[dict(notice, **change)])
+        with self.assertRaises(ValueError):
+            collect(records+[notice, notice])
+        with self.assertRaises(ValueError):
+            collect(trace(2)+[notice])
+        with self.assertRaises(ValueError):
+            collect(trace(1)+[notice])
+
     def test_no_partial_coverage_without_rectangles(self):
         events = trace()
         events[1]['info'] = 1
