@@ -82,6 +82,8 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_venus_placement.py")
         add_test(NAME video_edge_selection COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_selection.py")
+        add_test(NAME video_edge_deadlines COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_deadlines.py")
         add_test(NAME video_edge_producer COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_producer.py")
         add_test(NAME video_edge_startup COMMAND Python3::Interpreter -B

@@ -60,3 +60,9 @@ CC=gcc-12 CXX=g++-12 bash "$p/build.sh" "$work" linux
 ```
 
 此对照可以验证协议和逐帧输出，未经过 Windows 的 D3D11、VideoProcessor、浏览器和桌面合成。宿主 `VIDEO-EVIDENCE` 计数只在最初若干次和 2 的幂次打印。已观察的最大值是下界，不能当作输出帧数。
+
+## Host burst experiment
+
+在宿主渲染进程启动前设置 `EVQ_VKR_BURST=1` 才启用。变量应传入真正加载此版本 virglrenderer 的进程，包含独立的 virgl_render_server。默认未设置，其他值沿用原策略。每个命令环在线程启动时读取一次。仅在连续提交后的短窗口额外调用 thrd_yield，保留原有空闲通知、同步、超时和错误检查。每一毫秒的计时段最多两个额外窗口，每次上限 80 微秒或 256 次。窗口从上次处理命令结束算起，预算不跨过空闲状态。可能增加宿主 CPU 时间，启用前应比较同工作负载下的等待、丢帧和 CPU 开销。撤销变量并重启本次渲染进程即可恢复。
+
+在源码校验通过后，执行 `python3 patches/venus_video/test_burst.py "$work"` 验证生产补丁中的策略函数和边界。仍须真实构建并跑端到端回归。

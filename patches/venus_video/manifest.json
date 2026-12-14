@@ -30,7 +30,8 @@
       "src/venus/vkr_renderer.c": "b3a2aff2cdd10173b1d23e8727086dfcfeeead23e8eaea2c37c369de9552adf7",
       "src/venus/vkr_video.c": "560b27c56d55a1811803e3c2a1a9a43876988aff70475fcd93cd58c13770f400",
       "src/venus/vkr_video.h": "6383c40aaa363b4a462a3f06a3fa35164aab32f62f2cde935c0576b26a8fd968",
-      "src/venus/vkr_video_scrub.h": "791941672db3f677d02fcf2e97092df11db62b100ca6fcceedf3c2737ea7f7ba"
+      "src/venus/vkr_video_scrub.h": "791941672db3f677d02fcf2e97092df11db62b100ca6fcceedf3c2737ea7f7ba",
+      "src/venus/vkr_ring.c": "44471e8d0921521686b258158cf7cd252ebaa67df761de580d4e784461e6184c"
     }
   },
   "proto": {

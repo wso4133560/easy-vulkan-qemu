@@ -1687,3 +1687,103 @@
              break;
           case VK_STRUCTURE_TYPE_QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR:
              ((VkQueueFamilyQueryResultStatusPropertiesKHR *)pnext)
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -6,6 +6,8 @@
+ #include "vkr_ring.h"
+
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/resource.h>
+ #include <time.h>
+
+@@ -245,6 +247,41 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
+    return true;
+ }
+
++/* Optional latency experiment for synchronous graphics submissions.
++ * A reply often causes the producer to enqueue the next command right
++ * away. Extend the short yield phase only for a train of submissions.
++ * Do not change the protocol's idle transition, seqno or notification. */
++struct vkr_burst {
++   uint64_t epoch;
++   uint64_t until;
++   unsigned credits;
++   unsigned yields;
++};
++
++static void
++vkr_burst_submit(struct vkr_burst *b, uint64_t now)
++{
++   b->until = 0;
++   b->yields = 0;
++   if (!now || now < b->epoch || !b->epoch || now - b->epoch >= 1000000) {
++      b->epoch = now;
++      b->credits = 2;
++   } else if (b->credits) {
++      --b->credits;
++      b->until = now + 80000;
++   }
++}
++
++static bool
++vkr_burst_yield(struct vkr_burst *b, uint64_t now)
++{
++   /* Stop even with a failed or non-progressing clock. */
++   if (!now || now < b->epoch || now >= b->until || b->yields >= 256)
++      return false;
++   ++b->yields;
++   return true;
++}
++
+ static int
+ vkr_ring_thread(void *arg)
+ {
+@@ -264,12 +301,16 @@ vkr_ring_thread(void *arg)
+ #endif
+    }
+
++   const char *policy = getenv("EVQ_VKR_BURST");
++   const bool burst_enabled = policy && !strcmp(policy, "1");
++   struct vkr_burst burst = { 0 };
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;
+    int ret = 0;
+    while (ring->started) {
+       bool wait = false;
+-      if (vkr_ring_now() >= last_submit + ring->idle_timeout) {
++      const uint64_t now = vkr_ring_now();
++      if (now >= last_submit + ring->idle_timeout) {
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          wait = ring->buffer.cur == vkr_ring_load_tail(ring);
+@@ -294,6 +335,8 @@ vkr_ring_thread(void *arg)
+
+          if (!ring->started)
+             break;
++         if (burst_enabled)
++            burst = (struct vkr_burst){ 0 };
+
+          last_submit = vkr_ring_now();
+          relax_iter = 0;
+@@ -317,6 +360,8 @@ vkr_ring_thread(void *arg)
+          }
+
+          last_submit = vkr_ring_now();
++         if (burst_enabled)
++            vkr_burst_submit(&burst, last_submit);
+          relax_iter = 0;
+       } else {
+          /* Get the active wait_ring seqno first to ensure ordering. */
+@@ -336,5 +381,9 @@ vkr_ring_thread(void *arg)
+          }
+
+-         vkr_ring_relax(&relax_iter);
++         if (burst_enabled && !wait && relax_iter >= 15 &&
++             vkr_burst_yield(&burst, now))
++            thrd_yield();
++         else
++            vkr_ring_relax(&relax_iter);
+       }
+    }

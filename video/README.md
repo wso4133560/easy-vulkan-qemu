@@ -293,3 +293,9 @@ python3 -B video/tests/test_window_receipts.py
 创建视图时的锁只保护调度与关闭。首次绑定和最后一个引用释放时先关闭调度，取消未运行的工作，等待已经开始的工作。失败或取消时原来的延迟创建仍有效。注册成功的纹理不放回预建槽。两项都不依赖进程名、样片或桌面尺寸。创建了平面视图但不绑定的应用可能产生额外分配，驱动内部开销不计入上述逻辑上限。
 
 诊断命令为 `python tools/edge_producer.py trace.json page.json driver.avt [--route route.csv]`。浏览器跟踪可先由 `edge_selection.py --numeric` 导出仅含时序的文件。工具同时核对首播与复播，记录同一播放、进程和线程上的连续三次选帧。每段的成本为区间并集，独立列不应相加。事件 36 的 session 为 0、1、2 时分别代表首次绑定、读取器创建、视图触发。lead_us 表示首次绑定开始时间减去分配结束时间，正值表示提前完成。未观察到分配时不推断命中。正式计时应关闭跟踪和抓图。
+
+### Viz deadlines and the media clock
+
+使用 `python3 -B video/tools/edge_deadlines.py trace.json page.json [driver.avt] --numeric timing.json` 处理带有浏览器和页面时钟锚点的独立诊断。重放时用 timing.json 替换 trace.json。工具不需要附加到浏览器进程。适用范围为 25 fps、1 倍速、每遍 6 秒的现有测试页。跟踪需要 media、viz、gpu、toplevel 和 blink.user_timing 事件，正式播放计时单独关闭跟踪。
+
+`ack_us` 是 Viz 发出交换到收到回执的时间，包含排队及多项工作。`no_begin` 统计其中没有直接发出 BeginFrame 的垂直同步任务。`dispatch_us` 是同帧 Viz 事件至视频线程 BeginFrame 调用的间隔。`estimate.next_drift_us` 估算期限起点离下一顺序帧的显示区间有多远。`overlap_us` 列出从下一顺序帧开始四帧各自与目标窗口的交集。没有唯一帧时钟匹配、缺少媒体时间插值或实际速度偏离过大时保留空值。结果不代表 DWM 扫描时刻或浏览器内部日志。

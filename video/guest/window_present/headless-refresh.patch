@@ -1,0 +1,50 @@
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -300,6 +300,37 @@
+     migrate_del_blocker(&g->migration_blocker);
+ }
+
++/* A headless test console has no frontend to supply the output refresh
++ * rate. Use the same request state as a real frontend, in millihertz.
++ * A subsequent UI_INFO update still takes precedence. The guest must
++ * re-read the EDID, for example by restarting the display adapter. */
++static char *virtio_gpu_lab_get_refresh(Object *obj, Error **errp)
++{
++    VirtIOGPUBase *g = VIRTIO_GPU_BASE(obj);
++    return g_strdup_printf("%u", g->req_state[0].refresh_rate);
++}
++
++static void virtio_gpu_lab_set_refresh(Object *obj, const char *value,
++                                       Error **errp)
++{
++    VirtIOGPUBase *g = VIRTIO_GPU_BASE(obj);
++    uint32_t rate;
++
++    if (!strcmp(value, "0")) {
++        rate = 0;
++    } else if (!strcmp(value, "50000")) {
++        rate = 50000;
++    } else if (!strcmp(value, "60000")) {
++        rate = 60000;
++    } else if (!strcmp(value, "75000")) {
++        rate = 75000;
++    } else {
++        error_setg(errp, "Expected 0, 50000, 60000 or 75000 millihertz");
++        return;
++    }
++    g->req_state[0].refresh_rate = rate;
++}
++
+ static void
+ virtio_gpu_base_class_init(ObjectClass *klass, const void *data)
+ {
+@@ -307,6 +338,10 @@
+     VirtioDeviceClass *vdc = VIRTIO_DEVICE_CLASS(klass);
+
++    object_class_property_add_str(klass, "x-lab-headless-refresh-millihz",
++                                  virtio_gpu_lab_get_refresh,
++                                  virtio_gpu_lab_set_refresh);
++
+     vdc->unrealize = virtio_gpu_base_device_unrealize;
+     vdc->get_features = virtio_gpu_base_get_features;
+     vdc->set_features = virtio_gpu_base_set_features;

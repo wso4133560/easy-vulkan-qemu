@@ -67,3 +67,16 @@ Windows MinGW 构建目标 video_window_pair 和 video_window_route 由测试人
 独立的 video_window_route 从管理员终端接受一个不存在的 CSV 输出路径，打开 62 秒临时图形 ETW 会话。启动测试前等待 EVQ_ROUTE_READY，结束后检查退出状态和丢失计数。它只输出选定的 DxgKrnl、DXGI 事件的编号、时间、进程、线程与路径分类字段。使用原始 QPC 时间匹配相同进程与线程中事件 92 开始到 105 开始的回调范围。分类参考 [PresentMon 的 Blit 处理](https://github.com/GameTechDev/PresentMon/blob/main/PresentData/PresentMonTraceConsumer.cpp) 和 [Microsoft 的 DXGI 呈现流程](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/dxgi-presentation-path)。存在 Blit 事件仍不能确定最后一次读像素的时间。上述诊断均不得并入丢帧统计。
 
 回调区间内恰有一个 Present 及一个 PresentHistory 或 PresentHistoryDetailed 事件时，按 [D3DKMT_PRESENT_MODEL](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_d3dkmt_present_model) 解读 Model。2 表示重定向翻转，3 表示重定向 Blt，7 表示重定向合成。历史令牌与物理翻转事件分别统计。缺少可归属的事件时保留未分类状态。
+
+## Headless refresh control
+
+`headless-refresh.patch` 保存已有隔离机使用的 QEMU 测试模块改动，只在需要复现刷新节奏实验时，在独立 QEMU 源码副本中使用。它不参与 Windows 驱动包构建，不更改默认刷新率。请使用同一版本和构建配置重新生成显示模块，勿将不同版本的模块混装。
+
+实验机的 QEMU 11.1.4 工作树中，`hw/display/virtio-gpu-base.c` 输入 SHA-256 为 `3e473f8e28da6a9fdd63e0d2fa823456e81a6cceb2a0141082c81e20e4719949`。在该副本根目录以 `patch -p1 --fuzz=0 < "$patch"` 应用后应为 `174456c6ce817f571af003eeb6cc1b5d88250ca50608998cbf021826609d6dcf`。重新生成的模块在启动无头测试机时支持以下选项，每次只选一个。
+
+| QEMU 参数 | 用途 |
+| --- | --- |
+| `-global virtio-gpu-gl-device.x-lab-headless-refresh-millihz=75000` | 75 Hz 对照 |
+| `-global virtio-gpu-gl-device.x-lab-headless-refresh-millihz=60000` | 60 Hz 对照 |
+
+选项只设置第一输出的初始刷新率请求。前端的后续显示更新可以覆盖它。重新启动测试客体，在 Windows 中检查实际分辨率、刷新率和 PhaseLockedVSync 状态，在诊断跟踪中另行核对实际 BeginFrame 周期。改变显示频率可能影响桌面和游戏，不应根据单一视频的丢帧率全局切换。

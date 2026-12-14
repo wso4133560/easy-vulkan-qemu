@@ -373,3 +373,26 @@
 
 - **WHEN** 观察到连续两帧没有入选
 - **THEN** 验收 SHALL 记录解码提前量、选帧时间和相邻两次间隔，禁止跨进程、线程或播放拼接。正式丢帧率 MUST 取自独立关闭插桩的播放
+
+### Requirement: Link Viz acknowledgements to actual frame choices
+
+工具 SHALL 仅使用同一次播放中可验证的发送、回执及帧时钟关系，区分回执前的等待与恢复发帧后的分派延迟。
+
+#### Scenario: GPU busy while vertical sync continues
+
+- **WHEN** Viz 记录待完成交换已达到上限，垂直同步任务仍然运行
+- **THEN** 工具 MUST 统计未包含新 BeginFrame 的任务，按唯一标识匹配交换并按期限匹配选帧。重复、缺失或跨线程错误的记录不可用于确认直接关联
+
+#### Scenario: A candidate frame may already be late
+
+- **WHEN** 由网页时钟推算选帧目标时刻
+- **THEN** 工具 SHALL 拒绝跨暂停、跳转或无有效相邻采样的估计。验收 MUST 单列正常帧、反例及未能校准的事件
+
+### Requirement: Bound host ring latency experiments
+
+宿主 SHALL 默认使用原有等待策略。短等待实验不得改变命令顺序、信号条件或空闲通知。
+
+#### Scenario: Bursty producer becomes idle
+
+- **WHEN** 生产者短暂连续提交后停止工作
+- **THEN** 实验策略 MUST 同时限制延长期限和重试次数，空闲后清除状态。验收 SHALL 同时检查输出、播放质量和 CPU 成本
