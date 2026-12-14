@@ -150,6 +150,17 @@ class Timeline(unittest.TestCase):
             vt.align({"frames": []}, ev)
 
 
+    def test_view_preparation_is_separate_from_reader_preparation(self):
+        rows = vt.events(capture([
+            (16,70,36,7,4,0,0,10,14,0),
+            (75,90,36,7,8,2,0,11,14,0),
+            (1000010,1000011,36,7,4,2,0,12,14,0),
+        ]))
+        result = vt.startup(dict(playMs=0, anchors=[[0,1,0]]), rows)
+        self.assertEqual(result["early_plane_arrays"], 0)
+        self.assertEqual(result["view_plane_arrays"], 1)
+        self.assertEqual(result["plane_allocate_us"], 69)
+
     def test_vp_prepare_phase_and_actual_cost(self):
         # The device call occurs before decoder trace activation. Its cost
         # lives in aux, not the interval used to report it at decoder open.

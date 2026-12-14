@@ -389,6 +389,7 @@ def startup(run, rows):
     result["window_costs"] = backbuffer_cost(selection, rows)
     result["handoff"] = handoff_cost(selection, rows, lo, hi)
     result["early_plane_arrays"] = sum(r["session"] == 1 for r in alloc)
+    result["view_plane_arrays"] = sum(r["session"] == 2 for r in alloc)
     result["pipeline_hints"] = [
         dict(phase=r["seq"], status=r["info"], cpu_us=r["aux"], session=r["session"])
         for r in selection if r["stage"] == "vp-prepare"]
