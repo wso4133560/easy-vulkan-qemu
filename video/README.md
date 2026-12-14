@@ -280,3 +280,16 @@ python3 -B video/tests/test_window_receipts.py
 诊断时启用 `EVQ_AV1_TRACE=1`，使用 `python tools/window_producer.py trace.avt route.csv --csv chain.csv`。省略 ETW 文件时只检查驱动代次和完成顺序。124 记录排入生产信号，125 区分 CPU 同步、排队等待及已就绪，126 记录观察到完成的时刻，127 记录 WDDM 通知调用区间，128 记录回调区间，130 记录回退或失败，131 和 132 记录更新范围、脏矩形数和冲突数。126 不是 GPU 硬件时间戳。禁止将没有表面标识的 Composition 记录绑定到时间最近的 DWM 事件。
 
 `video_window_visual flip --stress` 和 `video_window_visual surface --stress` 使用两个窗口、连续的半幅更新、交换链调整或合成表面替换检查最终像素。常规模式另外检查未更新窗口、连续采样和早期读数。正式播放计时必须关闭跟踪和截图暂停。
+
+### First plane bind and window bursts
+
+12609 新增两个进程级实验选项，默认关闭。复现前关闭已打开的测试进程，在新进程的环境中分别设置下表选项。取消变量并重新启动进程即可恢复。普通视频配置和工作台不会自动启用。
+
+| 设置 | 条件和行为 |
+|---|---|
+| `EVQ_AV1_EARLY_PLANES=view` | 仅用于 Venus queued、packed 及支持多线程的设备。首次创建有效平面视图时提交一次后台分配。只创建空白 NV12 采样数组，不提前读解码数据，也不操作立即上下文。沿用每个读取器 24 MiB 的逻辑载荷上限。 |
+| `EVQ_WINDOW_REFILL=1` | 仅用于 `EVQ_WINDOW_BLT=gpu-sync` 或 `gpu-wait`。在共享窗口纹理注册成功后异步准备同描述的新纹理。每设备至多保留一张，逻辑载荷上限 8 MiB。只在完整描述一致且准备完毕时使用，未命中仍按原流程创建。 |
+
+创建视图时的锁只保护调度与关闭。首次绑定和最后一个引用释放时先关闭调度，取消未运行的工作，等待已经开始的工作。失败或取消时原来的延迟创建仍有效。注册成功的纹理不放回预建槽。两项都不依赖进程名、样片或桌面尺寸。创建了平面视图但不绑定的应用可能产生额外分配，驱动内部开销不计入上述逻辑上限。
+
+诊断命令为 `python tools/edge_producer.py trace.json page.json driver.avt [--route route.csv]`。浏览器跟踪可先由 `edge_selection.py --numeric` 导出仅含时序的文件。工具同时核对首播与复播，记录同一播放、进程和线程上的连续三次选帧。每段的成本为区间并集，独立列不应相加。事件 36 的 session 为 0、1、2 时分别代表首次绑定、读取器创建、视图触发。lead_us 表示首次绑定开始时间减去分配结束时间，正值表示提前完成。未观察到分配时不推断命中。正式计时应关闭跟踪和抓图。

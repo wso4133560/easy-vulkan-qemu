@@ -52,6 +52,10 @@ if(BUILD_TESTING)
     # The offline audit must not make Python a requirement for the core.
     find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        if(WIN32 AND MINGW AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            add_test(NAME video_plane_worker COMMAND Python3::Interpreter -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plane_worker_win32.py" "${CMAKE_C_COMPILER}")
+        endif()
         add_test(NAME video_presentation COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/presentation.py")
         add_test(NAME video_venus_timeline COMMAND Python3::Interpreter -B

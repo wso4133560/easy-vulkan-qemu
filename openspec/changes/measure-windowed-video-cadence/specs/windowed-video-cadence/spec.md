@@ -354,3 +354,22 @@
 
 - **WHEN** 评估共享源交付和异步等待的收益
 - **THEN** 验收 SHALL 分离图像诊断和性能测试，使用同驱动三条路径、平衡顺序、独立进程首播及同页复播。必须报告各轮数据、样本量与解码活动，不以回调缩短代替丢帧改善
+
+### Requirement: Prepare first-use resources without reusing published pixels
+
+实验路径 SHALL 分别控制解码平面与窗口纹理的后台准备，禁用时保留原先的创建和呈现路径。
+
+#### Scenario: More than one view is created for a decoder output
+
+- **WHEN** 在支持多线程的设备上为同一有效读取器并发创建多个采样视图
+- **THEN** 系统 MUST 至多提交一次后台数组创建，首次绑定和最后释放必须先回收工作，无法提前准备时仍能按需创建
+
+#### Scenario: A window extent changes during presentation
+
+- **WHEN** 新的共享资源请求到达时已有候选、候选仍在生成或描述发生改变
+- **THEN** 系统 SHALL 仅使用完整描述匹配的未发布纹理，不等待尚未完成的候选。禁止复用已交付给系统的图像
+
+#### Scenario: Delayed selection precedes a skip
+
+- **WHEN** 观察到连续两帧没有入选
+- **THEN** 验收 SHALL 记录解码提前量、选帧时间和相邻两次间隔，禁止跨进程、线程或播放拼接。正式丢帧率 MUST 取自独立关闭插桩的播放

@@ -9,6 +9,9 @@
 enum window_path { WINDOW_ORIGINAL, WINDOW_WORKER, WINDOW_REUSE, WINDOW_INLINE, WINDOW_RESERVE, WINDOW_ADAPTIVE,
                    WINDOW_DIRECT, WINDOW_SUBMIT, WINDOW_SPARE, WINDOW_PAIR, WINDOW_FENCE, WINDOW_PAIR_FENCE, WINDOW_HINT, WINDOW_BUFFER, WINDOW_ASYNC, WINDOW_DELAY, WINDOW_QUEUE, WINDOW_QUEUE_DELAY, WINDOW_POOL, WINDOW_POOL_QUEUE, WINDOW_POOL_DELAY, WINDOW_GPU_SYNC, WINDOW_GPU_WAIT };
 
+/* Independent of the producer fence choice. The existing one-slot
+ * spare contains a fresh image, never a previously presented allocation. */
+static BOOL window_refill;
 static BOOL CALLBACK window_choose(PINIT_ONCE once, PVOID param, PVOID *unused)
 {
    (void)once;
@@ -39,6 +42,9 @@ static BOOL CALLBACK window_choose(PINIT_ONCE once, PVOID param, PVOID *unused)
       if (!wcscmp(value, L"fence")) *mode = WINDOW_FENCE;
       if (!wcscmp(value, L"pair-fence")) *mode = WINDOW_PAIR_FENCE;
       if (!wcscmp(value, L"inline")) *mode = WINDOW_INLINE;
+      if ((*mode == WINDOW_GPU_SYNC || *mode == WINDOW_GPU_WAIT) &&
+          GetEnvironmentVariableW(L"EVQ_WINDOW_REFILL", value, ARRAYSIZE(value)) == 1)
+          window_refill = value[0] == L'1';
    }
    return TRUE;
 }
@@ -69,7 +75,8 @@ BOOL vgpuWindowPairEnabled(void)
 
 BOOL vgpuWindowSpareEnabled(void)
 {
-   return window_mode() == WINDOW_SPARE || vgpuWindowPairEnabled();
+   enum window_path mode = window_mode();
+   return mode == WINDOW_SPARE || window_refill || vgpuWindowPairEnabled();
 }
 
 struct window_cache {

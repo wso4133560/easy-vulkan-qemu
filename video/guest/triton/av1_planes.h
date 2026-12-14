@@ -24,11 +24,18 @@ typedef struct av1_reader {
     ID3D11Texture2D *array;
     UINT layers, width, height, id;
     BOOL packed;
+    /* Optional one-shot work, owned by this reader. Only view creation
+     * races the first bind. GPU content, views and the immediate context
+     * remain exclusive to the submitting thread. */
+    SRWLOCK prepare_lock;
+    PTP_WORK prepare_work;
+    ID3D11Device *prepare_device;
+    BOOL prepare_enabled, prepare_submitted;
     av1_layer layers_info[];
 } av1_reader;
 
 static HRESULT plane_allocate(ID3D11Device *device, av1_reader *reader, BOOL multi,
-                              ID3D11Texture2D **image, UINT first, BOOL early)
+                              ID3D11Texture2D **image, UINT first, UINT early)
 {
     const D3D11_TEXTURE2D_DESC td = {
         .Width = reader->width, .Height = reader->height, .MipLevels = 1,
@@ -39,6 +46,45 @@ static HRESULT plane_allocate(ID3D11Device *device, av1_reader *reader, BOOL mul
     HRESULT hr = ID3D11Device_CreateTexture2D(device, &td, NULL, image);
     if (SUCCEEDED(hr)) vgpuAv1TraceEnd(start, 36, early, 0, reader->id, td.ArraySize, first);
     return hr;
+}
+
+static void CALLBACK prepare_plane_array(PTP_CALLBACK_INSTANCE instance, PVOID data, PTP_WORK work)
+{
+    (void)instance;
+    (void)work;
+    av1_reader *reader = data;
+    ID3D11Texture2D *image = NULL;
+    if (SUCCEEDED(plane_allocate(reader->prepare_device, reader, TRUE, &image, 0, 2)))
+        reader->array = image;
+}
+
+/* Descriptor creation may be concurrent. Submit once after a valid plane
+ * view exists. A VP-only reader with no such views never allocates an image. */
+static void plane_schedule(av1_reader *reader)
+{
+    AcquireSRWLockExclusive(&reader->prepare_lock);
+    if (reader->prepare_work && !reader->prepare_submitted) {
+        reader->prepare_submitted = TRUE;
+        SubmitThreadpoolWork(reader->prepare_work);
+    }
+    ReleaseSRWLockExclusive(&reader->prepare_lock);
+}
+
+/* The immediate context serializes first use. Close scheduling before
+ * joining, then consume the result or use the existing synchronous path.
+ * Cancel work that has not started. Never allocate two arrays in parallel. */
+static void plane_finish(av1_reader *reader)
+{
+    AcquireSRWLockExclusive(&reader->prepare_lock);
+    PTP_WORK work = reader->prepare_work;
+    reader->prepare_work = NULL;
+    ReleaseSRWLockExclusive(&reader->prepare_lock);
+    if (work) {
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+        ID3D11Device_Release(reader->prepare_device);
+        reader->prepare_device = NULL;
+    }
 }
 
 void *vgpuAv1ReaderCreate(PTRITON_RESOURCE r)
@@ -61,6 +107,7 @@ void *vgpuAv1ReaderCreate(PTRITON_RESOURCE r)
     av1_reader *reader = calloc(1, sizeof(*reader) + r->ArraySize * sizeof(av1_layer));
     if (reader) {
         reader->refs = 1;
+        InitializeSRWLock(&reader->prepare_lock);
         reader->source = r->pResource;
         ID3D11Resource_AddRef(reader->source);
         reader->width = ci.extent.width;
@@ -73,9 +120,21 @@ void *vgpuAv1ReaderCreate(PTRITON_RESOURCE r)
                          evq_pack_planes(reader->width, reader->height, reader->layers);
         /* Same bounded allocation as the first bind. Do not touch decoder
          * contents or any immediate context while constructing the reader. */
-        if (reader->packed && queue_ready &&
-            GetEnvironmentVariableW(L"EVQ_AV1_EARLY_PLANES", policy, ARRAYSIZE(policy)) == 1 &&
-            policy[0] == L'1') {
+        n = GetEnvironmentVariableW(L"EVQ_AV1_EARLY_PLANES", policy, ARRAYSIZE(policy));
+        if (reader->packed && queue_ready && n && n < ARRAYSIZE(policy) &&
+            !wcscmp(policy, L"view")) {
+            ID3D11Device *device = NULL;
+            ID3D11Resource_GetDevice(reader->source, &device);
+            if (device) {
+                if (!(ID3D11Device_GetCreationFlags(device) & D3D11_CREATE_DEVICE_SINGLETHREADED))
+                    reader->prepare_work = CreateThreadpoolWork(prepare_plane_array, reader, NULL);
+                if (reader->prepare_work) {
+                    reader->prepare_enabled = TRUE;
+                    reader->prepare_device = device;
+                }
+                else ID3D11Device_Release(device);
+            }
+        } else if (reader->packed && queue_ready && n == 1 && policy[0] == L'1') {
             ID3D11Device *device = NULL;
             ID3D11Resource_GetDevice(reader->source, &device);
             if (device) {
@@ -93,6 +152,7 @@ void vgpuAv1ReaderRelease(void *ptr)
 {
     av1_reader *reader = ptr;
     if (!reader || InterlockedDecrement(&reader->refs)) return;
+    if (reader->prepare_device) plane_finish(reader);
     if (reader->array) ID3D11Texture2D_Release(reader->array);
     for (UINT i = 0; i < reader->layers; ++i) {
         ID3D11Texture2D *image = reader->layers_info[i].single;
@@ -122,6 +182,7 @@ BOOL vgpuAv1PlaneDesc(PTRITON_SRVIEW view, const D3D11_SHADER_RESOURCE_VIEW_DESC
     view->Desc1.Texture2DArray.MipLevels = 1;
     if (range->ArraySize == UINT_MAX)
         view->Desc1.Texture2DArray.ArraySize = reader->layers - range->FirstArraySlice;
+    if (reader->prepare_enabled) plane_schedule(reader);
     vgpuAv1TraceEnd(start, 33, 0, 0, reader->id, desc->Format, range->FirstArraySlice);
     return TRUE;
 }
@@ -194,6 +255,7 @@ static void plane_written(VGPU_AV1_VIEW *v, ID3D11DeviceContext4 *ctx)
 
 static HRESULT plane_materialize(PTRITON_DEVICE dev, av1_reader *reader, PTRITON_SRVIEW view)
 {
+    if (reader->prepare_device) plane_finish(reader);
     D3D11_SHADER_RESOURCE_VIEW_DESC1 desc = view->Desc1;
     D3D11_TEX2D_ARRAY_SRV1 *range = &desc.Texture2DArray;
     BOOL multi = reader->packed || range->ArraySize > 1;
