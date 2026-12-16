@@ -2,6 +2,7 @@
  * No worker touches a decoder layer, immediate context or KMD callback.
  * After a hit the texture belongs exclusively to the new DDI resource. */
 #include "window_blt.h"
+#include "window_prepare.h"
 #include "window_layout.h"
 BOOL vgpuWindowDeferEnabled(void);
 BOOL vgpuWindowLayoutEnabled(void);
@@ -25,9 +26,55 @@ struct window_spare {
     unsigned count, next;
     BOOL hint, dual, defer, prefetch;
     LONG probes, submitted;
+    evq_prepare_size extent;
+    ULONGLONG first_hint;
+    BOOL expired;
     D3D11_TEXTURE2D_DESC outer;
     struct spare_slot slot[2];
 };
+
+/* An opt-in on the existing GPU path. Do not stack speculative policies. */
+static BOOL CALLBACK spare_configure(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+    (void)once;
+    (void)context;
+    char size[16], mode[16], recycle[4];
+    DWORD n = GetEnvironmentVariableA("EVQ_WINDOW_PREPARE", size, sizeof(size));
+    if (!n || n >= sizeof(size)) return TRUE;
+    n = GetEnvironmentVariableA("EVQ_WINDOW_BLT", mode, sizeof(mode));
+    if (!n || n >= sizeof(mode) || strcmp(mode, "gpu-sync")) return TRUE;
+    n = GetEnvironmentVariableA("EVQ_WINDOW_RECYCLE", recycle, sizeof(recycle));
+    if (n && (n >= sizeof(recycle) || strcmp(recycle, "0"))) return TRUE;
+    evq_prepare_extent(size, (evq_prepare_size *)param);
+    return TRUE;
+}
+
+static const evq_prepare_size *spare_extent(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static evq_prepare_size size;
+    return InitOnceExecuteOnce(&once, spare_configure, &size, NULL) && size.width ? &size : NULL;
+}
+
+/* The callback never mutates the DDI resource or touches its immediate
+ * context. Invalidate abandoned predictions on access, even if a texture
+ * is still in flight. Release COM objects outside the pool lock. */
+static void spare_expire(struct window_spare *s)
+{
+    ID3D11Texture2D *retired[2] = {NULL, NULL};
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->submitted && !s->expired && evq_prepare_expired(s->first_hint, GetTickCount64())) {
+        s->expired = TRUE;
+        for (unsigned i = 0; i < 2; ++i) {
+            retired[i] = s->slot[i].ready;
+            s->slot[i].ready = NULL;
+        }
+        InterlockedExchange(&s->probes, 12);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    for (unsigned i = 0; i < 2; ++i)
+        if (retired[i]) ID3D11Texture2D_Release(retired[i]);
+}
 
 static void CALLBACK spare_prepare(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP_WORK work)
 {
@@ -52,10 +99,14 @@ static void CALLBACK spare_prepare(PTP_CALLBACK_INSTANCE instance, PVOID arg, PT
         }
     }
     AcquireSRWLockExclusive(&s->lock);
-    c->ready = SUCCEEDED(hr) ? image : NULL;
+    if (SUCCEEDED(hr) && !s->expired) {
+        c->ready = image;
+        image = NULL;
+    }
     c->layout = layout;
     c->pending = FALSE;
     ReleaseSRWLockExclusive(&s->lock);
+    if (image) ID3D11Texture2D_Release(image);
 }
 
 static void spare_destroy(struct window_spare *s)
@@ -74,7 +125,9 @@ static void spare_destroy(struct window_spare *s)
 
 static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_DESC *d)
 {
-    if (!vgpuWindowSpareEnabled() || !evq_spare_size(d->Width, d->Height) ||
+    BOOL existing_policy = vgpuWindowSpareEnabled();
+    const evq_prepare_size *extent = existing_policy ? NULL : spare_extent();
+    if ((!existing_policy && !extent) || !evq_spare_size(d->Width, d->Height) ||
         d->MipLevels != 1 || d->ArraySize != 1 || d->SampleDesc.Count != 1 ||
         d->SampleDesc.Quality || d->Usage != D3D11_USAGE_DEFAULT || d->CPUAccessFlags ||
         d->MiscFlags != D3D11_RESOURCE_MISC_SHARED ||
@@ -87,11 +140,12 @@ static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_
     if (!s) return NULL;
     InitializeSRWLock(&s->lock);
     s->device = dev->pDev1;
-    s->hint = vgpuWindowHintEnabled();
+    if (extent) s->extent = *extent;
+    s->hint = extent || vgpuWindowHintEnabled();
     s->dual = vgpuWindowDualEnabled();
     s->defer = s->dual && vgpuWindowDeferEnabled();
     s->prefetch = s->defer && vgpuWindowLayoutEnabled();
-    s->count = (s->dual || vgpuWindowPairEnabled()) ? 2 : 1;
+    s->count = (extent || s->dual || vgpuWindowPairEnabled()) ? 2 : 1;
     for (unsigned i=0; i<s->count; ++i) {
         s->slot[i].owner = s;
         s->slot[i].work = CreateThreadpoolWork(spare_prepare, &s->slot[i], NULL);
@@ -114,6 +168,7 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
     ID3D11Texture2D *image = NULL, *old = NULL;
     struct spare_slot *launch = NULL;
     unsigned matches=0, pending=0, ready=0, index=0;
+    if (s->extent.width) spare_expire(s);
     AcquireSRWLockExclusive(&s->lock);
     for (unsigned i=0; i<s->count; ++i) {
         struct spare_slot *c = &s->slot[i];
@@ -123,7 +178,16 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
     }
     if (s->hint && d->Width * d->Height > s->outer.Width * s->outer.Height)
         s->outer = *d;
-    if (s->dual) {
+    if (s->extent.width) {
+        int hit = evq_prepared_slot(matches, ready, pending);
+        if (hit >= 0 && !s->expired) {
+            index = (unsigned)hit;
+            image = s->slot[index].ready;
+            s->slot[index].ready = NULL;
+            if (!(pending | (ready & ~(1u << index))))
+                InterlockedExchange(&s->probes, 12);
+        }
+    } else if (s->dual) {
         /* A hit transfers the only reference. Do not race the foreground
          * miss with a speculative allocation. Prime only after success. */
         if (matches & ready) {
@@ -159,6 +223,8 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
     ReleaseSRWLockExclusive(&s->lock);
     if (old) ID3D11Texture2D_Release(old);
     if (launch) SubmitThreadpoolWork(launch->work);
+    if (start && s->extent.width)
+        vgpuAv1TraceEnd(start, 56, 4, d->BindFlags, d->Format, d->Width, d->Height);
     BOOL busy = s->count == 2 ? !!(pending & matches) : !!pending;
     vgpuAv1TraceEnd(start, image ? 45 : 46, busy, index, d->Format, d->Width, d->Height);
     return image;
@@ -221,6 +287,37 @@ void vgpuWindowSpareDestroy(PTRITON_DEVICE dev)
     spare_destroy(InterlockedExchangePointer(&dev->WindowSpare, NULL));
 }
 
+/* At the first compatible NV12 sample the outer window already gives us
+ * a complete descriptor. Only the physical video extent is supplied by
+ * the application. A later miss uses the normal synchronous creation. */
+static void spare_video_pair(struct window_spare *s, UINT fw, UINT fh)
+{
+    UINT64 start = vgpuAv1TraceBegin();
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->submitted) {
+        ReleaseSRWLockExclusive(&s->lock);
+        spare_expire(s);
+        return;
+    }
+    D3D11_TEXTURE2D_DESC d = s->outer;
+    if (!evq_video_extent(s->extent.width, s->extent.height, fw, fh, d.Width, d.Height)) {
+        InterlockedIncrement(&s->probes);
+        ReleaseSRWLockExclusive(&s->lock);
+        return;
+    }
+    d.Width = s->extent.width;
+    d.Height = s->extent.height;
+    s->submitted = 1;
+    s->first_hint = GetTickCount64();
+    for (unsigned i = 0; i < 2; ++i) {
+        s->slot[i].desc = d;
+        s->slot[i].pending = TRUE;
+        SubmitThreadpoolWork(s->slot[i].work);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    vgpuAv1TraceEnd(start, 56, 3, d.BindFlags, d.Format, d.Width, d.Height);
+}
+
 /* Observe the existing rendering geometry while the application still
  * samples NV12. Never guess a fixed page scale or query the desktop.
  * Only the caller reads the state; workers build fresh textures. */
@@ -228,6 +325,10 @@ void vgpuWindowVideoHint(PTRITON_DEVICE dev, UINT frameW, UINT frameH)
 {
     struct window_spare *s = InterlockedCompareExchangePointer(&dev->WindowSpare, NULL, NULL);
     if (!s || !s->hint || InterlockedCompareExchange(&s->probes, 0, 0) >= 12) return;
+    if (s->extent.width) {
+        spare_video_pair(s, frameW, frameH);
+        return;
+    }
     D3D11_TEXTURE2D_DESC d;
     AcquireSRWLockShared(&s->lock);
     d = s->outer;

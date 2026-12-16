@@ -65,7 +65,8 @@ static ID3D11Texture2D *take_plain(struct window_spare *s, const D3D11_TEXTURE2D
 BOOL vgpuWindowHintEnabled(void) { return hint; }
 BOOL vgpuWindowDualEnabled(void) { return dual; }
 BOOL vgpuWindowPairEnabled(void) { return pair; }
-BOOL vgpuWindowSpareEnabled(void) { return TRUE; }
+static BOOL prepare_test;
+BOOL vgpuWindowSpareEnabled(void) { return !prepare_test; }
 static void drain(struct window_spare *s)
 {
     for (unsigned i=0; i<s->count; ++i) WaitForThreadpoolWorkCallbacks(s->slot[i].work, FALSE);
@@ -193,6 +194,80 @@ int main(void)
     take(s,&b); /* an invalid layout must not poison the texture or a future hit */
     vgpuWindowSpareDestroy(&dev);
     CHECK(!live);
+    pair = hint = dual = prefetch = FALSE;
+    prepare_test = TRUE;
+    evq_prepare_size disabled = {0};
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_PREPARE","off"));
+    CHECK(spare_configure(NULL,&disabled,NULL) && !disabled.width && !disabled.height);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_PREPARE","960x540"));
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_BLT","gpu-wait"));
+    CHECK(spare_configure(NULL,&disabled,NULL) && !disabled.width);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_BLT","gpu-sync"));
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_RECYCLE","1"));
+    CHECK(spare_configure(NULL,&disabled,NULL) && !disabled.width);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_RECYCLE","0"));
+    CHECK(spare_configure(NULL,&disabled,NULL) && disabled.width==960 && disabled.height==540);
+    flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
+    CHECK(!spare_for(&dev,&a) && !dev.WindowSpare);
+    flags = 0;
+    c = b; c.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    CHECK(!spare_for(&dev,&c) && !dev.WindowSpare);
+    c = b; c.MipLevels = 2;
+    CHECK(!spare_for(&dev,&c) && !dev.WindowSpare);
+    evq_prepare_size size;
+    const char *bad[] = {NULL, "", "off", "0x540", "0960x540", "960X540", "960x",
+                         "960x540 ", "960x540x2", "8193x256", "1920x1200", "1x1"};
+    for (unsigned i=0; i<sizeof(bad)/sizeof(bad[0]); ++i)
+        CHECK(!evq_prepare_extent(bad[i], &size) && !size.width && !size.height);
+    CHECK(evq_prepare_extent("960x540", &size) && size.width==960 && size.height==540);
+    CHECK(evq_prepared_slot(3, 1, 2)==0 && evq_prepared_slot(3, 2, 1)==1);
+    CHECK(evq_prepared_slot(3, 0, 3)<0 && evq_prepared_slot(1, 2, 1)<0);
+    CHECK(!evq_prepare_expired(100,1099) && evq_prepare_expired(100,1100));
+    baseline = creates;
+    ResetEvent(proceed);
+    s = spare_for(&dev,&a);
+    CHECK(s && s->extent.width==960 && s->count==2 && !s->dual);
+    CHECK(!take_plain(s,&a));
+    vgpuWindowVideoHint(&dev,640,480);
+    CHECK(!s->submitted);
+    vgpuWindowVideoHint(&dev,1280,720);
+    vgpuWindowVideoHint(&dev,1280,720);
+    CHECK(s->submitted && !take_plain(s,&b));
+    SetEvent(proceed); drain(s);
+    CHECK(live==2 && creates==baseline+2);
+    c = b; c.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    CHECK(!take_plain(s,&c) && live==2);
+    test_device other = {0};
+    other.pDev1 = (ID3D11Device1 *)&other;
+    CHECK(!take_plain(spare_for(&other,&b),&b) && live==2);
+    vgpuWindowSpareDestroy(&other);
+    take(s,&b); take(s,&b);
+    vgpuWindowVideoHint(&dev,1280,720); drain(s);
+    CHECK(!take_plain(s,&b) && creates==baseline+2 && !live);
+    vgpuWindowSpareDestroy(&dev);
+    fail_next = 1;
+    s = spare_for(&dev,&a); CHECK(!take_plain(s,&a));
+    vgpuWindowVideoHint(&dev,1280,720); drain(s);
+    CHECK(live==1);
+    take(s,&b);
+    CHECK(!take_plain(s,&b) && !live);
+    vgpuWindowSpareDestroy(&dev);
+    for (unsigned pending=0;pending<2;++pending) {
+        s = spare_for(&dev,&a); CHECK(!take_plain(s,&a));
+        if (pending) ResetEvent(proceed);
+        vgpuWindowVideoHint(&dev,1280,720);
+        if (!pending) { drain(s); CHECK(live==2); }
+        s->first_hint = GetTickCount64()-1001;
+        CHECK(!take_plain(s,&b) && s->expired);
+        SetEvent(proceed); drain(s);
+        CHECK(!live && !take_plain(s,&b));
+        vgpuWindowSpareDestroy(&dev);
+    }
+    s = spare_for(&dev,&a); CHECK(!take_plain(s,&a));
+    vgpuWindowVideoHint(&dev,1280,720);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(!live && !dev.WindowSpare);
+    puts("Window preparation PASS (pair, pending, mismatch, partial failure, expiry, device isolation, teardown)");
     CloseHandle(entered); CloseHandle(proceed);
     puts("Windows pool PASS: pending, exact descriptor, two sizes, failure/retry, eviction, teardown, single slot, scissor and viewport hints");
     return 0;
