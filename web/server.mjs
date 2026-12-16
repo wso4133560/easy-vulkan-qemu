@@ -32,7 +32,7 @@ function endpoint(req, port) {
 
 function staticFile(path) {
   if (path === '/') return new URL('index.html', appRoot);
-  if (path === '/app.mjs' || path === '/styles.css') return new URL(path.slice(1), appRoot);
+  if (path === '/app.mjs' || path === '/styles.css' || path === '/display-cadence.mjs') return new URL(path.slice(1), appRoot);
   if (/^\/novnc\/(?:core|vendor)\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.js$/.test(path)) {
     return new URL(path.slice('/novnc/'.length), novncRoot);
   }

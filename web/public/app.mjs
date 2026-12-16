@@ -1,5 +1,8 @@
 import RFB from '/novnc/core/rfb.js';
 
+const cadence = new URLSearchParams(location.search).get('cadence') === '1'
+  ? (await import('/display-cadence.mjs')).attachCadence : null;
+
 const byId = id => document.getElementById(id);
 const library = byId('library');
 const connection = byId('connection');
@@ -260,6 +263,7 @@ function attachConsole() {
   applyConsoleSize();
   client.addEventListener('connect', () => {
     if (rfb !== client) return;
+    cadence?.(client);
     setConsoleConnected(true);
     setConsoleStatus('已连接 · noVNC', '');
   });

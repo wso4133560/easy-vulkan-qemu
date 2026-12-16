@@ -1,0 +1,108 @@
+--- a/src/virtio/neptune/triton/tritonDxgi.c
++++ b/src/virtio/neptune/triton/tritonDxgi.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "triton.h"
++#include "evq_present_clock.h"
+ #include "triton_log.h"
+ #include "tritonDxgi.h"
+ #include "tritonPresent.h"
+@@ -261,7 +262,7 @@
+  * Require this present's own completion, not just a previous pacing token.
+  * Existing callers keep the original gate and its best-effort behavior. */
+ static BOOL
+-tritonPresentGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait, BOOL strict)
++tritonPresentGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait, BOOL strict, EvqPresentClock *clock)
+ {
+    if (!pD->pCtx1)
+       return FALSE;
+@@ -308,6 +309,7 @@
+          return FALSE;
+       }
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
++      if (clock) { clock->flushed = evq_qpc(); clock->fence = v; }
+       pt_sig = TRITON_PT_NOW();
+       done = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
+       if (done < v) {
+@@ -369,6 +371,7 @@
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
+    }
+    LeaveCriticalSection(&pD->presentLock);
++   if (clock) clock->armed = evq_qpc();
+    pt_arm = TRITON_PT_NOW();
+ 
+    if (!pFence) {
+@@ -583,7 +586,7 @@
+ static void
+ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+ {
+-   (void)tritonPresentGate(pD, arm, wait, FALSE);
++   (void)tritonPresentGate(pD, arm, wait, FALSE, NULL);
+ }
+ 
+ /* Submit the flip/blit to dxgkrnl under kmCtxLock: DWM's present threads
+@@ -641,6 +644,8 @@
+ 
+    if (!pD || !src) return E_INVALIDARG;
+    /* Pin the device for the whole present (see presentInFlight in triton.h). */
++   EvqPresentClock evqRow = {0};
++   EvqPresentClock *evqTime = src->IsPresentable ? evq_clock_start(&evqRow) : NULL;
+    InterlockedIncrement(&pD->presentInFlight);
+    /* Windowed flip-model devices never created a primary, so the kernel
+     * context may not exist yet; create it here or the present is lost. */
+@@ -714,7 +719,11 @@
+          vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
+ #endif
+       if (src->IsPresentable && vgpuBlobScanout()) {
+-         if (!tritonPresentGate(pD, TRUE, TRUE, TRUE)) {
++         if (evqTime) evqTime->gate = evq_qpc();
++         BOOL acquired = tritonPresentGate(pD, TRUE, TRUE, TRUE, evqTime);
++         if (evqTime) evqTime->complete = evq_qpc();
++         if (!acquired) {
++            if (evqTime) evq_clock_finish(evqTime, DXGI_ERROR_DEVICE_REMOVED);
+             tritonPresentAmortize(pD);
+             InterlockedDecrement(&pD->presentInFlight);
+             return DXGI_ERROR_DEVICE_REMOVED;
+@@ -776,7 +785,9 @@
+    if (evqStamp[0]) vgpuWindowObserve(pD,evqStamp,101);
+ #endif
+    UINT64 evqStarted = (producer || evqStamp[0]) ? vgpuAv1TraceBegin() : 0;
++   if (evqTime) evqTime->submit = evq_qpc();
+    HRESULT hr = tritonPresentSubmitCb(pD, &cb, evqStamp,producer);
++   if (evqTime) evq_clock_finish(evqTime, hr);
+ #ifdef VGPU_DXVK_INPROC
+    if (evqStarted) vgpuWindowObserve(pD,evqStamp,105);
+    {
+@@ -1477,6 +1488,8 @@
+       (PTRITON_RESOURCE)(uintptr_t)pArgs->phSurfacesToPresent[0].hSurface;
+    PTRITON_RESOURCE dst = (PTRITON_RESOURCE)(uintptr_t)pArgs->hDstResource;
+    if (!src) return E_INVALIDARG;
++   EvqPresentClock evqRow = {0};
++   EvqPresentClock *evqTime = src->IsPresentable ? evq_clock_start(&evqRow) : NULL;
+    InterlockedIncrement(&pD->presentInFlight);   /* see tritonDxgiPresent */
+    if (!pD->hKMContext)
+       tritonPresentEnsureKernelContext(pD);
+@@ -1541,7 +1554,11 @@
+          vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
+ #endif
+       if (src->IsPresentable && vgpuBlobScanout()) {
+-         if (!tritonPresentGate(pD, TRUE, TRUE, TRUE)) {
++         if (evqTime) evqTime->gate = evq_qpc();
++         BOOL acquired = tritonPresentGate(pD, TRUE, TRUE, TRUE, evqTime);
++         if (evqTime) evqTime->complete = evq_qpc();
++         if (!acquired) {
++            if (evqTime) evq_clock_finish(evqTime, DXGI_ERROR_DEVICE_REMOVED);
+             tritonPresentAmortize(pD);
+             InterlockedDecrement(&pD->presentInFlight);
+             return DXGI_ERROR_DEVICE_REMOVED;
+@@ -1597,7 +1614,9 @@
+    if (evqStamp[0]) vgpuWindowObserve(pD,evqStamp,101);
+ #endif
+    UINT64 evqStarted = (producer || evqStamp[0]) ? vgpuAv1TraceBegin() : 0;
++   if (evqTime) evqTime->submit = evq_qpc();
+    HRESULT hr = tritonPresentSubmitCb(pD, &cb, evqStamp,producer);
++   if (evqTime) evq_clock_finish(evqTime, hr);
+ #ifdef VGPU_DXVK_INPROC
+    if (evqStarted) vgpuWindowObserve(pD,evqStamp,105);
+    {
