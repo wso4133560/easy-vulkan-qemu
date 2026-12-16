@@ -1,0 +1,117 @@
+--- a/ui/evq_flow_rfb.inc
++++ b/ui/evq_flow_rfb.inc
+@@ -116,8 +116,7 @@
+             evq_end_continuous(vs);
+         } else if (reply == EVQ_RELEASED) {
+             evq_ack_sample(vs, ldq_be_p(data + 9));
+-            evq_vnc_notify(vs->vd, vnc_should_update(vs),
+-                           vs->has_dirty || vs->update == VNC_STATE_UPDATE_FORCE);
++            evq_gl_wake(vs, EVQ_ACK);
+         }
+     }
+ }
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -651,6 +651,7 @@
+ }
+ 
+ static void evq_gl_leave(VncState *vs);
++static void evq_gl_wake(VncState *vs, EvqTrigger trigger);
+ static bool vnc_should_update(VncState *vs);
+ 
+ static bool evq_vnc_ready(VncDisplay *vd)
+@@ -1676,6 +1677,10 @@
+             vnc_client_io, vs, NULL);
+     }
+     vnc_unlock_output(vs);
++    /* Retry a throttled last frame only after releasing the output lock. */
++    if (vs->vd->evq_submit) {
++        evq_gl_wake(vs, EVQ_WRITABLE);
++    }
+ }
+ 
+ void vnc_read_when(VncState *vs, VncReadEvent *func, size_t expecting)
+@@ -2247,8 +2252,7 @@
+         }
+     }
+     if (vs->vd->pace.enabled && !vs->disconnecting) {
+-        evq_vnc_notify(vs->vd, vnc_should_update(vs),
+-                       vs->has_dirty || vs->update == VNC_STATE_UPDATE_FORCE);
++        evq_gl_wake(vs, EVQ_FORCE);
+     }
+ }
+ 
+@@ -3507,6 +3511,21 @@
+ 
+     qemu_console_hw_update(vd->dcl.con);
+ 
++    /* Keep device refresh and a bounded retry, but never walk the stale
++     * bitmap for a dedicated push subscriber. Normal disconnect handling,
++     * multi-viewer and fallback sessions still use the regular path. */
++    vs = QTAILQ_FIRST(&vd->clients);
++    if (vd->evq_submit && vs && !QTAILQ_NEXT(vs, next) &&
++        !vs->disconnecting && vs->ioc && evq_flow(vs)->active) {
++        VncConnection *vc = container_of(vs, VncConnection, vs);
++        if (vc->texture) {
++            vc->direct_refresh++;
++            vd->pace.pending = false;
++            vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
++            evq_gl_wake(vs, EVQ_POLL);
++            return;
++        }
++    }
+     if (vnc_trylock_display(vd)) {
+         int retry = vd->pace.enabled && evq_vnc_ready(vd)
+             ? EVQ_VNC_RETRY_MS : VNC_REFRESH_INTERVAL_BASE;
+@@ -3925,6 +3944,9 @@
+             .name = "evq-refresh",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-submit",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "evq-double",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4502,6 +4524,11 @@
+                          "evq-h264 and evq-refresh");
+         return false;
+     }
++    vd->evq_submit = qemu_opt_get_bool(opts, "evq-submit", false);
++    if (vd->evq_submit && !vd->evq_double) {
++        error_setg(errp, "evq-submit requires evq-double");
++        return false;
++    }
+     vd->non_adaptive = qemu_opt_get_bool(opts, "non-adaptive", false);
+     /* adaptive updates are only used with tight encoding and
+      * if lossy updates are enabled so we can disable all the
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -188,7 +188,7 @@
+     bool evq_h264;
+     bool evq_flow;
+     bool evq_gl;
+-    bool evq_async, evq_double, evq_trace;
++    bool evq_async, evq_double, evq_trace, evq_submit;
+     unsigned evq_delay, evq_fail;
+ };
+ 
+@@ -362,6 +362,10 @@
+     VncZrle zrle;
+ } VncWorker;
+ 
++typedef enum EvqTrigger {
++    EVQ_COMPOSE, EVQ_DONE, EVQ_ACK, EVQ_FORCE, EVQ_WRITABLE, EVQ_POLL, EVQ_TRIGGERS
++} EvqTrigger;
++
+ typedef struct VncConnection {
+     VncState vs;
+     VncWorker worker;
+@@ -381,6 +385,7 @@
+     int64_t write_us, max_write_us, last_offer;
+     uint64_t session_frames, during_encode, connection_id;
+     bool pending_gl;
++    uint64_t submitted[EVQ_TRIGGERS], direct_refresh;
+     uint64_t offered, frames, bytes, reads, active_reads, snapshots, failures;
+ } VncConnection;
+ 

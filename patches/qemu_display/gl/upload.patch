@@ -1,0 +1,588 @@
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -8,6 +8,8 @@
+ #include "ui/shader.h"
+ 
+ #include "evq_gl.h"
++#include "evq_upload.h"
++#include "evq_upload_gl.h"
+ 
+ typedef struct EvqEglBinding {
+     EGLDisplay display;
+@@ -17,6 +19,7 @@
+ 
+ typedef struct egl_dpy {
+     EvqTexture direct;
++    EvqUpload upload;
+     EvqEglBinding owner, saved;
+     bool switched;
+     DisplayChangeListener dcl;
+@@ -36,6 +39,17 @@
+ 
+ /* ------------------------------------------------------------------ */
+ 
++/* A new publication or a lifetime change supersedes a late readback.
++ * The pending record belongs to the retiring job, not this display. */
++static void evq_cancel_snapshot(egl_dpy *d)
++{
++    if (d->upload.pending) {
++        d->upload.pending->tex = NULL;
++        d->upload.pending = NULL;
++    }
++    d->upload.unpublished = false;
++}
++
+ static void egl_refresh(DisplayChangeListener *dcl)
+ {
+     qemu_console_hw_update(dcl->con);
+@@ -52,6 +66,7 @@
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
+     evq_gl_detach(&edpy->direct);
++    evq_cancel_snapshot(edpy);
+     edpy->ds = new_surface;
+ }
+ 
+@@ -66,6 +81,7 @@
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
+     evq_gl_detach(&edpy->direct);
++    evq_cancel_snapshot(edpy);
+     egl_fb_destroy(&edpy->guest_fb);
+     egl_fb_destroy(&edpy->blit_fb);
+ }
+@@ -86,7 +102,15 @@
+         /* A cancellation snapshot must still see the old source and size. */
+         evq_gl_detach(&edpy->direct);
+     }
++    evq_cancel_snapshot(edpy);
++    evq_upload_release(&edpy->upload);
+     edpy->y_0_top = backing_y_0_top;
++    edpy->upload.source = backing_id;
++    edpy->upload.available = backing_y_0_top && !x && !y &&
++                             backing_width == w && backing_height == h;
++    edpy->upload.w = backing_width;
++    edpy->upload.h = backing_height;
++    edpy->upload.release = evq_upload_release;
+ 
+     /* source framebuffer */
+     egl_fb_setup_for_tex(&edpy->guest_fb,
+@@ -191,13 +215,29 @@
+         edpy->owner.context != eglGetCurrentContext()) {
+         evq_gl_detach(&edpy->direct);
+     }
++    evq_cancel_snapshot(edpy);
+     if (!edpy->blit_fb.texture) {
+         egl_fb_setup_new_tex(&edpy->blit_fb, edpy->guest_fb.width,
+                              edpy->guest_fb.height);
+     }
+     edpy->direct.begin = edpy->direct.tracing ? g_get_monotonic_time() : 0;
+     evq_next_target(edpy);
+-    evq_compose(edpy);
++    EvqUpload *u = &edpy->upload;
++    bool painted = false;
++    if (u->pixels && u->available && !edpy->cursor_fb.texture &&
++        u->source == edpy->guest_fb.texture && u->w == edpy->blit_fb.width &&
++        u->h == edpy->blit_fb.height) {
++        painted = evq_upload_paint(u, edpy->blit_fb.texture);
++        if (!painted) {
++            u->errors++;
++            u->blocked = true;
++        }
++    }
++    if (!painted) {
++        evq_upload_release(u);
++        u->draws++;
++        evq_compose(edpy);
++    }
+ 
+     /* Detach during offer may already have read the last frame. */
+     if (evq_offer_composite(edpy) || !edpy->blit_fb.texture) {
+@@ -294,6 +334,7 @@
+         egl_dpy *edpy = g_ptr_array_index(egl_dpys, i);
+ 
+         evq_gl_detach(&edpy->direct);
++        evq_cancel_snapshot(edpy);
+         qemu_console_unregister_listener(&edpy->dcl);
+         qemu_console_set_display_gl_ctx(edpy->dcl.con, NULL);
+         egl_fb_destroy(&edpy->guest_fb);
+--- a/ui/evq_async.inc
++++ b/ui/evq_async.inc
+@@ -47,6 +47,7 @@
+     QEMUTimer *timer;
+     GAsyncQueue *jobs;
+     EvqPool pool;
++    EvqSnapshot snapshot;
+     EvqAvcOutput packet;
+     EvqEvent event;
+     unsigned slot, delay, fail;
+@@ -197,7 +198,11 @@
+     VncConnection *vc = a->owner;
+ 
+     if (!vc) {
+-        /* An obsolete generation never publishes to a new subscription. */
++        /* Unmapped now, and the worker cannot destroy its textures until
++         * the quit below. No packet crosses into a new subscription. */
++        if (a->snapshot.tex) {
++            a->snapshot.finish(&a->snapshot);
++        }
+         g_async_queue_push(a->jobs, &evq_quit);
+         return;
+     }
+--- a/ui/evq_egl.inc
++++ b/ui/evq_egl.inc
+@@ -34,6 +34,8 @@
+ {
+     egl_dpy *d = container_of(tex, egl_dpy, direct);
+ 
++    evq_upload_forget(&d->upload);
++    d->upload.blocked = true;
+     if (d->spare_fb.framebuffer) {
+         /* The old context could not be bound. Never reuse its FBO names. */
+         d->blit_fb = (egl_fb) { 0 };
+@@ -42,21 +44,39 @@
+     }
+ }
+ 
++static void evq_finish_snapshot(EvqSnapshot *s);
++
+ static void evq_restore(EvqTexture *tex, bool snapshot, bool busy)
+ {
+     egl_dpy *d = container_of(tex, egl_dpy, direct);
+     EvqEglBinding b = d->saved;
++    bool defer = false;
+ 
+     if (snapshot) {
+         GLint previous;
++        EvqUpload *u = &d->upload;
++
++        /* A TRANSFER after the last FLUSH can change the staging pixels.
++         * If the last published side is still reserved, keep its exact
++         * texture until unmap. Never recompose the unpublished G for it. */
++        defer = busy && d->rotate && u->unpublished && u->pending;
++        if (defer) {
++            u->pending->tex = tex;
++            u->pending->finish = evq_finish_snapshot;
++        } else {
++            u->pending = NULL;
++        }
++        evq_upload_release(u);
+         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous);
+-        if (busy && d->rotate) {
++        if (busy && d->rotate && !defer) {
+             /* The latest frame itself might still be mapped. Recompose on
+              * the free side for this transition only. Never wait for NVENC. */
+             evq_next_target(d);
+             evq_compose(d);
+         }
+-        egl_fb_read(d->ds, &d->blit_fb);
++        if (!defer) {
++            egl_fb_read(d->ds, &d->blit_fb);
++        }
+         if (d->spare_fb.framebuffer) {
+             if (previous == d->blit_fb.framebuffer ||
+                 previous == d->spare_fb.framebuffer) {
+@@ -74,9 +94,35 @@
+         !eglMakeCurrent(b.display ? b.display : d->owner.display, b.draw, b.read, b.context)) {
+         error_report("EVQ-GL could not restore EGL context");
+     }
+-    if (snapshot) {
++    if (snapshot && !defer) {
+         qemu_console_update(d->dcl.con, 0, 0, tex->w, tex->h);
+     }
++}
++
++static void evq_finish_snapshot(EvqSnapshot *s)
++{
++    EvqTexture *tex = s->tex;
++    egl_dpy *d = container_of(tex, egl_dpy, direct);
++    egl_fb fb = { 0 };
++    GLint read, draw;
++
++    assert(d->upload.pending == s);
++    d->upload.pending = NULL;
++    s->tex = NULL;
++    if (!evq_bind(tex)) {
++        error_report("EVQ-Upload could not rebind for terminal snapshot");
++        d->upload.blocked = true;
++        return;
++    }
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++    egl_fb_setup_for_tex(&fb, tex->w, tex->h, tex->name, false);
++    egl_fb_read(d->ds, &fb);
++    egl_fb_destroy(&fb);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
++    evq_restore(tex, false, false);
++    qemu_console_update(d->dcl.con, 0, 0, tex->w, tex->h);
+ }
+ 
+ /* Only the encoder thread binds the shared context. No borrowed FBO
+@@ -263,7 +309,11 @@
+         return false;
+     }
+     d->owner = current;
++    if (!d->direct.upload) {
++        d->upload.draws = 1;
++    }
+     d->direct = (EvqTexture) {
++        .upload = &d->upload,
+         .begin = d->direct.begin,
+         .composite = d->direct.begin ? g_get_monotonic_time() : 0,
+         .copy = evq_pool_copy, .handoff = evq_pool_handoff,
+--- a/ui/evq_gl.h
++++ b/ui/evq_gl.h
+@@ -7,6 +7,12 @@
+  * the session owns deletion of the two shared texture names. Its worker
+  * never retains an EvqTexture, a display or a framebuffer object. */
+ typedef struct EvqTexture EvqTexture;
++/* Main-loop retirement record. Never dereferenced on the worker. */
++typedef struct EvqSnapshot {
++    EvqTexture *tex;
++    void (*finish)(struct EvqSnapshot *s);
++} EvqSnapshot;
++
+ typedef struct EvqPool {
+     void *display, *context, *sync;
+     uint32_t names[3];
+@@ -16,6 +22,7 @@
+ } EvqPool;
+ 
+ struct EvqTexture {
++    struct EvqUpload *upload;
+     bool (*copy)(EvqTexture *tex, EvqPool *pool, unsigned slot);
+     bool (*handoff)(EvqTexture *tex, EvqPool *pool, unsigned *slot);
+     void (*abandon)(EvqTexture *tex);
+@@ -29,4 +36,5 @@
+ 
+ bool evq_gl_offer(QemuConsole *con, DisplaySurface *ds, EvqTexture *tex);
+ void evq_gl_detach(EvqTexture *tex);
++struct EvqUpload *evq_find_upload(QemuConsole *con);
+ #endif
+--- a/ui/evq_vnc_gl.inc
++++ b/ui/evq_vnc_gl.inc
+@@ -3,6 +3,28 @@
+  * Keep the latest composite on the GPU when both RFB credits are in use.
+  */
+ #include "evq_async.inc"
++#include "evq_upload.h"
++
++/* No long-lived client reference in the GPU module. The producer is
++ * reachable only through a single already accepted desktop subscription. */
++EvqUpload *evq_find_upload(QemuConsole *con)
++{
++    VncDisplay *vd;
++    VncState *vs;
++    EvqUpload *u = NULL;
++
++    QTAILQ_FOREACH(vd, &vnc_displays, next) {
++        if (vd->dcl.con == con && vd->evq_upload) {
++            QTAILQ_FOREACH(vs, &vd->clients, next) {
++                VncConnection *vc = container_of(vs, VncConnection, vs);
++                if (vc->texture) {
++                    u = vc->texture->upload;
++                }
++            }
++        }
++    }
++    return u;
++}
+ 
+ static void evq_gl_leave(VncState *vs)
+ {
+@@ -21,6 +43,9 @@
+         evq_avc_close(&vc->gl_encoder);
+         /* Refresh the backing surface exactly once before returning to
+          * bitmap consumers, including a new client on a static desktop. */
++        if (vs->vd->evq_upload && vc->reserved && vc->async && tex->upload) {
++            tex->upload->pending = &vc->async->snapshot;
++        }
+         tex->restore(tex, true, vc->reserved != 0);
+         vc->snapshots++;
+         evq_invalidate_region(vs);
+@@ -29,6 +54,15 @@
+         vc->failures++;
+         vc->gl_encoder = NULL;
+         tex->abandon(tex);
++    }
++    if (vs->vd->evq_upload && tex->upload) {
++        EvqUpload *u = tex->upload;
++        info_report("EVQ-Upload sessions=%lu transfers=%lu full=%lu"
++                    " gathered=%lu uploads=%lu uploaded=%lu draws=%lu"
++                    " idle=%lu bypass=%lu restores=%lu multi=%lu core=%lu errors=%lu",
++                    u->sessions, u->transfers, u->full, u->gathered, u->uploads,
++                    u->uploaded, u->draws, u->skips, u->bypass, u->restores,
++                    u->multi, u->core, u->errors);
+     }
+     evq_stop(vc);
+ }
+@@ -125,6 +159,13 @@
+         }
+         return false;
+     }
++    if (!vc->texture && vd->evq_upload && tex->upload) {
++        EvqUpload *u = tex->upload;
++        u->transfers = u->full = u->gathered = u->uploads = u->uploaded = 0;
++        u->draws = 1;
++        u->sessions = u->restores = u->errors = u->bypass = u->skips = 0;
++        u->multi = u->core = 0;
++    }
+     vc->texture = tex;
+     tex->tracing = vd->evq_trace;
+     if (vd->evq_trace && !vc->events) {
+--- a/ui/virtio-gpu-virgl.c
++++ b/ui/virtio-gpu-virgl.c
+@@ -44,7 +44,14 @@
+ #define VIRGL_HAS_MAP_FIXED \
+     (VIRGL_CHECK_VERSION(1, 3, 0) && !IS_ENABLED(CONFIG_WIN32))
+ 
++#include "evq_upload.h"
++
++EvqUpload *evq_find_upload(QemuConsole *con);
++
+ struct virtio_gpu_virgl_resource {
++    bool plain_2d;
++    const struct iovec *upload_iov;
++    unsigned upload_niov;
+     struct virtio_gpu_simple_resource base;
+     MemoryRegion *mr;
+     void *map_fixed;
+@@ -61,6 +68,98 @@
+     }
+ 
+     return container_of(res, struct virtio_gpu_virgl_resource, base);
++}
++
++/* Never divert a resource used by a 3D context or by another scanout.
++ * Borrow the CPU mapping only during a checked TRANSFER_TO_HOST_2D. */
++static EvqUpload *evq_primary(VirtIOGPU *g, uint32_t id)
++{
++    if (!id || !g->parent_obj.conf.max_outputs ||
++        g->parent_obj.scanout[0].resource_id != id) {
++        return NULL;
++    }
++    return evq_find_upload(g->parent_obj.scanout[0].con);
++}
++
++static void evq_return_primary(VirtIOGPU *g, uint32_t id)
++{
++    EvqUpload *u = evq_primary(g, id);
++    if (u && u->pixels) {
++        u->release(u);
++    }
++}
++
++static void evq_other_use(VirtIOGPU *g, uint32_t id)
++{
++    struct virtio_gpu_virgl_resource *r = virtio_gpu_virgl_find_resource(g, id);
++    if (r && r->plain_2d) {
++        evq_return_primary(g, id);
++        r->plain_2d = false;
++    }
++}
++
++static bool evq_2d_transfer(VirtIOGPU *g, struct virtio_gpu_transfer_to_host_2d *t)
++{
++    struct virtio_gpu_virgl_resource *r;
++    EvqUpload *u = evq_primary(g, t->resource_id);
++    uint32_t x = t->r.x, y = t->r.y, w = t->r.width, h = t->r.height;
++
++    if (!u) {
++        return false;
++    }
++    r = virtio_gpu_virgl_find_resource(g, t->resource_id);
++    if (!r || !r->plain_2d || !u->available || u->blocked || !r->upload_iov ||
++        r->base.width != u->w || r->base.height != u->h ||
++        (r->base.format != VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM &&
++         r->base.format != VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM)) {
++        goto ordinary;
++    }
++    if (!u->pixels) {
++        struct virgl_renderer_resource_info info = { 0 };
++        bool core;
++
++        /* No guessing about data outside a transferred box. */
++        if (x || y || !w || !h || w != u->w || h != u->h ||
++            w > 4096 || h > 4096 ||
++            virgl_renderer_resource_get_info(t->resource_id, &info) ||
++            info.tex_id != u->source ||
++            !(info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP)) {
++            goto ordinary;
++        }
++        for (int i = 1; i < g->parent_obj.conf.max_outputs; i++) {
++            if (g->parent_obj.scanout[i].resource_id == t->resource_id) {
++                goto ordinary;
++            }
++        }
++        /* Match vrend's need_temp predicate for ordinary uncompressed 2D.
++         * Do not insert a gather on a single-IOV compatibility fast path. */
++        core = epoxy_is_desktop_gl() && epoxy_gl_version() > 30 &&
++               !epoxy_has_gl_extension("GL_ARB_compatibility");
++        if (r->upload_niov <= 1 && !core) {
++            goto ordinary;
++        }
++        u->pixels = g_try_malloc_n((size_t)w * h, 4);
++        if (!u->pixels) {
++            goto ordinary;
++        }
++        if (!evq_gather(u, r->upload_iov, r->upload_niov,
++                        t->offset, x, y, w, h)) {
++            g_clear_pointer(&u->pixels, g_free);
++            goto ordinary;
++        }
++        u->sessions++;
++        u->core += core;
++        return true;
++    }
++    if (evq_gather(u, r->upload_iov, r->upload_niov,
++                   t->offset, x, y, w, h)) {
++        return true;
++    }
++
++ordinary:
++    evq_return_primary(g, t->resource_id);
++    u->bypass++;
++    return false;
+ }
+ 
+ #if VIRGL_RENDERER_CALLBACKS_VERSION >= 4
+@@ -336,6 +435,7 @@
+     }
+ 
+     res = g_new0(struct virtio_gpu_virgl_resource, 1);
++    res->plain_2d = true;
+     res->base.width = c2d.width;
+     res->base.height = c2d.height;
+     res->base.format = c2d.format;
+@@ -424,6 +524,7 @@
+     }
+ #endif
+ 
++    evq_return_primary(g, res->base.resource_id);
+     virgl_renderer_resource_detach_iov(res->base.resource_id,
+                                        &res_iovs,
+                                        &num_iovs);
+@@ -560,6 +661,8 @@
+     }
+     g->parent_obj.enable = 1;
+ 
++    evq_return_primary(g, g->parent_obj.scanout[ss.scanout_id].resource_id);
++    evq_return_primary(g, ss.resource_id);
+     if (ss.resource_id) {
+         struct virgl_renderer_resource_info info;
+         void *d3d_tex2d = NULL;
+@@ -661,6 +764,9 @@
+     box.h = t2d.r.height;
+     box.d = 1;
+ 
++    if (evq_2d_transfer(g, &t2d)) {
++        return;
++    }
+     virgl_renderer_transfer_write_iov(t2d.resource_id,
+                                       0,
+                                       0,
+@@ -676,6 +782,7 @@
+     struct virtio_gpu_transfer_host_3d t3d;
+ 
+     VIRTIO_GPU_FILL_CMD(t3d);
++    evq_other_use(g, t3d.resource_id);
+     trace_virtio_gpu_cmd_res_xfer_toh_3d(t3d.resource_id);
+ 
+     virgl_renderer_transfer_write_iov(t3d.resource_id,
+@@ -694,6 +801,7 @@
+     struct virtio_gpu_transfer_host_3d tf3d;
+ 
+     VIRTIO_GPU_FILL_CMD(tf3d);
++    evq_other_use(g, tf3d.resource_id);
+     trace_virtio_gpu_cmd_res_xfer_fromh_3d(tf3d.resource_id);
+ 
+     virgl_renderer_transfer_read_iov(tf3d.resource_id,
+@@ -724,11 +832,20 @@
+         return;
+     }
+ 
++    evq_return_primary(g, att_rb.resource_id);
+     ret = virgl_renderer_resource_attach_iov(att_rb.resource_id,
+                                              res_iovs, res_niov);
+ 
+-    if (ret != 0)
++    if (ret != 0) {
+         virtio_gpu_cleanup_mapping_iov(g, res_iovs, res_niov);
++    } else {
++        struct virtio_gpu_virgl_resource *r =
++            virtio_gpu_virgl_find_resource(g, att_rb.resource_id);
++        if (r && r->plain_2d) {
++            r->upload_iov = res_iovs;
++            r->upload_niov = res_niov;
++        }
++    }
+ }
+ 
+ static void virgl_resource_detach_backing(VirtIOGPU *g,
+@@ -741,6 +858,13 @@
+     VIRTIO_GPU_FILL_CMD(detach_rb);
+     trace_virtio_gpu_cmd_res_back_detach(detach_rb.resource_id);
+ 
++    struct virtio_gpu_virgl_resource *r =
++        virtio_gpu_virgl_find_resource(g, detach_rb.resource_id);
++    if (r) {
++        evq_return_primary(g, detach_rb.resource_id);
++        r->upload_iov = NULL;
++        r->upload_niov = 0;
++    }
+     virgl_renderer_resource_detach_iov(detach_rb.resource_id,
+                                        &res_iovs,
+                                        &num_iovs);
+@@ -760,6 +884,7 @@
+     trace_virtio_gpu_cmd_ctx_res_attach(att_res.hdr.ctx_id,
+                                         att_res.resource_id);
+ 
++    evq_other_use(g, att_res.resource_id);
+     virgl_renderer_ctx_attach_resource(att_res.hdr.ctx_id, att_res.resource_id);
+ }
+ 
+@@ -1014,6 +1139,8 @@
+         return;
+     }
+ 
++    evq_return_primary(g, g->parent_obj.scanout[ss.scanout_id].resource_id);
++    evq_return_primary(g, ss.resource_id);
+     if (ss.resource_id == 0) {
+         virtio_gpu_disable_scanout(g, ss.scanout_id);
+         return;
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -3944,6 +3944,9 @@
+             .name = "evq-refresh",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-upload",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "evq-submit",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4524,6 +4527,11 @@
+                          "evq-h264 and evq-refresh");
+         return false;
+     }
++    vd->evq_upload = qemu_opt_get_bool(opts, "evq-upload", false);
++    if (vd->evq_upload && !vd->evq_double) {
++        error_setg(errp, "evq-upload requires evq-double");
++        return false;
++    }
+     vd->evq_submit = qemu_opt_get_bool(opts, "evq-submit", false);
+     if (vd->evq_submit && !vd->evq_double) {
+         error_setg(errp, "evq-submit requires evq-double");
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -188,7 +188,7 @@
+     bool evq_h264;
+     bool evq_flow;
+     bool evq_gl;
+-    bool evq_async, evq_double, evq_trace, evq_submit;
++    bool evq_async, evq_double, evq_trace, evq_submit, evq_upload;
+     unsigned evq_delay, evq_fail;
+ };
+ 

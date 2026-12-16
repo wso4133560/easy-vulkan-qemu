@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8"><title>Desktop delivery observer</title>
+<style>html,body,main {margin:0; width:100%; height:100%}</style>
+<main></main>
+<script type="module">
+const report = text => fetch('/status', {method:'POST', body:text});
+window.onerror = message => report('error '+message);
+window.onunhandledrejection = e => report('error '+e.reason);
+const {default:RFB} = await import('/novnc/core/rfb.js');
+const lab = new WebSocket('ws://'+location.host+'/samples');
+await new Promise(resolve => lab.onopen=resolve);
+let best=Infinity, offset=0;
+for(let i=0;i<12;i++){
+    const start=performance.now();
+    const stamp=Number(await (await fetch('/clock',{cache:'no-store'})).text());
+    const end=performance.now();
+    if(end-start<best){offset=stamp-(start+end)*500;best=end-start;}
+}
+const us = () => Math.round(performance.now()*1000+offset);
+const displayUrl = 'ws://'+location.host+'/display';
+const timing = null; // Optional workbench byte timings.
+const screen = new RFB(document.querySelector('main'), timing?.socket || displayUrl);
+screen.viewOnly=true;
+screen.scaleViewport=true;
+screen.addEventListener('disconnect',()=>report('disconnected'));
+const preview=document.createElement('canvas');
+preview.width=128;preview.height=96;
+const ctx=preview.getContext('2d',{willReadFrequently:true});
+ctx.imageSmoothingEnabled=false;
+let updates=0, shown=0, scheduled=false;
+let last=0;
+function observe(canvas) {
+    if (timing?.stopped) return;
+    const start=us();
+    ctx.drawImage(canvas,0,0,128,96);
+    const data=ctx.getImageData(0,0,128,96).data;
+    const bytes=new Uint8Array(40+128*96*3);
+    const view=new DataView(bytes.buffer);
+    for(let i=0,j=40;i<data.length;i+=4) {
+        bytes[j++]=data[i];bytes[j++]=data[i+1];bytes[j++]=data[i+2];
+    }
+    [last,start,us()].forEach((x,i)=>view.setBigUint64(i*8,BigInt(x),true));
+    [canvas.width,canvas.height,++shown,updates].forEach((x,i)=>view.setUint32(24+i*4,x,true));
+    if(lab.bufferedAmount>4000000) {report('overflow');return;}
+    if (timing) timing.submit(bytes); else lab.send(bytes);
+}
+screen.addEventListener('connect',()=>{
+    const target=screen._display._targetCtx, draw=target.drawImage.bind(target);
+    target.drawImage=(...args)=>{
+        draw(...args);
+        updates++;last=us();
+        if(!scheduled){
+            scheduled=true;
+            requestAnimationFrame(()=>{scheduled=false;observe(target.canvas);});
+        }
+    };
+    report('connected '+JSON.stringify({rtt_ms:best,quality:screen.qualityLevel,compression:screen.compressionLevel,visibility:document.visibilityState}));
+    setTimeout(()=>{if(shown===0 && target.canvas.width){last=us();observe(target.canvas);}},350);
+});
+</script>

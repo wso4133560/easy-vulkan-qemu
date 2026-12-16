@@ -1,0 +1,202 @@
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -29,6 +29,7 @@
+ 
+ #include "qemu/queue.h"
+ #include "evq_vnc.h"
++#include "evq_h264.h"
+ #include "qemu/thread.h"
+ #include "ui/clipboard.h"
+ #include "ui/console.h"
+@@ -182,6 +183,7 @@
+ 
+     VMChangeStateEntry *vmstate_handler_entry;
+     EvqVncPace pace;
++    bool evq_h264;
+ };
+ 
+ typedef struct VncTight {
+@@ -357,6 +359,12 @@
+ typedef struct VncConnection {
+     VncState vs;
+     VncWorker worker;
++    /* Keep original VncState and VncWorker layouts for other VNC units. */
++    EvqAvc *avc;
++    uint8_t *avc_image;
++    size_t avc_capacity;
++    bool avc_disabled;
++    bool avc_refresh;
+ } VncConnection;
+ 
+ 
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -962,12 +962,82 @@
+     return 1;
+ }
+ 
++static void evq_avc_release(VncConnection *vc)
++{
++    evq_avc_close(&vc->avc);
++    g_clear_pointer(&vc->avc_image, g_free);
++    vc->avc_capacity = 0;
++}
++
++/*
++ * The caller owns the display lock and a private output buffer. The main
++ * loop only frees the connection after joining all its encoding jobs.
++ * Drop the display lock for the entire GPU operation. Never hold pointers
++ * into the server image across that unlock, including the fallback path.
++ */
++static int evq_avc_rect(VncState *vs, VncWorker *worker,
++                        int x, int y, int w, int h)
++{
++    VncConnection *vc = container_of(worker, VncConnection, worker);
++    VncDisplay *vd = vs->vd;
++    EvqAvcOutput packet;
++    bool sent;
++
++    if (!qatomic_read(&vc->avc_disabled) && !x && !y &&
++        w == vs->client_width && h == vs->client_height &&
++        evq_h264_geometry(w, h) && vs->client_pf.depth == 24 &&
++        pixman_image_get_format(vd->server) == VNC_SERVER_FB_FORMAT &&
++        w <= pixman_image_get_width(vd->server) &&
++        h <= pixman_image_get_height(vd->server)) {
++        size_t row = (size_t)w * 4;
++        size_t size = row * h;
++        if (size > vc->avc_capacity) {
++            void *image = g_try_realloc(vc->avc_image, size);
++            if (!image) {
++                goto disable;
++            }
++            vc->avc_image = image;
++            vc->avc_capacity = size;
++        }
++        for (int i = 0; i < h; i++) {
++            memcpy(vc->avc_image + row * i, vnc_server_fb_ptr(vd, 0, i), row);
++        }
++        vnc_unlock_display(vd);
++        sent = evq_avc_encode(&vc->avc, w, h, vc->avc_image, vc->avc_refresh, &packet);
++        vnc_lock_display(vd);
++        if (!sent) {
++            goto disable;
++        }
++        vc->avc_refresh = false;
++        vnc_framebuffer_update(vs, 0, 0, w, h, EVQ_AVC_ENCODING);
++        vnc_write_u32(vs, packet.count);
++        vnc_write_u32(vs, packet.flags);
++        vnc_write(vs, packet.bytes, packet.count);
++        return 1;
++    }
++    vc->avc_refresh = true;
++    goto fallback;
++
++disable:
++    qatomic_set(&vc->avc_disabled, true);
++    error_report("EVQ-NVENC falling back to %s for this VNC connection",
++                 vnc_has_feature(vs, VNC_FEATURE_TIGHT) ? "Tight" : "Raw");
++fallback:
++    if (vnc_has_feature(vs, VNC_FEATURE_TIGHT)) {
++        return vnc_tight_send_framebuffer_update(vs, worker, x, y, w, h);
++    }
++    vnc_framebuffer_update(vs, x, y, w, h, VNC_ENCODING_RAW);
++    return vnc_raw_send_framebuffer_update(vs, x, y, w, h);
++}
++
+ int vnc_send_framebuffer_update(VncState *vs, VncWorker *worker,
+                                 int x, int y, int w, int h)
+ {
+     int n = 0;
+ 
+     switch(vs->vnc_encoding) {
++        case EVQ_AVC_ENCODING:
++            return evq_avc_rect(vs, worker, x, y, w, h);
+         case VNC_ENCODING_ZLIB:
+             n = vnc_zlib_send_framebuffer_update(vs, worker, x, y, w, h);
+             break;
+@@ -1196,6 +1266,25 @@
+                       width / VNC_DIRTY_PIXELS_PER_BIT, height);
+     }
+     y = 0;
++    if (vs->vnc_encoding == EVQ_AVC_ENCODING) {
++        VncConnection *vc = container_of(vs, VncConnection, vs);
++        int cw = vs->client_width;
++        int ch = vs->client_height;
++        /* Leave odd-sized or clipped surfaces on the negotiated fallback.
++         * No new job until the previous job and output throttle allow it. */
++        if (!qatomic_read(&vc->avc_disabled) && evq_h264_geometry(cw, ch) &&
++            cw == vd->true_width && cw <= width && ch == height &&
++            vs->client_pf.depth == 24 &&
++            pixman_image_get_format(vd->server) == VNC_SERVER_FB_FORMAT &&
++            !bitmap_empty((unsigned long *)vs->dirty, height * VNC_DIRTY_BPL(vs))) {
++            if (vs->update == VNC_STATE_UPDATE_FORCE) {
++                vc->avc_refresh = true;
++            }
++            n = vnc_job_add_rect(job, 0, 0, cw, ch);
++            memset(vs->dirty, 0, sizeof(vs->dirty));
++            y = height;
++        }
++    }
+     for (;;) {
+         int x, h;
+         unsigned long x2;
+@@ -1331,6 +1420,7 @@
+     trace_vnc_client_disconnect_finish(vs, vs->ioc);
+ 
+     vnc_jobs_join(vs); /* Wait encoding jobs */
++    evq_avc_release(vc);
+ 
+     vnc_lock_output(vs);
+     vnc_qmp_event(vs, QAPI_EVENT_VNC_DISCONNECTED);
+@@ -2137,6 +2227,11 @@
+     int i;
+     unsigned int enc = 0;
+ 
++    if (vs->vd->evq_h264) {
++        /* Do not change reference state or selected encoding mid-job. */
++        vnc_jobs_join(vs);
++        vc->avc_refresh = true;
++    }
+     vs->features = 0;
+     vs->vnc_encoding = 0;
+     vc->worker.tight.compression = 9;
+@@ -2151,6 +2246,11 @@
+     for (i = n_encodings - 1; i >= 0; i--) {
+         enc = encodings[i];
+         switch (enc) {
++        case EVQ_AVC_ENCODING:
++            if (vs->vd->evq_h264 && !qatomic_read(&vc->avc_disabled)) {
++                vs->vnc_encoding = enc;
++            }
++            break;
+         case VNC_ENCODING_RAW:
+             vs->vnc_encoding = enc;
+             break;
+@@ -2239,6 +2339,9 @@
+             trace_vnc_client_unknown_encoding(vs, i, enc);
+             break;
+         }
++    }
++    if (vs->vd->evq_h264 && vs->vnc_encoding != EVQ_AVC_ENCODING) {
++        evq_avc_release(vc);
+     }
+     vnc_desktop_resize(vs);
+     check_pointer_type_change(&vs->mouse_mode_notifier, NULL);
+@@ -3711,6 +3814,9 @@
+             .name = "evq-refresh",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-h264",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "evq-bands",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4244,6 +4350,7 @@
+ #ifdef CONFIG_VNC_JPEG
+     vd->lossy = qemu_opt_get_bool(opts, "lossy", false);
+ #endif
++    vd->evq_h264 = qemu_opt_get_bool(opts, "evq-h264", false);
+     vd->pace = (EvqVncPace) {
+         .enabled = qemu_opt_get_bool(opts, "evq-refresh", false),
+         .bands = qemu_opt_get_bool(opts, "evq-bands", false),

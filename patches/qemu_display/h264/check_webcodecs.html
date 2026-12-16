@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>H.264 单帧输出检查</title>
+<style>
+body{font:16px/1.7 system-ui,sans-serif;color:#173639;background:#f4f7f5;max-width:760px;margin:4vh auto;padding:16px}
+h1{font-size:1.7rem}canvas{width:100%;max-height:45vh;object-fit:contain;background:#173639}
+output{display:block;font-weight:bold}li{font-variant-numeric:tabular-nums}
+body[data-result="fail"] output{color:#a13b29}
+</style>
+<h1>浏览器能逐帧输出 H.264 吗？</h1>
+<p>每次只向默认解码器送一帧，等它返回画面后再送下一帧。使用本页内嵌的移动色块，不连接虚拟机。请将页面保留在前台。</p>
+<canvas></canvas>
+<output aria-live="polite">正在检查 WebCodecs…</output>
+<ol></ol>
+<script type="application/json" id="stream">__EVQ_TEST_STREAM__</script>
+<script type="module">
+const label = document.querySelector('output');
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently:true});
+
+async function check({width, height, codec, chunks}, start) {
+    canvas.width = width;
+    canvas.height = height;
+    const config = {codec, codedWidth:width, codedHeight:height, optimizeForLatency:true};
+    if (!(await VideoDecoder.isConfigSupported(config)).supported) {
+        throw new Error('当前浏览器不支持 ' + codec);
+    }
+    let deliver, fail;
+    const decoder = new VideoDecoder({
+        output(frame) { deliver(frame); },
+        error(reason) { fail(reason); },
+    });
+    try {
+        decoder.configure(config);
+        for (let pos = start; pos < start + 8; pos++) {
+            const packet = chunks[pos];
+            const next = new Promise((resolve, reject) => { deliver = resolve; fail = reject; });
+            const timer = setTimeout(() => fail(new Error(
+                width + '×' + height + ' 第 ' + (pos+1) + ' 帧等待超过 3 秒')), 3000);
+            let frame;
+            try {
+                decoder.decode(new EncodedVideoChunk({
+                    type:pos === start ? 'key' : 'delta',
+                    timestamp:pos * 40000,
+                    data:Uint8Array.from(atob(packet), c => c.charCodeAt(0)),
+                }));
+                // No flush here. A stream of VNC updates must work without it.
+                frame = await next;
+                if (frame.timestamp !== pos * 40000 || frame.displayWidth !== width ||
+                    frame.displayHeight !== height) throw new Error('图像顺序或尺寸错误');
+                ctx.drawImage(frame, 0, 0);
+                const markers = [];
+                for (let k=0; k<16; k++) {
+                    const rgb = ctx.getImageData(24+k*48, height/2, 1, 1).data.slice(0,3);
+                    if (rgb.every(c => Math.abs(c-127) < 10)) markers.push(k);
+                }
+                if (markers.length !== 1 || markers[0] !== pos) throw new Error('色块位置错误');
+            } finally {
+                clearTimeout(timer);
+                frame?.close();
+            }
+        }
+    } finally {
+        if (decoder.state !== 'closed') decoder.close();
+    }
+    const item = document.createElement('li');
+    item.textContent = width + ' × ' + height + (start ? '　强制刷新后' : '　首个关键帧起') +
+                       '　8 / 8 帧按序输出';
+    document.querySelector('ol').appendChild(item);
+}
+
+try {
+    if (!window.isSecureContext || !('VideoDecoder' in window)) {
+        throw new Error('请用支持 WebCodecs 的浏览器打开本地文件，或使用 HTTPS');
+    }
+    const sections = JSON.parse(document.getElementById('stream').textContent);
+    if (sections.length !== 3) throw new Error('缺少测试码流');
+    for (const section of sections) {
+        await check(section, 0);
+        await check(section, 8);
+    }
+    document.body.dataset.result = 'pass';
+    label.textContent = '通过，48 帧均在发送下一帧之前返回。';
+} catch (error) {
+    document.body.dataset.result = 'fail';
+    label.textContent = '未通过，' + error.message;
+}
+</script>
+</html>

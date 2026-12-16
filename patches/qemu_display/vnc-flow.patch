@@ -1,0 +1,232 @@
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -33,1 +33,2 @@
+-#include "qemu/thread.h"
++#include "evq_flow.h"
++#include "qemu/thread.h"
+@@ -187,3 +188,4 @@
+-};
+-
+-typedef struct VncTight {
++    bool evq_flow;
++};
++
++typedef struct VncTight {
+@@ -368,1 +370,4 @@
+-} VncConnection;
++    EvqFlow flow;
++} VncConnection;
++
++void evq_vnc_frame_published(VncState *vs);
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -774,10 +774,13 @@
+     }
+     QTAILQ_FOREACH(vs, &vd->clients, next) {
+         vnc_lock_output(vs);
+-        if (vs->update == VNC_STATE_UPDATE_NONE &&
+-            vs->job_update != VNC_STATE_UPDATE_NONE) {
+-            /* job aborted before completion */
+-            vs->update = vs->job_update;
++        if (vs->job_update != VNC_STATE_UPDATE_NONE &&
++            (vs->update == VNC_STATE_UPDATE_NONE || vd->evq_flow)) {
++            /* The worker aborted before publishing bytes. Retire its slot
++             * even if a new force request arrived while it was queued. */
++            if (vs->update != VNC_STATE_UPDATE_FORCE) {
++                vs->update = vs->job_update;
++            }
+             vs->job_update = VNC_STATE_UPDATE_NONE;
+         }
+         vs->abort = false;
+@@ -876,6 +879,16 @@
+         vnc_set_area_dirty(vs->dirty, vd, 0, 0,
+                            vnc_width(vd),
+                            vnc_height(vd));
++        if (vd->evq_flow) {
++            VncConnection *vc = container_of(vs, VncConnection, vs);
++
++            /* A fresh zero-initialized surface can compare equal to an
++             * entirely black new desktop. The old pixels still need to go. */
++            vc->flow.have_frame = false;
++            if (vc->flow.active) {
++                vs->has_dirty = 1;
++            }
++        }
+         vnc_update_throttle_offset(vs);
+     }
+ }
+@@ -1189,9 +1202,22 @@
+     vs->throttle_output_offset = offset;
+ }
+ 
++#include "evq_flow_rfb.inc"
++
+ static bool vnc_should_update(VncState *vs)
+ {
+-    switch (vs->update) {
++    EvqFlow *flow = evq_flow(vs);
++    VncStateUpdate update = vs->update;
++
++    if (flow->active) {
++        if (evq_flow_full(flow)) {
++            return false;
++        }
++        if (update == VNC_STATE_UPDATE_NONE) {
++            update = VNC_STATE_UPDATE_INCREMENTAL;
++        }
++    }
++    switch (update) {
+     case VNC_STATE_UPDATE_NONE:
+         break;
+     case VNC_STATE_UPDATE_INCREMENTAL:
+@@ -1239,7 +1265,7 @@
+         return 0;
+     }
+ 
+-    vs->has_dirty += has_dirty;
++    vs->has_dirty |= has_dirty != 0;
+     if (!vnc_should_update(vs)) {
+         return 0;
+     }
+@@ -1259,6 +1285,17 @@
+     height = pixman_image_get_height(vd->server);
+     width = pixman_image_get_width(vd->server);
+ 
++    if (evq_flow(vs)->active && vs->update != VNC_STATE_UPDATE_FORCE) {
++        unsigned cw = MIN(vd->true_width, vs->client_width);
++        unsigned ch = MIN(height, vs->client_height);
++        EvqFlowRect r = evq_flow_clip(evq_flow(vs), cw, ch);
++
++        vs->update = VNC_STATE_UPDATE_INCREMENTAL;
++        if (r.x || r.y || r.w != width || r.h != height) {
++            n = evq_collect_region(vs, job, r);
++            goto submit;
++        }
++    }
+     if (vd->pace.bands && !vd->lossy &&
+         vs->vnc_encoding == VNC_ENCODING_TIGHT &&
+         vs->update == VNC_STATE_UPDATE_INCREMENTAL) {
+@@ -1314,6 +1351,14 @@
+         }
+     }
+ 
++submit:
++    if (!n) {
++        /* Empty jobs are freed synchronously, without a completion callback. */
++        vnc_job_push(job);
++        vs->has_dirty = 0;
++        vs->update = VNC_STATE_UPDATE_NONE;
++        return 0;
++    }
+     vs->job_update = vs->update;
+     vs->update = VNC_STATE_UPDATE_NONE;
+     vnc_job_push(job);
+@@ -1422,1 +1467,5 @@
+-    vnc_jobs_join(vs); /* Wait encoding jobs */
++    vnc_jobs_join(vs); /* Wait encoding jobs */
++    if (vc->flow.sent) {
++        info_report("EVQ-Flow sent=%" PRIu64 " acked=%" PRIu64 " peak=%u",
++                    vc->flow.sent, vc->flow.acked, vc->flow.peak);
++    }
+@@ -2166,6 +2215,9 @@
+                                        uint16_t w, uint16_t h)
+ {
+     if (incremental) {
++        if (evq_flow(vs)->active) {
++            return;
++        }
+         if (vs->update != VNC_STATE_UPDATE_FORCE) {
+             vs->update = VNC_STATE_UPDATE_INCREMENTAL;
+         }
+@@ -2228,1 +2280,2 @@
+-    unsigned int enc = 0;
++    unsigned int enc = 0;
++    bool fence = false, continuous = false;
+@@ -2248,1 +2301,7 @@
+-        switch (enc) {
++        switch (enc) {
++        case (uint32_t)EVQ_FENCE_ENCODING:
++            fence = true;
++            break;
++        case (uint32_t)EVQ_CONTINUOUS_ENCODING:
++            continuous = true;
++            break;
+@@ -2339,4 +2398,7 @@
+-            trace_vnc_client_unknown_encoding(vs, i, enc);
+-            break;
+-        }
+-    }
++            trace_vnc_client_unknown_encoding(vs, i, enc);
++            break;
++        }
++    }
++    if (vs->vd->evq_flow) {
++        evq_offer_continuous(vs, fence && continuous);
++    }
+@@ -2522,11 +2584,39 @@
+     uint32_t freq;
+     VncDisplay *vd = vs->vd;
+ 
+-    if (data[0] > 3) {
++    if (data[0] > 3 && data[0] != EVQ_FENCE_MSG &&
++        data[0] != EVQ_CONTINUOUS_MSG) {
+         qemu_console_listener_set_refresh(&vd->dcl, VNC_REFRESH_INTERVAL_BASE);
+     }
+ 
+     switch (data[0]) {
++    case EVQ_FENCE_MSG:
++        if (!vd->evq_flow) {
++            vnc_client_error(vs);
++            break;
++        }
++        if (len == 1) {
++            return 9;
++        }
++        if (data[8] > 64) {
++            vnc_client_error(vs);
++            break;
++        }
++        if (len == 9 && data[8]) {
++            return 9 + data[8];
++        }
++        evq_client_fence(vs, data);
++        break;
++    case EVQ_CONTINUOUS_MSG:
++        if (!vd->evq_flow) {
++            vnc_client_error(vs);
++            break;
++        }
++        if (len == 1) {
++            return 10;
++        }
++        evq_client_continuous(vs, data);
++        break;
+     case VNC_MSG_CLIENT_SET_PIXEL_FORMAT:
+         if (len == 1)
+             return 20;
+@@ -3814,3 +3904,6 @@
+-            .name = "evq-refresh",
+-            .type = QEMU_OPT_BOOL,
+-        },{
++            .name = "evq-refresh",
++            .type = QEMU_OPT_BOOL,
++        },{
++            .name = "evq-flow",
++            .type = QEMU_OPT_BOOL,
++        },{
+@@ -4354,1 +4447,2 @@
+-    vd->pace = (EvqVncPace) {
++    vd->evq_flow = qemu_opt_get_bool(opts, "evq-flow", false);
++    vd->pace = (EvqVncPace) {
+--- a/ui/vnc-jobs.c
++++ b/ui/vnc-jobs.c
+@@ -171,6 +171,9 @@
+             }
+         }
+         buffer_move(&vs->output, &vs->jobs_buffer);
++        if (vs->vd->evq_flow) {
++            evq_vnc_frame_published(vs);
++        }
+ 
+         if (vs->job_update == VNC_STATE_UPDATE_FORCE) {
+             vs->force_update_offset = vs->output.offset;

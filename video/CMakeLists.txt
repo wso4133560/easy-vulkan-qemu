@@ -13,6 +13,18 @@ target_include_directories(evq_video INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(evq_video INTERFACE Threads::Threads)
 
 if(BUILD_TESTING)
+    add_executable(video_vnc_delivery tests/vnc_delivery.cpp)
+    target_include_directories(video_vnc_delivery PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../patches/qemu_display")
+    target_link_libraries(video_vnc_delivery PRIVATE evq_video)
+    add_test(NAME video_vnc_delivery COMMAND video_vnc_delivery)
+    add_executable(video_vnc_flow tests/vnc_flow.cpp)
+    target_include_directories(video_vnc_flow PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../patches/qemu_display")
+    target_link_libraries(video_vnc_flow PRIVATE evq_video)
+    add_test(NAME video_vnc_flow COMMAND video_vnc_flow)
+    add_executable(video_vnc_h264 tests/vnc_h264.cpp)
+    target_include_directories(video_vnc_h264 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../patches/qemu_display/h264")
+    target_link_libraries(video_vnc_h264 PRIVATE evq_video)
+    add_test(NAME video_vnc_h264 COMMAND video_vnc_h264)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         include(CheckLanguage)
         check_language(C)
@@ -35,6 +47,9 @@ if(BUILD_TESTING)
         enable_language(C)
         # These probes require a visible desktop or an elevated ETW session.
         # Build them explicitly. Never open a window or request UAC in CTest.
+        add_executable(video_numbered EXCLUDE_FROM_ALL tools/desktop/numbered.c)
+        target_link_libraries(video_numbered PRIVATE d3d11 dxgi dxguid uuid gdi32)
+        add_executable(video_desktop_anchor EXCLUDE_FROM_ALL tools/desktop/anchor.c)
         add_executable(video_window_visual EXCLUDE_FROM_ALL tests/window_visual_win32.cpp)
         target_compile_features(video_window_visual PRIVATE cxx_std_17)
         target_link_libraries(video_window_visual PRIVATE dcomp d3d11 dxgi dxguid dwmapi gdi32)
@@ -61,6 +76,13 @@ if(BUILD_TESTING)
             add_test(NAME video_plane_worker COMMAND Python3::Interpreter -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_plane_worker_win32.py" "${CMAKE_C_COMPILER}")
         endif()
+        add_test(NAME video_desktop_transport COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_transport.py")
+        add_test(NAME video_desktop_delivery COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_delivery.py")
+        add_test(NAME video_desktop_playback COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_playback.py")
+        set_tests_properties(video_desktop_delivery video_desktop_playback PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME video_presentation COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/presentation.py")
         add_test(NAME video_venus_timeline COMMAND Python3::Interpreter -B
@@ -93,6 +115,8 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_deadlines.py")
         add_test(NAME video_edge_producer COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_producer.py")
+        add_test(NAME video_edge_first_frame COMMAND Python3::Interpreter -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_first_frame.py")
         add_test(NAME video_edge_startup COMMAND Python3::Interpreter -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_edge_startup.py")
         add_test(NAME video_display_clock COMMAND Python3::Interpreter -B

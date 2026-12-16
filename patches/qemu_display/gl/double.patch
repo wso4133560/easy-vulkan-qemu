@@ -1,0 +1,139 @@
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -3925,6 +3925,9 @@
+             .name = "evq-refresh",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-double",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "evq-async",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4492,6 +4495,13 @@
+         .enabled = qemu_opt_get_bool(opts, "evq-refresh", false),
+         .bands = qemu_opt_get_bool(opts, "evq-bands", false),
+     };
++    vd->evq_double = qemu_opt_get_bool(opts, "evq-double", false);
++    if (vd->evq_double && !(vd->evq_async && vd->evq_gl && vd->evq_flow &&
++                            vd->evq_h264 && vd->pace.enabled)) {
++        error_setg(errp, "evq-double requires evq-async, evq-gl, evq-flow, "
++                         "evq-h264 and evq-refresh");
++        return false;
++    }
+     vd->non_adaptive = qemu_opt_get_bool(opts, "non-adaptive", false);
+     /* adaptive updates are only used with tight encoding and
+      * if lossy updates are enabled so we can disable all the
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -188,7 +188,7 @@
+     bool evq_h264;
+     bool evq_flow;
+     bool evq_gl;
+-    bool evq_async, evq_trace;
++    bool evq_async, evq_double, evq_trace;
+     unsigned evq_delay, evq_fail;
+ };
+ 
+@@ -377,7 +377,7 @@
+     struct EvqAsync *async;
+     struct EvqLog *events;
+     unsigned reserved;
+-    uint64_t copies, merged, writes, partial, wire, max_output;
++    uint64_t copies, handoffs, merged, writes, partial, wire, max_output;
+     int64_t write_us, max_write_us, last_offer;
+     uint64_t session_frames, during_encode, connection_id;
+     bool pending_gl;
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -25,7 +25,8 @@
+     QemuGLShader *gls;
+     egl_fb guest_fb;
+     egl_fb cursor_fb;
+-    egl_fb blit_fb;
++    egl_fb blit_fb, spare_fb;
++    bool rotate;
+     bool y_0_top;
+     uint32_t pos_x;
+     uint32_t pos_y;
+@@ -80,6 +81,11 @@
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    if (edpy->blit_fb.width != backing_width ||
++        edpy->blit_fb.height != backing_height) {
++        /* A cancellation snapshot must still see the old source and size. */
++        evq_gl_detach(&edpy->direct);
++    }
+     edpy->y_0_top = backing_y_0_top;
+ 
+     /* source framebuffer */
+@@ -89,7 +95,6 @@
+     /* dest framebuffer */
+     if (edpy->blit_fb.width  != backing_width ||
+         edpy->blit_fb.height != backing_height) {
+-        evq_gl_detach(&edpy->direct);
+         egl_fb_destroy(&edpy->blit_fb);
+         egl_fb_setup_new_tex(&edpy->blit_fb, backing_width, backing_height);
+     }
+@@ -154,20 +159,8 @@
+     edpy->pos_y = pos_y;
+ }
+ 
+-#include "evq_egl.inc"
+-
+-static void egl_scanout_flush(DisplayChangeListener *dcl,
+-                              uint32_t x, uint32_t y,
+-                              uint32_t w, uint32_t h)
+-{
+-    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+-
+-    if (!edpy->guest_fb.texture || !edpy->ds) {
+-        return;
+-    }
+-    assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
+-
+-    edpy->direct.begin = edpy->direct.tracing ? g_get_monotonic_time() : 0;
++static void evq_compose(egl_dpy *edpy)
++{
+     if (edpy->cursor_fb.texture) {
+         /* have cursor -> render using textures */
+         egl_texture_blit(edpy->gls, &edpy->blit_fb, &edpy->guest_fb,
+@@ -179,8 +172,35 @@
+         /* no cursor -> use simple framebuffer blit */
+         egl_fb_blit(&edpy->blit_fb, &edpy->guest_fb, edpy->y_0_top);
+     }
+-
+-    if (evq_offer_composite(edpy)) {
++}
++
++#include "evq_egl.inc"
++
++static void egl_scanout_flush(DisplayChangeListener *dcl,
++                              uint32_t x, uint32_t y,
++                              uint32_t w, uint32_t h)
++{
++    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++
++    if (!edpy->guest_fb.texture || !edpy->ds) {
++        return;
++    }
++    assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
++
++    if (edpy->spare_fb.framebuffer &&
++        edpy->owner.context != eglGetCurrentContext()) {
++        evq_gl_detach(&edpy->direct);
++    }
++    if (!edpy->blit_fb.texture) {
++        egl_fb_setup_new_tex(&edpy->blit_fb, edpy->guest_fb.width,
++                             edpy->guest_fb.height);
++    }
++    edpy->direct.begin = edpy->direct.tracing ? g_get_monotonic_time() : 0;
++    evq_next_target(edpy);
++    evq_compose(edpy);
++
++    /* Detach during offer may already have read the last frame. */
++    if (evq_offer_composite(edpy) || !edpy->blit_fb.texture) {
+         return;
+     }
+     egl_fb_read(edpy->ds, &edpy->blit_fb);

@@ -1,0 +1,135 @@
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -28,6 +28,7 @@
+ #define QEMU_VNC_H
+ 
+ #include "qemu/queue.h"
++#include "evq_vnc.h"
+ #include "qemu/thread.h"
+ #include "ui/clipboard.h"
+ #include "ui/console.h"
+@@ -180,6 +181,7 @@
+     AudioBackend *audio_be;
+ 
+     VMChangeStateEntry *vmstate_handler_entry;
++    EvqVncPace pace;
+ };
+ 
+ typedef struct VncTight {
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -650,6 +650,28 @@
+     }
+ }
+ 
++static bool vnc_should_update(VncState *vs);
++
++static bool evq_vnc_ready(VncDisplay *vd)
++{
++    VncState *vs;
++
++    QTAILQ_FOREACH(vs, &vd->clients, next) {
++        if (!vs->disconnecting && vnc_should_update(vs)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void evq_vnc_notify(VncDisplay *vd, bool ready, bool queued)
++{
++    if (evq_vnc_wake(&vd->pace, ready, queued) && vd->dcl.ds &&
++        (!vd->dcl.update_interval || vd->dcl.update_interval > EVQ_VNC_KICK_MS)) {
++        qemu_console_listener_set_refresh(&vd->dcl, EVQ_VNC_KICK_MS);
++    }
++}
++
+ static void vnc_dpy_update(DisplayChangeListener *dcl,
+                            int x, int y, int w, int h)
+ {
+@@ -657,6 +679,10 @@
+     struct VncSurface *s = &vd->guest;
+ 
+     vnc_set_area_dirty(s->dirty, vd, x, y, w, h);
++    if (vd->pace.enabled && !vd->pace.pending && w > 0 && h > 0) {
++        vd->pace.pending = true;
++        evq_vnc_notify(vd, evq_vnc_ready(vd), false);
++    }
+ }
+ 
+ void vnc_framebuffer_update(VncState *vs, int x, int y, int w, int h,
+@@ -1163,6 +1189,12 @@
+     height = pixman_image_get_height(vd->server);
+     width = pixman_image_get_width(vd->server);
+ 
++    if (vd->pace.bands && !vd->lossy &&
++        vs->vnc_encoding == VNC_ENCODING_TIGHT &&
++        vs->update == VNC_STATE_UPDATE_INCREMENTAL) {
++        evq_vnc_bands(vs->dirty[0], G_N_ELEMENTS(vs->dirty[0]),
++                      width / VNC_DIRTY_PIXELS_PER_BIT, height);
++    }
+     y = 0;
+     for (;;) {
+         int x, h;
+@@ -2053,6 +2085,10 @@
+         if (vnc_has_feature(vs, VNC_FEATURE_RESIZE_EXT)) {
+             vnc_desktop_resize_ext(vs, 0);
+         }
++    }
++    if (vs->vd->pace.enabled && !vs->disconnecting) {
++        evq_vnc_notify(vs->vd, vnc_should_update(vs),
++                       vs->has_dirty || vs->update == VNC_STATE_UPDATE_FORCE);
+     }
+ }
+ 
+@@ -3259,7 +3295,9 @@
+     qemu_console_hw_update(vd->dcl.con);
+ 
+     if (vnc_trylock_display(vd)) {
+-        qemu_console_listener_set_refresh(&vd->dcl, VNC_REFRESH_INTERVAL_BASE);
++        int retry = vd->pace.enabled && evq_vnc_ready(vd)
++            ? EVQ_VNC_RETRY_MS : VNC_REFRESH_INTERVAL_BASE;
++        qemu_console_listener_set_refresh(&vd->dcl, retry);
+         return;
+     }
+ 
+@@ -3269,6 +3307,15 @@
+     QTAILQ_FOREACH_SAFE(vs, &vd->clients, next, vn) {
+         rects += vnc_update_client(vs, has_dirty);
+         /* vs might be free()ed here */
++    }
++
++    if (vd->pace.enabled) {
++        vd->dcl.update_interval = evq_vnc_interval(&vd->pace,
++            qemu_clock_get_ms(QEMU_CLOCK_REALTIME), has_dirty || rects,
++            evq_vnc_ready(vd), vd->dcl.update_interval,
++            VNC_REFRESH_INTERVAL_BASE, VNC_REFRESH_INTERVAL_INC,
++            VNC_REFRESH_INTERVAL_MAX);
++        return;
+     }
+ 
+     if (has_dirty && rects) {
+@@ -3661,6 +3708,12 @@
+             .name = "lossy",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-refresh",
++            .type = QEMU_OPT_BOOL,
++        },{
++            .name = "evq-bands",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "non-adaptive",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4191,6 +4244,10 @@
+ #ifdef CONFIG_VNC_JPEG
+     vd->lossy = qemu_opt_get_bool(opts, "lossy", false);
+ #endif
++    vd->pace = (EvqVncPace) {
++        .enabled = qemu_opt_get_bool(opts, "evq-refresh", false),
++        .bands = qemu_opt_get_bool(opts, "evq-bands", false),
++    };
+     vd->non_adaptive = qemu_opt_get_bool(opts, "non-adaptive", false);
+     /* adaptive updates are only used with tight encoding and
+      * if lossy updates are enabled so we can disable all the

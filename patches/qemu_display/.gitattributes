@@ -1,0 +1,5 @@
+vnc-pacing.patch text eol=lf whitespace=-blank-at-eol
+evq_vnc.h text eol=lf
+vnc-flow.patch text eol=lf whitespace=-blank-at-eol
+evq_flow.h text eol=lf
+evq_flow_rfb.inc text eol=lf

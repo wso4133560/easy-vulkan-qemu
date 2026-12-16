@@ -1,0 +1,465 @@
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -650,6 +650,7 @@
+     }
+ }
+ 
++static void evq_gl_leave(VncState *vs);
+ static bool vnc_should_update(VncState *vs);
+ 
+ static bool evq_vnc_ready(VncDisplay *vd)
+@@ -844,6 +845,9 @@
+     bool pageflip = vnc_check_pageflip(vd->ds, surface);
+     VncState *vs;
+ 
++    QTAILQ_FOREACH(vs, &vd->clients, next) {
++        evq_gl_leave(vs);
++    }
+     vnc_abort_display_jobs(vd);
+     vd->ds = surface;
+ 
+@@ -1252,6 +1256,8 @@
+     return false;
+ }
+ 
++#include "evq_vnc_gl.inc"
++
+ static int vnc_update_client(VncState *vs, int has_dirty)
+ {
+     VncDisplay *vd = vs->vd;
+@@ -1272,6 +1278,10 @@
+ 
+     if (!vs->has_dirty && vs->update != VNC_STATE_UPDATE_FORCE) {
+         return 0;
++    }
++
++    if (container_of(vs, VncConnection, vs)->texture) {
++        return evq_gl_publish(vs);
+     }
+ 
+     /*
+@@ -1465,6 +1475,7 @@
+     trace_vnc_client_disconnect_finish(vs, vs->ioc);
+ 
+     vnc_jobs_join(vs); /* Wait encoding jobs */
++    evq_gl_finish(vc);
+     if (vc->flow.sent) {
+         info_report("EVQ-Flow sent=%" PRIu64 " acked=%" PRIu64 " peak=%u",
+                     vc->flow.sent, vc->flow.acked, vc->flow.peak);
+@@ -2280,6 +2291,7 @@
+     unsigned int enc = 0;
+     bool fence = false, continuous = false;
+ 
++    evq_gl_leave(vs);
+     if (vs->vd->evq_h264 || vs->vd->evq_flow) {
+         /* Do not change reference state or selected encoding mid-job. */
+         vnc_jobs_join(vs);
+@@ -2451,6 +2463,7 @@
+                              uint16_t blue_max, uint8_t red_shift,
+                              uint8_t green_shift, uint8_t blue_shift)
+ {
++    evq_gl_leave(vs);
+     if (!true_color_flag) {
+         /* Expose a reasonable default 256 color map */
+         bits_per_pixel = 8;
+@@ -3605,6 +3618,7 @@
+     qemu_mutex_init(&vs->output_mutex);
+     vs->bh = qemu_bh_new(vnc_jobs_bh, vs);
+ 
++    evq_gl_new_viewer(vd->dcl.con);
+     QTAILQ_INSERT_TAIL(&vd->clients, vs, next);
+     if (first_client) {
+         vnc_update_server_surface(vd);
+@@ -3904,6 +3918,9 @@
+             .name = "evq-refresh",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-gl",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "evq-flow",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4445,6 +4462,7 @@
+ #endif
+     vd->evq_h264 = qemu_opt_get_bool(opts, "evq-h264", false);
+     vd->evq_flow = qemu_opt_get_bool(opts, "evq-flow", false);
++    vd->evq_gl = qemu_opt_get_bool(opts, "evq-gl", false);
+     vd->pace = (EvqVncPace) {
+         .enabled = qemu_opt_get_bool(opts, "evq-refresh", false),
+         .bands = qemu_opt_get_bool(opts, "evq-bands", false),
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -31,6 +31,7 @@
+ #include "evq_vnc.h"
+ #include "evq_h264.h"
+ #include "evq_flow.h"
++#include "evq_gl.h"
+ #include "qemu/thread.h"
+ #include "ui/clipboard.h"
+ #include "ui/console.h"
+@@ -186,6 +187,7 @@
+     EvqVncPace pace;
+     bool evq_h264;
+     bool evq_flow;
++    bool evq_gl;
+ };
+ 
+ typedef struct VncTight {
+@@ -368,6 +370,9 @@
+     bool avc_disabled;
+     bool avc_refresh;
+     EvqFlow flow;
++    EvqTexture *texture;
++    EvqAvc *gl_encoder;
++    uint64_t offered, frames, bytes, reads, active_reads, snapshots, failures;
+ } VncConnection;
+ 
+ void evq_vnc_frame_published(VncState *vs);
+--- a/ui/evq_flow_rfb.inc
++++ b/ui/evq_flow_rfb.inc
+@@ -134,6 +134,7 @@
+     }
+     /* Publish the previous job using the subscription it was queued for. */
+     vnc_jobs_join(vs);
++    evq_gl_leave(vs);
+     evq_flow_subscribe(f, enable, lduw_be_p(data + 2), lduw_be_p(data + 4),
+                        lduw_be_p(data + 6), lduw_be_p(data + 8));
+     if ((active || enable) && vs->update == VNC_STATE_UPDATE_INCREMENTAL) {
+--- a/ui/evq_nvenc.c
++++ b/ui/evq_nvenc.c
+@@ -18,6 +18,8 @@
+     NV_ENCODE_API_FUNCTION_LIST api;
+     void *encoder;
+     NV_ENC_INPUT_PTR source;
++    uint32_t texture;
++    NV_ENC_REGISTERED_PTR registered;
+     NV_ENC_OUTPUT_PTR bitstream;
+     uint8_t *packet;
+     size_t capacity;
+@@ -34,10 +36,11 @@
+ 
+ #define NV_CHECK(call) do { if (!nv_ok((call), #call)) return false; } while (0)
+ 
+-static bool open_cuda(EvqAvc *s)
++static bool open_device(EvqAvc *s)
+ {
+     uint32_t driver_api = 0;
+-    if (cuda_load_functions(&s->cu, NULL) || nvenc_load_functions(&s->lib, NULL)) {
++    if ((!s->texture && cuda_load_functions(&s->cu, NULL)) ||
++        nvenc_load_functions(&s->lib, NULL)) {
+         return false;
+     }
+     NV_CHECK(s->lib->NvEncodeAPIGetMaxSupportedVersion(&driver_api));
+@@ -47,6 +50,9 @@
+     }
+     s->api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+     NV_CHECK(s->lib->NvEncodeAPICreateInstance(&s->api));
++    if (s->texture) {
++        return true;
++    }
+     NV_CHECK(s->cu->cuInit(0));
+     NV_CHECK(s->cu->cuDeviceGet(&s->device, 0));
+     NV_CHECK(s->cu->cuDevicePrimaryCtxRetain(&s->ctx, s->device));
+@@ -66,7 +72,7 @@
+ 
+     open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+     open.apiVersion = NVENCAPI_VERSION;
+-    open.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
++    open.deviceType = s->texture ? NV_ENC_DEVICE_TYPE_OPENGL : NV_ENC_DEVICE_TYPE_CUDA;
+     open.device = s->ctx;
+     NV_CHECK(s->api.nvEncOpenEncodeSessionEx(&open, &s->encoder));
+ 
+@@ -122,12 +128,28 @@
+     vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+     NV_CHECK(s->api.nvEncInitializeEncoder(s->encoder, &init));
+ 
+-    input.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
+-    input.width = s->width;
+-    input.height = s->height;
+-    input.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB;
+-    NV_CHECK(s->api.nvEncCreateInputBuffer(s->encoder, &input));
+-    s->source = input.inputBuffer;
++    if (s->texture) {
++        NV_ENC_INPUT_RESOURCE_OPENGL_TEX tex = { s->texture, 0x0DE1 /* GL_TEXTURE_2D */ };
++        NV_ENC_REGISTER_RESOURCE reg = {0};
++
++        reg.version = NV_ENC_REGISTER_RESOURCE_VER;
++        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_OPENGL_TEX;
++        reg.width = s->width;
++        reg.height = s->height;
++        reg.pitch = 4 * s->width;
++        reg.resourceToRegister = &tex;
++        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR;
++        reg.bufferUsage = NV_ENC_INPUT_IMAGE;
++        NV_CHECK(s->api.nvEncRegisterResource(s->encoder, &reg));
++        s->registered = reg.registeredResource;
++    } else {
++        input.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
++        input.width = s->width;
++        input.height = s->height;
++        input.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB;
++        NV_CHECK(s->api.nvEncCreateInputBuffer(s->encoder, &input));
++        s->source = input.inputBuffer;
++    }
+     output.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+     NV_CHECK(s->api.nvEncCreateBitstreamBuffer(s->encoder, &output));
+     s->bitstream = output.bitstreamBuffer;
+@@ -149,6 +171,9 @@
+         if (s->bitstream) {
+             s->api.nvEncDestroyBitstreamBuffer(s->encoder, s->bitstream);
+         }
++        if (s->registered) {
++            s->api.nvEncUnregisterResource(s->encoder, s->registered);
++        }
+         if (s->source) {
+             s->api.nvEncDestroyInputBuffer(s->encoder, s->source);
+         }
+@@ -160,7 +185,7 @@
+     if (s->ctx) {
+         s->cu->cuDevicePrimaryCtxRelease(s->device);
+     }
+-    if (s->frames) {
++    if (s->frames && !s->texture) {
+         fprintf(stderr, "EVQ-NVENC H264 frames=%" PRIu64 " bytes=%" PRIu64
+                 " size=%dx%d\n", s->frames, s->bytes, s->width, s->height);
+     }
+@@ -170,39 +195,21 @@
+     free(s);
+ }
+ 
+-static bool compress_frame(EvqAvc *s, const uint8_t *bgrx, bool refresh,
+-                           EvqAvcOutput *packet)
+-{
+-    NV_ENC_LOCK_INPUT_BUFFER in = {0};
++static bool submit_frame(EvqAvc *s, NV_ENC_INPUT_PTR input, uint32_t pitch,
++                         NV_ENC_BUFFER_FORMAT format, bool refresh, EvqAvcOutput *packet)
++{
+     NV_ENC_PIC_PARAMS pic = {0};
+     NV_ENC_LOCK_BITSTREAM out = {0};
+-    size_t row = (size_t)s->width * 4;
+-
+-    if (!s->encoder && !create_encoder(s)) {
+-        return false;
+-    }
+-
+-    in.version = NV_ENC_LOCK_INPUT_BUFFER_VER;
+-    in.inputBuffer = s->source;
+-    NV_CHECK(s->api.nvEncLockInputBuffer(s->encoder, &in));
+-    if (!in.bufferDataPtr || in.pitch < row) {
+-        s->api.nvEncUnlockInputBuffer(s->encoder, s->source);
+-        return false;
+-    }
+-    for (int y = 0; y < s->height; y++) {
+-        memcpy((uint8_t *)in.bufferDataPtr + (size_t)y * in.pitch, bgrx + y * row, row);
+-    }
+-    NV_CHECK(s->api.nvEncUnlockInputBuffer(s->encoder, s->source));
+ 
+     pic.version = NV_ENC_PIC_PARAMS_VER;
+     pic.inputWidth = s->width;
+     pic.inputHeight = s->height;
+-    pic.inputPitch = in.pitch;
++    pic.inputPitch = pitch;
+     pic.frameIdx = (uint32_t)s->frames;
+     pic.inputTimeStamp = s->frames + 1;
+     pic.inputDuration = 1;
+-    pic.inputBuffer = s->source;
+-    pic.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB;
++    pic.inputBuffer = input;
++    pic.bufferFmt = format;
+     pic.outputBitstream = s->bitstream;
+     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+     if (refresh) {
+@@ -241,18 +248,45 @@
+     return true;
+ }
+ 
+-bool evq_avc_encode(EvqAvc **session, int width, int height,
+-                    const uint8_t *bgrx, bool refresh, EvqAvcOutput *packet)
++static bool compress_frame(EvqAvc *s, const uint8_t *bgrx, bool refresh,
++                           EvqAvcOutput *packet)
++{
++    NV_ENC_LOCK_INPUT_BUFFER in = {0};
++    size_t row = (size_t)s->width * 4;
++
++    if (!s->encoder && !create_encoder(s)) {
++        return false;
++    }
++
++    in.version = NV_ENC_LOCK_INPUT_BUFFER_VER;
++    in.inputBuffer = s->source;
++    NV_CHECK(s->api.nvEncLockInputBuffer(s->encoder, &in));
++    if (!in.bufferDataPtr || in.pitch < row) {
++        s->api.nvEncUnlockInputBuffer(s->encoder, s->source);
++        return false;
++    }
++    for (int y = 0; y < s->height; y++) {
++        memcpy((uint8_t *)in.bufferDataPtr + (size_t)y * in.pitch, bgrx + y * row, row);
++    }
++    NV_CHECK(s->api.nvEncUnlockInputBuffer(s->encoder, s->source));
++
++    return submit_frame(s, s->source, in.pitch, NV_ENC_BUFFER_FORMAT_ARGB, refresh, packet);
++}
++
++/* Caller keeps the owning EGL context current through session destruction.
++ * Unmap only after the matching bitstream was consumed. No pixel staging. */
++bool evq_avc_encode_gl(EvqAvc **session, int width, int height, uint32_t texture,
++                       bool refresh, EvqAvcOutput *packet)
+ {
+     EvqAvc *s = *session;
+-    CUcontext current = NULL;
+-    bool ok = false;
++    NV_ENC_MAP_INPUT_RESOURCE map = {0};
++    bool ok;
+ 
+     *packet = (EvqAvcOutput){0};
+-    if (!evq_h264_geometry(width, height) || !bgrx) {
+-        return false;
+-    }
+-    if (s && (s->width != width || s->height != height)) {
++    if (!evq_h264_geometry(width, height) || !texture) {
++        return false;
++    }
++    if (s && (s->texture != texture || s->width != width || s->height != height)) {
+         evq_avc_close(session);
+         s = NULL;
+     }
+@@ -261,9 +295,54 @@
+         if (!s) {
+             return false;
+         }
++        s->texture = texture;
+         s->width = width;
+         s->height = height;
+-        if (!open_cuda(s)) {
++        if (!open_device(s) || !create_encoder(s)) {
++            goto fail;
++        }
++        refresh = true;
++    }
++    map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
++    map.registeredResource = s->registered;
++    if (!nv_ok(s->api.nvEncMapInputResource(s->encoder, &map), "map GL texture")) {
++        goto fail;
++    }
++    ok = submit_frame(s, map.mappedResource, 4 * width, NV_ENC_BUFFER_FORMAT_ABGR,
++                      refresh, packet);
++    if (nv_ok(s->api.nvEncUnmapInputResource(s->encoder, map.mappedResource),
++              "unmap GL texture") && ok) {
++        return true;
++    }
++fail:
++    evq_avc_close(session);
++    *packet = (EvqAvcOutput){0};
++    return false;
++}
++
++bool evq_avc_encode(EvqAvc **session, int width, int height,
++                    const uint8_t *bgrx, bool refresh, EvqAvcOutput *packet)
++{
++    EvqAvc *s = *session;
++    CUcontext current = NULL;
++    bool ok = false;
++
++    *packet = (EvqAvcOutput){0};
++    if (!evq_h264_geometry(width, height) || !bgrx) {
++        return false;
++    }
++    if (s && (s->width != width || s->height != height)) {
++        evq_avc_close(session);
++        s = NULL;
++    }
++    if (!s) {
++        *session = s = calloc(1, sizeof(*s));
++        if (!s) {
++            return false;
++        }
++        s->width = width;
++        s->height = height;
++        if (!open_device(s)) {
+             goto fail;
+         }
+         refresh = true;
+--- a/ui/evq_h264.h
++++ b/ui/evq_h264.h
+@@ -93,6 +93,8 @@
+  * Callers discard a failed session, and must not publish partial output. */
+ bool evq_avc_encode(EvqAvc **session, int width, int height,
+                     const uint8_t *bgrx, bool refresh, EvqAvcOutput *packet);
++bool evq_avc_encode_gl(EvqAvc **session, int width, int height, uint32_t texture,
++                       bool refresh, EvqAvcOutput *packet);
+ void evq_avc_close(EvqAvc **session);
+ 
+ #endif
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -7,7 +7,18 @@
+ #include "ui/egl-context.h"
+ #include "ui/shader.h"
+ 
++#include "evq_gl.h"
++
++typedef struct EvqEglBinding {
++    EGLDisplay display;
++    EGLContext context;
++    EGLSurface draw, read;
++} EvqEglBinding;
++
+ typedef struct egl_dpy {
++    EvqTexture direct;
++    EvqEglBinding owner, saved;
++    bool switched;
+     DisplayChangeListener dcl;
+     DisplayGLCtx *ctx;
+     DisplaySurface *ds;
+@@ -39,6 +50,7 @@
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    evq_gl_detach(&edpy->direct);
+     edpy->ds = new_surface;
+ }
+ 
+@@ -52,6 +64,7 @@
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    evq_gl_detach(&edpy->direct);
+     egl_fb_destroy(&edpy->guest_fb);
+     egl_fb_destroy(&edpy->blit_fb);
+ }
+@@ -76,6 +89,7 @@
+     /* dest framebuffer */
+     if (edpy->blit_fb.width  != backing_width ||
+         edpy->blit_fb.height != backing_height) {
++        evq_gl_detach(&edpy->direct);
+         egl_fb_destroy(&edpy->blit_fb);
+         egl_fb_setup_new_tex(&edpy->blit_fb, backing_width, backing_height);
+     }
+@@ -139,6 +153,8 @@
+     edpy->pos_x = pos_x;
+     edpy->pos_y = pos_y;
+ }
++
++#include "evq_egl.inc"
+ 
+ static void egl_scanout_flush(DisplayChangeListener *dcl,
+                               uint32_t x, uint32_t y,
+@@ -163,6 +179,9 @@
+         egl_fb_blit(&edpy->blit_fb, &edpy->guest_fb, edpy->y_0_top);
+     }
+ 
++    if (evq_offer_composite(edpy)) {
++        return;
++    }
+     egl_fb_read(edpy->ds, &edpy->blit_fb);
+     qemu_console_update(edpy->dcl.con, x, y, w, h);
+ }
+@@ -253,6 +272,7 @@
+     for (guint i = 0; i < egl_dpys->len; i++) {
+         egl_dpy *edpy = g_ptr_array_index(egl_dpys, i);
+ 
++        evq_gl_detach(&edpy->direct);
+         qemu_console_unregister_listener(&edpy->dcl);
+         qemu_console_set_display_gl_ctx(edpy->dcl.con, NULL);
+         egl_fb_destroy(&edpy->guest_fb);
