@@ -1,0 +1,137 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AV1 playback sessions</title>
+<style>video { width: 960px; height: 540px }</style>
+<main></main>
+<script>
+const round = location.hash.slice(1);
+const forcePaint = round.startsWith('rB52F');
+const paints = [], visibility = [], anchors=[], tasks=[];
+if (PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+  const observer=new PerformanceObserver(list=>{
+    for (const x of list.getEntries()) tasks.push([x.startTime,x.duration]);
+  });
+  observer.observe({type:'longtask',buffered:true});
+}
+function visibleNow(event) {
+  visibility.push([event,performance.now(),document.visibilityState,document.hasFocus()]);
+}
+visibleNow('script');
+document.addEventListener('visibilitychange',()=>visibleNow('change'));
+const mark = (index, name) => performance.mark('hold52-' + index + '-' + name);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function hostClock() {
+  const before=performance.now();
+  const host=Number((await (await fetch('/clock', {cache:'no-store'})).text()).split(',')[1]);
+  anchors.push([before,host,performance.now()]);
+  return host;
+}
+async function play(index) {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.controls = true;
+  video.playsInline = true;
+  video.preload = 'none';
+  video.src = '/sample.mp4';
+  document.querySelector('main').append(video);
+  await sleep(1400);
+  visibleNow('start'+index);
+  const startHostUs = await hostClock();
+  const frames = [], mediaClock=[];
+  function note(visual) {
+    const before=performance.now();
+    const pos=video.currentTime;
+    const q=video.getVideoPlaybackQuality();
+    mediaClock.push([before,pos,performance.now(),q.totalVideoFrames,q.droppedVideoFrames,
+      visual?.mediaTime??null,visual?.presentationTime??null,visual?.expectedDisplayTime??null,
+      visual?.processingDuration??null]);
+  }
+  let firstFrame = null;
+  const frame = (now, metadata) => {
+    if (!firstFrame) {
+      firstFrame = [now, metadata.presentationTime, metadata.expectedDisplayTime, metadata.mediaTime];
+      mark(index,'first-rvfc');
+    }
+    frames.push([now, metadata.mediaTime, metadata.presentedFrames]);
+    note(metadata);
+    video.requestVideoFrameCallback(frame);
+  };
+  video.requestVideoFrameCallback(frame);
+  let timer;
+  const completion = new Promise((resolve, reject) => {
+    video.onended = resolve;
+    video.onerror = () => {
+      const q=video.getVideoPlaybackQuality();
+      reject(Error(JSON.stringify({code:video.error?.code,message:video.error?.message,time:video.currentTime,total:q.totalVideoFrames,dropped:q.droppedVideoFrames,callbacks:frames.length,last:frames.slice(-5)})));
+    };
+    timer = setTimeout(() => reject(Error('playback timeout')), 26000);
+  });
+  mark(index,'play');
+  const playMs = performance.now();
+  const onset = [];
+  function sample(timestamp) {
+    const now = performance.now();
+    const q = video.getVideoPlaybackQuality();
+    onset.push([timestamp, now, video.currentTime, q.totalVideoFrames,
+                q.droppedVideoFrames, video.readyState]);
+    if (now - playMs < 520) requestAnimationFrame(sample);
+  }
+  requestAnimationFrame(sample);
+  await Promise.all([video.play(), completion]);
+  clearTimeout(timer);
+  mark(index,'ended');
+  visibleNow('end'+index);
+  note(null);
+  const endHostUs = await hostClock();
+  const quality = video.getVideoPlaybackQuality();
+  const outcome = {
+    index, onset, startHostUs, endHostUs, playMs, firstFrame, frames, mediaClock, ended:video.ended,
+    total:quality.totalVideoFrames, dropped:quality.droppedVideoFrames,
+    width:video.videoWidth, height:video.videoHeight, duration:video.duration
+  };
+  mark(index,'remove-begin');
+  video.removeAttribute('src');
+  video.load();
+  video.remove();
+  mark(index,'remove-end');
+  return outcome;
+}
+(async () => {
+  const runs = [];
+  let error;
+  try {
+    await sleep(3000);
+
+    for (let index=1; index<=2; ++index) {
+      runs.push(await play(index));
+      if (index===1 && forcePaint) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 960;
+        canvas.height = 540;
+        document.querySelector('main').append(canvas);
+        const ctx = canvas.getContext('2d',{alpha:false});
+        let i=0, keep=true;
+        function paint() {
+          if (!keep) return;
+          ctx.fillStyle = (i++ % 2) ? '#243848' : '#343848';
+          ctx.fillRect(0,0,960,540);
+          if (i===1) mark(index,'first-paint-request');
+          requestAnimationFrame(paint);
+        }
+        requestAnimationFrame(paint);
+        await sleep(3600);
+        keep=false;
+        canvas.remove();
+        paints.push(i);
+        await sleep(600);
+      } else {
+        await sleep(4200);
+      }
+    }
+  } catch (e) {
+    error = String(e);
+  }
+  for(let i=0;i<4;++i) await hostClock();
+  await fetch('/result/'+round, {method:'POST',body:JSON.stringify({round,runs,error,forcePaint,paints,visibility,anchors,tasks})});
+})();
+</script>

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Private lab only. Record a single opt-in ETW provider, never system-wide
- * kernel events. Capture QPC boundaries in the UMD, not the ETW reader. */
+ * Private lab. Record UMD QPC boundaries and optional filtered DWM/DXGI
+ * headers. No kernel logger. Keep the default session limited to the UMD. */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0a00
 #define EVQ_PRESENT_READER
@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
+#include "onset_events.h"
 
 static const wchar_t name[] = L"EVQ-private-DWM-present-v1";
 static struct {
@@ -22,6 +23,7 @@ static LARGE_INTEGER freq;
 
 static void WINAPI record(EVENT_RECORD *ev)
 {
+    if (external) onset_record(&ev->EventHeader);
     if (!IsEqualGUID(&ev->EventHeader.ProviderId, &evq_present_guid) ||
         ev->EventHeader.EventDescriptor.Id != 1 ||
         ev->UserDataLength != sizeof(EvqPresentClock)) {
@@ -57,10 +59,16 @@ int wmain(int argc, WCHAR **argv)
         }
         return 0;
     }
+    if (argc == 2 && !wcscmp(argv[1], L"watch")) return onset_watch();
     if (argc != 3) return 2;
-    WCHAR file[MAX_PATH];
+    BOOL both = !wcscmp(argv[1], L"start-onset") || !wcscmp(argv[1], L"stop-onset");
+    WCHAR file[MAX_PATH], header[MAX_PATH + 16];
     DWORD length = GetFullPathNameW(argv[2], MAX_PATH, file, NULL);
     if (!length || length >= MAX_PATH - 6) return 3;
+    wcscpy(header, file);
+    wcscat(header, L".events.csv");
+    if (GetFileAttributesW(argv[2]) != INVALID_FILE_ATTRIBUTES ||
+        (both && GetFileAttributesW(header) != INVALID_FILE_ATTRIBUTES)) return 4;
     wcscat(file, L".etl");
     ULARGE_INTEGER space;
     if (GetDiskFreeSpaceExW(L"C:\\", &space, NULL, NULL))
@@ -74,11 +82,11 @@ int wmain(int argc, WCHAR **argv)
     props.p.BufferSize = 64;
     props.p.MinimumBuffers = 4;
     props.p.MaximumBuffers = 16;
-    props.p.MaximumFileSize = 16;
+    props.p.MaximumFileSize = both ? 128 : 16;
     props.p.LogFileMode = EVENT_TRACE_FILE_MODE_SEQUENTIAL;
     props.p.LoggerNameOffset = offsetof(__typeof__(props), logger);
     props.p.LogFileNameOffset = offsetof(__typeof__(props), file);
-    if (!wcscmp(argv[1], L"start")) {
+    if (!wcscmp(argv[1], L"start") || !wcscmp(argv[1], L"start-onset")) {
         TRACEHANDLE session = 0;
         if (GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES) return 4;
         wcscpy(props.file, file);
@@ -86,12 +94,13 @@ int wmain(int argc, WCHAR **argv)
         if (!rc) {
             rc = EnableTraceEx2(session, &evq_present_guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                 4, 1, 0, 0, NULL);
+            if (!rc && both) rc = enable_onset(session);
             if (rc) ControlTraceW(session, NULL, &props.p, EVENT_TRACE_CONTROL_STOP);
         }
         serial("START",rc);
         return rc ? 5 : 0;
     }
-    if (wcscmp(argv[1], L"stop")) return 6;
+    if (wcscmp(argv[1], L"stop") && wcscmp(argv[1], L"stop-onset")) return 6;
     ULONG rc = ControlTraceW(0, name, &props.p, EVENT_TRACE_CONTROL_STOP);
     serial("STOP",rc);
     if (rc || props.p.EventsLost || props.p.LogBuffersLost) return 7;
@@ -104,10 +113,20 @@ int wmain(int argc, WCHAR **argv)
     out = _wfopen(argv[2], L"wb");
     if (!out) { CloseTrace(input); return 9; }
     fputs("hz,pid,tid,dwm,entry,gate,flushed,armed,complete,submit,returned,fence,result\n", out);
+    if (both) {
+        external = _wfopen(header, L"wb");
+        if (!external) { fclose(out); CloseTrace(input); return 13; }
+        fputs("qpc,provider,id,version,opcode,pid,tid\n", external);
+    }
     rc = ProcessTrace(&input,1,NULL,NULL);
     CloseTrace(input);
     int ok = !ferror(out) && !rc && count;
     if (fclose(out)) ok = 0;
+    if (external) {
+        if (ferror(external) || !event_count) ok = 0;
+        if (fclose(external)) ok = 0;
+        serial("EXTERNAL", event_count);
+    }
     serial("ROWS",count);
     if (ok) DeleteFileW(file);
     return ok ? 0 : 10;
