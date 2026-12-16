@@ -109,11 +109,23 @@ int main(void)
         memset(src,0xec,SIZE);
         assert(evq_gather(&d.upload,&iov,1,0,0,0,W,H));
         assert(d.upload.unpublished);
+#ifdef EVQ_TEST_EXTERNAL
+        /* The dma-buf source has no unpublished CPU transfer. Simulate a
+         * newer guest image by dropping the staging buffer before detach. */
+        evq_upload_forget(&d.upload);
+        d.upload.unpublished=false;
+        d.upload.external=true;
+#endif
         if(reserved)d.upload.pending=&job;
         updates=0;
         assert(evq_bind(&d.direct));
         evq_restore(&d.direct,true,reserved);
-        assert(!d.upload.pixels && d.upload.restores==1);
+        assert(!d.upload.pixels);
+#ifdef EVQ_TEST_EXTERNAL
+        assert(!d.upload.restores);
+#else
+        assert(d.upload.restores==1);
+#endif
         if(reserved) {
             assert(job.tex && job.finish && updates==0);
             if(pass==1)evq_cancel_snapshot(&d);
@@ -123,8 +135,10 @@ int main(void)
         assert(!job.tex && !d.upload.pending);
         if(pass==1)assert(updates==0);
         else assert(updates==1 && !memcmp(seen,committed,SIZE));
+#ifndef EVQ_TEST_EXTERNAL
         egl_fb_read(NULL,&guest);
         assert(!memcmp(seen,src,SIZE));
+#endif
         glDeleteTextures(2,names);
         egl_fb_destroy(&guest);
         assert(glGetError()==GL_NO_ERROR);
@@ -156,6 +170,12 @@ def run(ui):
         src.write_text(main.replace('@SETUP@', setup))
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-Wno-sign-compare','-I',ui,src,'-lepoxy','-o',binary],check=True)
         subprocess.run([binary],check=True,timeout=20)
+        if (ui / "evq_scanout.h").exists():
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-sign-compare', '-DEVQ_TEST_EXTERNAL', '-I', ui, src,
+                            '-lepoxy', '-o', binary], check=True)
+            subprocess.run([binary], check=True, timeout=20)
+            print("PASS external desktop pending unmap with no CPU staging")
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)

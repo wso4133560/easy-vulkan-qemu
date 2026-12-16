@@ -1,0 +1,123 @@
+--- a/src/virtio/neptune/triton/tritonDxgi.c
++++ b/src/virtio/neptune/triton/tritonDxgi.c
+@@ -257,16 +257,19 @@
+    return (int)npt_env.present_gate_trace_ms;
+ }
+ 
+-static void
+-tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
++/* A linear desktop primary has no staging copy to serialize the flip.
++ * Require this present's own completion, not just a previous pacing token.
++ * Existing callers keep the original gate and its best-effort behavior. */
++static BOOL
++tritonPresentGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait, BOOL strict)
+ {
+    if (!pD->pCtx1)
+-      return;
++      return FALSE;
+    if (!pD->presentLockInit) {
+       /* Locks not up (only reachable before a successful CreateDevice):
+        * bare flush rather than race the fence protocol. */
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
+-      return;
++      return FALSE;
+    }
+    if (!arm) {
+       /* Submit only.  presentLock still covers it: the immediate context is
+@@ -275,7 +278,7 @@
+       EnterCriticalSection(&pD->presentLock);
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
+       LeaveCriticalSection(&pD->presentLock);
+-      return;
++      return FALSE;
+    }
+ 
+    ID3D11Fence *pFence = NULL;
+@@ -299,7 +302,11 @@
+        * completion, and the KMD signals the event from its completion DPC
+        * -- so the present thread SLEEPS (no spin). */
+       v = ++pD->presentFenceValue;
+-      ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, v);
++      HRESULT signal = ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, v);
++      if (strict && FAILED(signal)) {
++         LeaveCriticalSection(&pD->presentLock);
++         return FALSE;
++      }
+       ID3D11DeviceContext1_Flush(pD->pCtx1);
+       pt_sig = TRITON_PT_NOW();
+       done = ID3D11Fence_GetCompletedValue(pD->pPresentFence);
+@@ -370,7 +377,7 @@
+        * present paid no GPU wait; counting them separately keeps the wait
+        * average from being diluted by frames that never waited. */
+       triton_pt_account(pt_sig - pt_t0, pt_arm - pt_sig, 0.0, TRUE);
+-      return;
++      return v && done >= v && done != UINT64_MAX;
+    }
+ 
+    if (!wait) {
+@@ -420,7 +427,7 @@
+       LeaveCriticalSection(&pD->presentLock);
+       triton_pt_account(pt_sig - pt_t0, pt_arm - pt_sig,
+                         TRITON_PT_NOW() - pt_arm, FALSE);
+-      return;
++      return FALSE;
+    }
+ 
+    /* Block until the GPU retires the marker, so the consumer (DWM) never
+@@ -560,6 +567,8 @@
+                 (long long)tr_evt_fired);
+    }
+ 
++   if (strict)
++      done = ID3D11Fence_GetCompletedValue(pFence);
+    ID3D11Fence_Release(pFence);
+ 
+    EnterCriticalSection(&pD->presentLock);
+@@ -568,6 +577,13 @@
+ 
+    triton_pt_account(pt_sig - pt_t0, pt_arm - pt_sig,
+                      TRITON_PT_NOW() - pt_arm, FALSE);
++   return strict && done >= v && done != UINT64_MAX;
++}
++
++static void
++tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
++{
++   (void)tritonPresentGate(pD, arm, wait, FALSE);
+ }
+ 
+ /* Submit the flip/blit to dxgkrnl under kmCtxLock: DWM's present threads
+@@ -697,7 +713,15 @@
+       if (src->IsPresentable)
+          vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
+ #endif
+-      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++      if (src->IsPresentable && vgpuBlobScanout()) {
++         if (!tritonPresentGate(pD, TRUE, TRUE, TRUE)) {
++            tritonPresentAmortize(pD);
++            InterlockedDecrement(&pD->presentInFlight);
++            return DXGI_ERROR_DEVICE_REMOVED;
++         }
++      } else {
++         tritonPresentFlushAndGate(pD, TRUE, !src->IsPresentable);
++      }
+    }
+ #ifdef VGPU_DXVK_INPROC
+    QueryPerformanceCounter(&vgpuT1);
+@@ -1516,7 +1540,15 @@
+       if (src->IsPresentable)
+          vgpuFbFrameBegin(pD); /* compositor frame: its GPU work is submitted by the flush below */
+ #endif
+-      tritonPresentFlushAndGate(pD, TRUE /* arm */, !src->IsPresentable /* wait */);
++      if (src->IsPresentable && vgpuBlobScanout()) {
++         if (!tritonPresentGate(pD, TRUE, TRUE, TRUE)) {
++            tritonPresentAmortize(pD);
++            InterlockedDecrement(&pD->presentInFlight);
++            return DXGI_ERROR_DEVICE_REMOVED;
++         }
++      } else {
++         tritonPresentFlushAndGate(pD, TRUE, !src->IsPresentable);
++      }
+    }
+ #ifdef VGPU_DXVK_INPROC
+    QueryPerformanceCounter(&vgpuT1);

@@ -86,6 +86,18 @@ UPLOAD_OUTPUT = {
 }
 
 
+SCANOUT_OUTPUT = {
+    "egl-headless.c": "484dedb5197edcafdf8f3e6594717a29a0ee7e38e1181a31435cac5340730e6c",
+    "evq_egl.inc": "53c3522a303a255a6463614324259892caf9802e9a0712ac7434326ab294bd44",
+    "evq_scanout.h": "0cbb60fd386050939814d157251f18b047af4d39898889de2cd25aedd4580037",
+    "evq_upload.h": "f49cc9c0668467880530c42d8b0113265a50ef08d678166fd6c232bda146b652",
+    "evq_vnc_gl.inc": "afeb6d25bcf958e4c0abb62841f56de226c2e235285a508881f2e05d8354289a",
+    "virtio-gpu-virgl.c": "7fc42beb1957270f3beee2bfc5ab53e942dbb1f6db6a12e33ee485452af97d0f",
+    "vnc.c": "86404d7a6e74aa024f2a8bb66a9bc98100d4fbca7c096f1c956c3f7fa3fc9038",
+    "vnc.h": "f6bb2b53acfdd2767fe2dc8d83bcb8b4ae616efb8a7e92e6bf3b901bcad31ad5",
+}
+
+
 def check(path, expected):
     if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
         raise SystemExit(f"Unexpected SHA-256 for {path}")
@@ -103,7 +115,11 @@ def main():
                         help="also prepare experimental egl-headless texture input for NVENC")
     parser.add_argument("--upload", action="store_true",
                         help="include the paired private VirtIO 2D upload module")
+    parser.add_argument("--scanout", action="store_true",
+                        help="build opt-in linear Windows desktop dma-buf import")
     args = parser.parse_args()
+    if args.scanout and not args.upload:
+        parser.error("--scanout requires --upload")
     if args.upload and not args.gl_texture:
         parser.error("--upload requires --gl-texture")
     if args.gl_texture and not (args.h264 and args.flow):
@@ -181,6 +197,14 @@ def main():
                             "--fuzz=0", "-p1"],
                            cwd=tmp, input=(gl / "upload.patch").read_bytes(), check=True)
             for name, digest in {**GL_OUTPUT, **UPLOAD_OUTPUT}.items():
+                check(ui / name, digest)
+                names.add(name)
+        if args.scanout:
+            shutil.copyfile(gl / "evq_scanout.h", ui / "evq_scanout.h")
+            subprocess.run(["patch", "--batch", "--forward", "--no-backup-if-mismatch",
+                            "--fuzz=0", "-p1"],
+                           cwd=tmp, input=(gl / "scanout.patch").read_bytes(), check=True)
+            for name, digest in {**GL_OUTPUT, **UPLOAD_OUTPUT, **SCANOUT_OUTPUT}.items():
                 check(ui / name, digest)
                 names.add(name)
         if set(p.name for p in ui.iterdir()) != names:

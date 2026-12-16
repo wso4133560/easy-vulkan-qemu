@@ -1,5 +1,7 @@
 # QEMU 合成纹理直送 NVENC 的最小验证
 
+[Windows 共享桌面实验](SCANOUT.md) 说明如何用线性主表面取代桌面暂存读回和二维上传。
+
 [可选的 VirtIO 2D 上传端双缓冲](UPLOAD.md) 单独说明配套显卡模块、启用条件、区域更新和回退。
 
 此功能只供隔离的 Linux NVIDIA 测试运行时使用，默认关闭。构建针对 QEMU 11.1.4。保留原有 WDDM、Venus、Edge、RFB 编码 50、WebCodecs 和流控。更改位于 egl-headless 合成之后，远程传输仍是 H.264，AV1 是客体网页播放的素材。

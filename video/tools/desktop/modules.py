@@ -173,6 +173,8 @@ def main():
             shutil.copyfile(args.vnc_overlay/name, out/name)
         units.append(('ui/egl-headless.c','ui-egl-headless.so',None))
     upload = gpu and (args.vnc_overlay / 'virtio-gpu-virgl.c').is_file()
+    if upload and (args.vnc_overlay / "evq_scanout.h").is_file():
+        shutil.copyfile(args.vnc_overlay / "evq_scanout.h", out / "evq_scanout.h")
     if upload:
         for name in ('evq_upload.h', 'evq_upload_gl.h'):
             shutil.copyfile(args.vnc_overlay / name, out / name)

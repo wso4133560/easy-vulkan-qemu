@@ -1,0 +1,423 @@
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -10,6 +10,8 @@
+ #include "evq_gl.h"
+ #include "evq_upload.h"
+ #include "evq_upload_gl.h"
++#include "ui/dmabuf.h"
++#include "evq_scanout.h"
+ 
+ typedef struct EvqEglBinding {
+     EGLDisplay display;
+@@ -20,6 +22,7 @@
+ typedef struct egl_dpy {
+     EvqTexture direct;
+     EvqUpload upload;
++    EvqScanout scan;
+     EvqEglBinding owner, saved;
+     bool switched;
+     DisplayChangeListener dcl;
+@@ -37,6 +40,46 @@
+ 
+ static GPtrArray *egl_dpys;
+ 
++/* VAOs and FBOs belong to a context, unlike the shared texture names.
++ * A Windows mode set may replace virgl's current context at any flip. */
++typedef struct EvqDisplayGuard {
++    EvqEglBinding previous;
++    bool changed;
++} EvqDisplayGuard;
++
++static void evq_leave_display(EvqDisplayGuard *guard)
++{
++    EvqEglBinding b = guard->previous;
++
++    if (guard->changed && !eglMakeCurrent(b.display ? b.display : qemu_egl_display,
++                                         b.draw, b.read, b.context)) {
++        error_report_once("EVQ-Scanout could not restore renderer");
++    }
++}
++
++G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(EvqDisplayGuard, evq_leave_display)
++
++static bool evq_enter_display(EvqDisplayGuard *guard, egl_dpy *d)
++{
++    if (!d->scan.enabled || eglGetCurrentContext() == qemu_egl_rn_ctx) {
++        return true;
++    }
++    guard->previous = (EvqEglBinding) {
++        eglGetCurrentDisplay(), eglGetCurrentContext(),
++        eglGetCurrentSurface(EGL_DRAW), eglGetCurrentSurface(EGL_READ)
++    };
++    if (!eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE,
++                        EGL_NO_SURFACE, qemu_egl_rn_ctx)) {
++        d->scan.errors++;
++        error_report_once("EVQ-Scanout could not bind display context");
++        return false;
++    }
++    guard->changed = true;
++    return true;
++}
++
++
++
+ /* ------------------------------------------------------------------ */
+ 
+ /* A new publication or a lifetime change supersedes a late readback.
+@@ -79,9 +122,16 @@
+ static void egl_scanout_disable(DisplayChangeListener *dcl)
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++    g_auto(EvqDisplayGuard) guard = { 0 };
++
++    if (!evq_enter_display(&guard, edpy)) {
++        return;
++    }
+ 
+     evq_gl_detach(&edpy->direct);
+     evq_cancel_snapshot(edpy);
++    evq_scan_drop(&edpy->scan);
++    edpy->upload.external = false;
+     egl_fb_destroy(&edpy->guest_fb);
+     egl_fb_destroy(&edpy->blit_fb);
+ }
+@@ -96,6 +146,11 @@
+                                 void *d3d_tex2d)
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++    g_auto(EvqDisplayGuard) guard = { 0 };
++
++    if (!evq_enter_display(&guard, edpy)) {
++        return;
++    }
+ 
+     if (edpy->blit_fb.width != backing_width ||
+         edpy->blit_fb.height != backing_height) {
+@@ -104,6 +159,8 @@
+     }
+     evq_cancel_snapshot(edpy);
+     evq_upload_release(&edpy->upload);
++    evq_scan_drop(&edpy->scan);
++    edpy->upload.external = false;
+     edpy->y_0_top = backing_y_0_top;
+     edpy->upload.source = backing_id;
+     edpy->upload.available = backing_y_0_top && !x && !y &&
+@@ -126,11 +183,67 @@
+ 
+ #ifdef CONFIG_GBM
+ 
++static void evq_trim_external(EvqUpload *u)
++{
++    egl_dpy *d = container_of(u, egl_dpy, upload);
++    evq_scan_trim(&d->scan);
++}
++
+ static void egl_scanout_dmabuf(DisplayChangeListener *dcl,
+                                QemuDmaBuf *dmabuf)
+ {
+     uint32_t width, height, texture;
+ 
++    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++    g_auto(EvqDisplayGuard) guard = { 0 };
++
++    if (!evq_enter_display(&guard, edpy)) {
++        return;
++    }
++
++    if (edpy->scan.enabled) {
++        EvqScanout *s = &edpy->scan;
++        const uint32_t *strides, *offsets;
++        const int *fds;
++        int nf, ns, no;
++
++        width = qemu_dmabuf_get_width(dmabuf);
++        height = qemu_dmabuf_get_height(dmabuf);
++        fds = qemu_dmabuf_get_fds(dmabuf, &nf);
++        strides = qemu_dmabuf_get_strides(dmabuf, &ns);
++        offsets = qemu_dmabuf_get_offsets(dmabuf, &no);
++        if (!edpy->upload.external || edpy->blit_fb.width != width ||
++            edpy->blit_fb.height != height) {
++            evq_gl_detach(&edpy->direct);
++            evq_cancel_snapshot(edpy);
++            evq_upload_release(&edpy->upload);
++            egl_fb_destroy(&edpy->guest_fb);
++            egl_fb_destroy(&edpy->blit_fb);
++        }
++        edpy->upload.external = true;
++        edpy->upload.scan_cost = &s->cost;
++        edpy->upload.trim_external = evq_trim_external;
++        edpy->upload.available = false;
++        edpy->y_0_top = false;
++        /* The three array sizes are capacities. num_planes is the
++         * actual plane count, not the size of the four-slot arrays. */
++        if (nf < 1 || ns < 1 || no < 1 || offsets[0] ||
++            qemu_dmabuf_get_num_planes(dmabuf) != 1 ||
++            qemu_dmabuf_get_x(dmabuf) || qemu_dmabuf_get_y(dmabuf) ||
++            width != qemu_dmabuf_get_backing_width(dmabuf) ||
++            height != qemu_dmabuf_get_backing_height(dmabuf) ||
++            !evq_scan_import(s, fds[0], width, height, strides[0],
++                             qemu_dmabuf_get_fourcc(dmabuf))) {
++            s->errors++;
++            evq_scan_drop(s);
++            error_report_once("EVQ-Scanout rejected %ux%u fourcc=%08x "
++                              "planes=%u pitch=%u; revert guest Scanout",
++                              width, height, qemu_dmabuf_get_fourcc(dmabuf),
++                              qemu_dmabuf_get_num_planes(dmabuf),
++                              ns > 0 ? strides[0] : 0);
++        }
++        return;
++    }
+     egl_dmabuf_import_texture(dmabuf);
+     texture = qemu_dmabuf_get_texture(dmabuf);
+     if (!texture) {
+@@ -150,6 +263,11 @@
+ {
+     uint32_t width, height, texture;
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
++    g_auto(EvqDisplayGuard) guard = { 0 };
++
++    if (!evq_enter_display(&guard, edpy)) {
++        return;
++    }
+ 
+     if (dmabuf) {
+         egl_dmabuf_import_texture(dmabuf);
+@@ -205,8 +323,13 @@
+                               uint32_t w, uint32_t h)
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+-
+-    if (!edpy->guest_fb.texture || !edpy->ds) {
++    g_auto(EvqDisplayGuard) guard = { 0 };
++
++    if (!evq_enter_display(&guard, edpy)) {
++        return;
++    }
++
++    if ((!edpy->guest_fb.texture && !edpy->scan.input) || !edpy->ds) {
+         return;
+     }
+     assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
+@@ -217,14 +340,33 @@
+     }
+     evq_cancel_snapshot(edpy);
+     if (!edpy->blit_fb.texture) {
+-        egl_fb_setup_new_tex(&edpy->blit_fb, edpy->guest_fb.width,
+-                             edpy->guest_fb.height);
++        egl_fb_setup_new_tex(&edpy->blit_fb,
++            edpy->scan.input ? edpy->scan.w : edpy->guest_fb.width,
++            edpy->scan.input ? edpy->scan.h : edpy->guest_fb.height);
+     }
+     edpy->direct.begin = edpy->direct.tracing ? g_get_monotonic_time() : 0;
+     evq_next_target(edpy);
+     EvqUpload *u = &edpy->upload;
+     bool painted = false;
+-    if (u->pixels && u->available && !edpy->cursor_fb.texture &&
++    if (edpy->scan.input) {
++        EvqScanout *s = &edpy->scan;
++        uint64_t before = s->usec;
++        if (!evq_scan_draw(s, edpy->blit_fb.framebuffer,
++                           edpy->blit_fb.width, edpy->blit_fb.height)) {
++            s->errors++;
++            error_report_once("EVQ-Scanout unable to sample desktop");
++            return;
++        }
++        if (edpy->cursor_fb.texture) {
++            egl_texture_blend(edpy->gls, &edpy->blit_fb, &edpy->cursor_fb,
++                              true, edpy->pos_x, edpy->pos_y, 1.0, 1.0);
++        }
++        u->scan_frames++;
++        u->scan_last = s->usec - before;
++        u->scan_usec += u->scan_last;
++        u->scan_max = MAX(u->scan_max, u->scan_last);
++        painted = true;
++    } else if (u->pixels && u->available && !edpy->cursor_fb.texture &&
+         u->source == edpy->guest_fb.texture && u->w == edpy->blit_fb.width &&
+         u->h == edpy->blit_fb.height) {
+         painted = evq_upload_paint(u, edpy->blit_fb.texture);
+@@ -315,6 +457,11 @@
+ 
+         edpy = g_new0(egl_dpy, 1);
+         edpy->gls = qemu_gl_init_shader();
++        edpy->scan.enabled = idx == 0 &&
++            g_strcmp0(g_getenv("EVQ_LINEAR_SCANOUT"), "1") == 0;
++        if (edpy->scan.enabled) {
++            info_report("EVQ-Scanout armed on primary display");
++        }
+         ctx = g_new0(DisplayGLCtx, 1);
+         ctx->ops = &eglctx_ops;
+         edpy->ctx = ctx;
+@@ -332,6 +479,11 @@
+ 
+     for (guint i = 0; i < egl_dpys->len; i++) {
+         egl_dpy *edpy = g_ptr_array_index(egl_dpys, i);
++        g_auto(EvqDisplayGuard) guard = { 0 };
++
++        if (!evq_enter_display(&guard, edpy)) {
++            continue;
++        }
+ 
+         evq_gl_detach(&edpy->direct);
+         evq_cancel_snapshot(edpy);
+@@ -340,6 +492,7 @@
+         egl_fb_destroy(&edpy->guest_fb);
+         egl_fb_destroy(&edpy->cursor_fb);
+         egl_fb_destroy(&edpy->blit_fb);
++        evq_scan_close(&edpy->scan);
+         qemu_gl_fini_shader(edpy->gls);
+         g_free(edpy->ctx);
+         g_free(edpy);
+--- a/ui/evq_egl.inc
++++ b/ui/evq_egl.inc
+@@ -59,7 +59,8 @@
+         /* A TRANSFER after the last FLUSH can change the staging pixels.
+          * If the last published side is still reserved, keep its exact
+          * texture until unmap. Never recompose the unpublished G for it. */
+-        defer = busy && d->rotate && u->unpublished && u->pending;
++        defer = busy && d->rotate && (u->unpublished || u->external) &&
++                u->pending;
+         if (defer) {
+             u->pending->tex = tex;
+             u->pending->finish = evq_finish_snapshot;
+--- a/ui/evq_upload.h
++++ b/ui/evq_upload.h
+@@ -11,11 +11,21 @@
+  * async job. Pixels are gathered ONCE in place of vrend's temporary gather.
+  * No guest mapping or staging pointer may reach the encoder.
+  */
++typedef struct EvqScanCost {
++    bool reuse, fence;
++    uint64_t lookups, hits, evictions, bypass, pins, peak;
++    uint64_t import_us, max_import_us, hit_us, miss_us;
++    uint64_t draws, waits, ready, fallback, wait_us, max_wait_us;
++} EvqScanCost;
++
+ typedef struct EvqUpload {
+     uint8_t *pixels;
+     uint32_t w, h, source, names[2];
+     EvqArea need[2];
+-    bool available, blocked, unpublished;
++    bool available, blocked, unpublished, external;
++    EvqScanCost *scan_cost;
++    void (*trim_external)(struct EvqUpload *u);
++    uint64_t scan_frames, scan_usec, scan_max, scan_last;
+     struct EvqSnapshot *pending;
+     uint64_t transfers, full, gathered, uploads, uploaded, draws, skips;
+     uint64_t sessions, restores, errors, bypass, rows, multi, core;
+--- a/ui/evq_vnc_gl.inc
++++ b/ui/evq_vnc_gl.inc
+@@ -43,8 +43,12 @@
+         evq_avc_close(&vc->gl_encoder);
+         /* Refresh the backing surface exactly once before returning to
+          * bitmap consumers, including a new client on a static desktop. */
+-        if (vs->vd->evq_upload && vc->reserved && vc->async && tex->upload) {
++        if (vc->reserved && vc->async && tex->upload &&
++            (vs->vd->evq_upload || tex->upload->external)) {
+             tex->upload->pending = &vc->async->snapshot;
++        }
++        if (tex->upload && tex->upload->external && tex->upload->trim_external) {
++            tex->upload->trim_external(tex->upload);
+         }
+         tex->restore(tex, true, vc->reserved != 0);
+         vc->snapshots++;
+@@ -57,6 +61,24 @@
+     }
+     if (vs->vd->evq_upload && tex->upload) {
+         EvqUpload *u = tex->upload;
++        if (u->external && u->scan_cost) {
++            EvqScanCost *c = u->scan_cost;
++            info_report("EVQ-Import cache=%d lookups=%lu hits=%lu bypass=%lu"
++                        " evictions=%lu peak=%lu pinned=%lu total_us=%lu"
++                        " hit_us=%lu miss_us=%lu max_us=%lu",
++                        c->reuse, c->lookups, c->hits, c->bypass,
++                        c->evictions, c->peak, c->pins, c->import_us,
++                        c->hit_us, c->miss_us, c->max_import_us);
++            info_report("EVQ-Sync fence=%d draws=%lu waits=%lu ready=%lu"
++                        " fallback=%lu total_us=%lu max_us=%lu",
++                        c->fence, c->draws, c->waits, c->ready,
++                        c->fallback, c->wait_us, c->max_wait_us);
++            c->reuse = c->fence = false;
++        }
++        if (u->scan_frames) {
++            info_report("EVQ-Shared frames=%lu pass_us=%lu max_us=%lu",
++                        u->scan_frames, u->scan_usec, u->scan_max);
++        }
+         info_report("EVQ-Upload sessions=%lu transfers=%lu full=%lu"
+                     " gathered=%lu uploads=%lu uploaded=%lu draws=%lu"
+                     " idle=%lu bypass=%lu restores=%lu multi=%lu core=%lu errors=%lu",
+@@ -162,7 +184,17 @@
+     if (!vc->texture && vd->evq_upload && tex->upload) {
+         EvqUpload *u = tex->upload;
+         u->transfers = u->full = u->gathered = u->uploads = u->uploaded = 0;
+-        u->draws = 1;
++        u->draws = u->external ? 0 : 1;
++        /* Activate per-viewer policy only after exclusive admission.
++         * The first offer is cold and precedes these two timing windows. */
++        if (u->external && u->scan_cost) {
++            *u->scan_cost = (EvqScanCost) {
++                .reuse = vd->evq_scan_cache, .fence = vd->evq_scan_fence,
++                .pins = u->scan_cost->pins, .peak = u->scan_cost->pins,
++            };
++        }
++        u->scan_frames = u->external ? 1 : 0;
++        u->scan_usec = u->scan_max = u->external ? u->scan_last : 0;
+         u->sessions = u->restores = u->errors = u->bypass = u->skips = 0;
+         u->multi = u->core = 0;
+     }
+--- a/ui/virtio-gpu-virgl.c
++++ b/ui/virtio-gpu-virgl.c
+@@ -1166,6 +1166,16 @@
+         return;
+     }
+ 
++    if (ss.scanout_id == 0 &&
++        g_strcmp0(g_getenv("EVQ_LINEAR_SCANOUT"), "1") == 0 &&
++        (ss.offsets[0] || ss.r.x || ss.r.y || ss.width != ss.r.width ||
++         ss.height != ss.r.height || ss.width > 4096 || ss.height > 4096 ||
++         ss.strides[0] < ss.width * 4 || ss.strides[0] > 65536 ||
++         (uint64_t)ss.strides[0] * ss.height > res->base.blob_size)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "EVQ-Scanout unexpected layout\n");
++        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
++        return;
++    }
+     if (!virtio_gpu_scanout_blob_to_fb(&fb, &ss, res->base.blob_size)) {
+         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+         return;
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -3944,6 +3944,12 @@
+             .name = "evq-refresh",
+             .type = QEMU_OPT_BOOL,
+         },{
++            .name = "evq-scan-cache",
++            .type = QEMU_OPT_BOOL,
++        },{
++            .name = "evq-scan-fence",
++            .type = QEMU_OPT_BOOL,
++        },{
+             .name = "evq-upload",
+             .type = QEMU_OPT_BOOL,
+         },{
+@@ -4532,6 +4538,12 @@
+         error_setg(errp, "evq-upload requires evq-double");
+         return false;
+     }
++    vd->evq_scan_cache = qemu_opt_get_bool(opts, "evq-scan-cache", false);
++    vd->evq_scan_fence = qemu_opt_get_bool(opts, "evq-scan-fence", false);
++    if ((vd->evq_scan_cache || vd->evq_scan_fence) && !vd->evq_upload) {
++        error_setg(errp, "evq-scan-cache and evq-scan-fence require evq-upload");
++        return false;
++    }
+     vd->evq_submit = qemu_opt_get_bool(opts, "evq-submit", false);
+     if (vd->evq_submit && !vd->evq_double) {
+         error_setg(errp, "evq-submit requires evq-double");
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -189,6 +189,7 @@
+     bool evq_flow;
+     bool evq_gl;
+     bool evq_async, evq_double, evq_trace, evq_submit, evq_upload;
++    bool evq_scan_cache, evq_scan_fence;
+     unsigned evq_delay, evq_fail;
+ };
+ 
