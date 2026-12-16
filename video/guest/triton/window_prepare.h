@@ -28,12 +28,12 @@ static inline bool evq_prepare_extent(const char *text, evq_prepare_size *out)
     return true;
 }
 
-/* Independent one-use twins. A completed image remains eligible while the
+/* Two single-use video slots and an optional main window. A completed image remains eligible while the
  * other allocation is pending. No wait or replacement in the consumer. */
 static inline int evq_prepared_slot(unsigned matches, unsigned ready, unsigned pending)
 {
-    unsigned available = matches & ready & ~pending & 3u;
-    return (available & 1u) ? 0 : (available & 2u) ? 1 : -1;
+    unsigned available = matches & ready & ~pending;
+    return (available & 1u) ? 0 : (available & 2u) ? 1 : (available & 4u) ? 2 : -1;
 }
 
 static inline bool evq_prepare_expired(uint64_t start, uint64_t now)

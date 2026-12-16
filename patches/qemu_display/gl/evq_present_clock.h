@@ -30,13 +30,18 @@ static void evq_unregister(void)
 
 static BOOL CALLBACK evq_init(PINIT_ONCE once, PVOID arg, PVOID *ctx)
 {
+    BOOL enabled = FALSE;
     WCHAR file[MAX_PATH];
     DWORD w = GetModuleFileNameW(NULL, file, MAX_PATH);
     if (w && w < MAX_PATH) {
         WCHAR *base = wcsrchr(file, L'\\');
         evq_dwm = !_wcsicmp(base ? base + 1 : file, L"dwm.exe");
+        enabled = evq_dwm;
+#ifdef EVQ_WINDOW_CHAIN
+        enabled |= !_wcsicmp(base ? base + 1 : file, L"msedge.exe");
+#endif
     }
-    if (evq_dwm && !EventRegister(&evq_present_guid, NULL, NULL, &evq_reg)) {
+    if (enabled && !EventRegister(&evq_present_guid, NULL, NULL, &evq_reg)) {
         if (atexit(evq_unregister)) {
             EventUnregister(evq_reg);
             evq_reg = 0;
@@ -55,7 +60,7 @@ static LONGLONG evq_qpc(void)
 static EvqPresentClock *evq_clock_start(EvqPresentClock *row)
 {
     InitOnceExecuteOnce(&evq_once, evq_init, NULL, NULL);
-    if (!evq_reg || !EventEnabled(evq_reg, &evq_event)) {
+    if (!evq_dwm || !evq_reg || !EventEnabled(evq_reg, &evq_event)) {
         return NULL;
     }
     row->dwm = evq_dwm;

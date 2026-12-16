@@ -17,6 +17,11 @@ static struct {
     EVENT_TRACE_PROPERTIES p;
     wchar_t logger[128], file[MAX_PATH];
 } props;
+#ifdef EVQ_CAPTURE_WINDOWS
+#include "evq_window_chain.h"
+static FILE *chain;
+static unsigned chain_count;
+#endif
 static FILE *out;
 static unsigned count;
 static LARGE_INTEGER freq;
@@ -24,6 +29,19 @@ static LARGE_INTEGER freq;
 static void WINAPI record(EVENT_RECORD *ev)
 {
     if (external) onset_record(&ev->EventHeader);
+#ifdef EVQ_CAPTURE_WINDOWS
+    if (chain && IsEqualGUID(&ev->EventHeader.ProviderId, &evq_present_guid) &&
+        ev->EventHeader.EventDescriptor.Id == 2 &&
+        ev->UserDataLength == sizeof(EvqChainRow)) {
+        EvqChainRow item;
+        memcpy(&item, ev->UserData, sizeof(item));
+        fprintf(chain,"%lld,%lu,%lu,%lu,%llu,%lu,%lu,%lu,%lld,%lld\n",
+                freq.QuadPart,ev->EventHeader.ProcessId,ev->EventHeader.ThreadId,
+                item.kind,item.key,item.width,item.height,item.seq,item.start,item.end);
+        chain_count++;
+        return;
+    }
+#endif
     if (!IsEqualGUID(&ev->EventHeader.ProviderId, &evq_present_guid) ||
         ev->EventHeader.EventDescriptor.Id != 1 ||
         ev->UserDataLength != sizeof(EvqPresentClock)) {
@@ -69,6 +87,12 @@ int wmain(int argc, WCHAR **argv)
     wcscat(header, L".events.csv");
     if (GetFileAttributesW(argv[2]) != INVALID_FILE_ATTRIBUTES ||
         (both && GetFileAttributesW(header) != INVALID_FILE_ATTRIBUTES)) return 4;
+#ifdef EVQ_CAPTURE_WINDOWS
+    WCHAR target[MAX_PATH + 16];
+    wcscpy(target,file);
+    wcscat(target,L".chain.csv");
+    if (both && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) return 4;
+#endif
     wcscat(file, L".etl");
     ULARGE_INTEGER space;
     if (GetDiskFreeSpaceExW(L"C:\\", &space, NULL, NULL))
@@ -118,6 +142,13 @@ int wmain(int argc, WCHAR **argv)
         if (!external) { fclose(out); CloseTrace(input); return 13; }
         fputs("qpc,provider,id,version,opcode,pid,tid\n", external);
     }
+#ifdef EVQ_CAPTURE_WINDOWS
+    if (both) {
+        chain = _wfopen(target, L"wb");
+        if (!chain) { fclose(out); fclose(external); CloseTrace(input); return 11; }
+        fputs("hz,pid,tid,kind,key,width,height,seq,start,end\n",chain);
+    }
+#endif
     rc = ProcessTrace(&input,1,NULL,NULL);
     CloseTrace(input);
     int ok = !ferror(out) && !rc && count;
@@ -127,6 +158,13 @@ int wmain(int argc, WCHAR **argv)
         if (fclose(external)) ok = 0;
         serial("EXTERNAL", event_count);
     }
+#ifdef EVQ_CAPTURE_WINDOWS
+    if (chain) {
+        if (ferror(chain) || !chain_count) ok = 0;
+        if (fclose(chain)) ok = 0;
+        serial("CHAIN", chain_count);
+    }
+#endif
     serial("ROWS",count);
     if (ok) DeleteFileW(file);
     return ok ? 0 : 10;

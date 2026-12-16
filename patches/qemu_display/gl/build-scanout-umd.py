@@ -60,10 +60,26 @@ def stage(video, root, present_clock=False):
     return dst, expected
 
 
+def enable_chain(src):
+    """Use only the isolated copy after prepare.py verified the full pinned tree."""
+    for name in ("evq_window_chain.h", "evq_window_chain.inc", "instrument_window.py"):
+        shutil.copyfile(HERE / name, src / name)
+    build = src / "build-umd.sh"
+    script = build.read_text()
+    entry = 'python3 "$HERE/prepare.py" "$MESA" "$VGPU" "$OUT/stage"'
+    if script.count(entry) != 1:
+        raise ValueError("unexpected Triton build layout")
+    build.write_text(script.replace(entry, entry + '\npython3 -B "$HERE/instrument_window.py" "$OUT/stage"'))
+    clock = src / "evq_present_clock.h"
+    clock.write_text("#define EVQ_WINDOW_CHAIN 1\n" + clock.read_text())
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--present-clock", action="store_true",
                      help="include opt-in DWM primary timing events in a lab UMD")
+    cli.add_argument("--window-chain", action="store_true",
+                     help="trace Edge and DWM resource identities in the private timing build")
     cli.add_argument("paths", nargs=5, type=Path, metavar="PATH",
                      help="Mesa, vgpu3d, DDK, Vulkan include, new output directory")
     options = cli.parse_args()
@@ -72,8 +88,19 @@ def main():
         cli.error("use a new output directory")
     args[-1].parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args[-1].parent) as tmp:
-        src, expected = stage(HERE.parents[2] / "video", Path(tmp), options.present_clock)
+        src, expected = stage(HERE.parents[2] / "video", Path(tmp), options.present_clock or options.window_chain)
+        if options.window_chain:
+            enable_chain(src)
         subprocess.run(["bash", str(src / "build-umd.sh"), *map(str, args)], check=True)
+    if options.window_chain:
+        root = args[-1] / "stage"
+        hashes = json.loads((root / "window-chain.json").read_bytes())
+        if hashes[DXGI][0] != expected or len(hashes) != 5:
+            raise ValueError("unexpected chain input")
+        for name, (_, digest) in hashes.items():
+            if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+                raise ValueError("instrumented source changed: " + name)
+        expected = hashes[DXGI][1]
     if hashlib.sha256((args[-1] / "stage" / DXGI).read_bytes()).hexdigest() != expected:
         raise ValueError("scanout gate missing")
 

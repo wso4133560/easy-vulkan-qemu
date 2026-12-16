@@ -26,11 +26,11 @@ struct window_spare {
     unsigned count, next;
     BOOL hint, dual, defer, prefetch;
     LONG probes, submitted;
-    evq_prepare_size extent;
+    evq_prepare_size extent, main_size;
     ULONGLONG first_hint;
     BOOL expired;
     D3D11_TEXTURE2D_DESC outer;
-    struct spare_slot slot[2];
+    struct spare_slot slot[3];
 };
 
 /* An opt-in on the existing GPU path. Do not stack speculative policies. */
@@ -61,18 +61,18 @@ static const evq_prepare_size *spare_extent(void)
  * is still in flight. Release COM objects outside the pool lock. */
 static void spare_expire(struct window_spare *s)
 {
-    ID3D11Texture2D *retired[2] = {NULL, NULL};
+    ID3D11Texture2D *retired[3] = {0};
     AcquireSRWLockExclusive(&s->lock);
     if (s->submitted && !s->expired && evq_prepare_expired(s->first_hint, GetTickCount64())) {
         s->expired = TRUE;
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < s->count; ++i) {
             retired[i] = s->slot[i].ready;
             s->slot[i].ready = NULL;
         }
         InterlockedExchange(&s->probes, 12);
     }
     ReleaseSRWLockExclusive(&s->lock);
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < s->count; ++i)
         if (retired[i]) ID3D11Texture2D_Release(retired[i]);
 }
 
@@ -146,10 +146,24 @@ static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_
     s->defer = s->dual && vgpuWindowDeferEnabled();
     s->prefetch = s->defer && vgpuWindowLayoutEnabled();
     s->count = (extent || s->dual || vgpuWindowPairEnabled()) ? 2 : 1;
+    /* A controlled player may know its upcoming outer surface too.
+     * Only the first one is prepared. Never fill the later chain. */
+    if (extent) {
+        char value[16];
+        DWORD n = GetEnvironmentVariableA("EVQ_WINDOW_MAIN", value, sizeof(value));
+        if (n && n < sizeof(value) && evq_prepare_extent(value, &s->main_size) &&
+            s->main_size.width >= extent->width && s->main_size.height >= extent->height &&
+            (s->main_size.width != extent->width || s->main_size.height != extent->height))
+            s->count = 3;
+    }
     for (unsigned i=0; i<s->count; ++i) {
         s->slot[i].owner = s;
         s->slot[i].work = CreateThreadpoolWork(spare_prepare, &s->slot[i], NULL);
         if (!s->slot[i].work) {
+            if (i == 2) {
+                s->count = 2;
+                break;
+            }
             spare_destroy(s);
             return NULL;
         }
@@ -225,7 +239,7 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
     if (launch) SubmitThreadpoolWork(launch->work);
     if (start && s->extent.width)
         vgpuAv1TraceEnd(start, 56, 4, d->BindFlags, d->Format, d->Width, d->Height);
-    BOOL busy = s->count == 2 ? !!(pending & matches) : !!pending;
+    BOOL busy = s->count >= 2 ? !!(pending & matches) : !!pending;
     vgpuAv1TraceEnd(start, image ? 45 : 46, busy, index, d->Format, d->Width, d->Height);
     return image;
 }
@@ -309,13 +323,19 @@ static void spare_video_pair(struct window_spare *s, UINT fw, UINT fh)
     d.Height = s->extent.height;
     s->submitted = 1;
     s->first_hint = GetTickCount64();
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < s->count; ++i) {
+        if (i == 2) {
+            d.Width = s->main_size.width;
+            d.Height = s->main_size.height;
+        }
         s->slot[i].desc = d;
         s->slot[i].pending = TRUE;
         SubmitThreadpoolWork(s->slot[i].work);
     }
     ReleaseSRWLockExclusive(&s->lock);
-    vgpuAv1TraceEnd(start, 56, 3, d.BindFlags, d.Format, d.Width, d.Height);
+    vgpuAv1TraceEnd(start, 56, 3, d.BindFlags, d.Format, s->extent.width, s->extent.height);
+    if (s->count == 3)
+        vgpuAv1TraceEnd(start, 56, 5, d.BindFlags, d.Format, d.Width, d.Height);
 }
 
 /* Observe the existing rendering geometry while the application still

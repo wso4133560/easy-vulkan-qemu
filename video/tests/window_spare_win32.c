@@ -195,6 +195,7 @@ int main(void)
     vgpuWindowSpareDestroy(&dev);
     CHECK(!live);
     pair = hint = dual = prefetch = FALSE;
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN","off"));
     prepare_test = TRUE;
     evq_prepare_size disabled = {0};
     CHECK(SetEnvironmentVariableA("EVQ_WINDOW_PREPARE","off"));
@@ -268,6 +269,37 @@ int main(void)
     vgpuWindowSpareDestroy(&dev);
     CHECK(!live && !dev.WindowSpare);
     puts("Window preparation PASS (pair, pending, mismatch, partial failure, expiry, device isolation, teardown)");
+    /* Preserve the two independent video slots, and consume the optional
+     * main-window image at most once. Do not block on an unfinished slot. */
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN","1024x736"));
+    c = a; c.Height = 720;
+    baseline = creates;
+    ResetEvent(proceed);
+    s = spare_for(&dev,&c);
+    CHECK(s && s->count==3 && !take_plain(s,&c));
+    vgpuWindowVideoHint(&dev,1280,720);
+    CHECK(!take_plain(s,&a) && !take_plain(s,&b));
+    SetEvent(proceed); drain(s);
+    CHECK(creates==baseline+3 && live==3 && !take_plain(s,&c));
+    D3D11_TEXTURE2D_DESC wrong = a;
+    wrong.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    CHECK(!take_plain(s,&wrong) && live==3);
+    take(s,&a); take(s,&b); take(s,&b);
+    CHECK(!take_plain(s,&a));
+    vgpuWindowVideoHint(&dev,1280,720); drain(s);
+    CHECK(!live && creates==baseline+3);
+    vgpuWindowSpareDestroy(&dev);
+    s=spare_for(&dev,&c); CHECK(!take_plain(s,&c));
+    vgpuWindowVideoHint(&dev,1280,720); drain(s);
+    take(s,&b); take(s,&b); CHECK(live==1);
+    s->first_hint=GetTickCount64()-1000;
+    CHECK(!take_plain(s,&a) && !live);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN","960x540"));
+    s=spare_for(&dev,&a); CHECK(s && s->count==2);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN","off"));
+    puts("Main window PASS (bounded, pending, exact, expired, no refill)");
     CloseHandle(entered); CloseHandle(proceed);
     puts("Windows pool PASS: pending, exact descriptor, two sizes, failure/retry, eviction, teardown, single slot, scissor and viewport hints");
     return 0;
