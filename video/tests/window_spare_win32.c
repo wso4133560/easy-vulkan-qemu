@@ -271,6 +271,7 @@ int main(void)
     puts("Window preparation PASS (pair, pending, mismatch, partial failure, expiry, device isolation, teardown)");
     /* Preserve the two independent video slots, and consume the optional
      * main-window image at most once. Do not block on an unfinished slot. */
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN_LAYOUT","0"));
     CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN","1024x736"));
     c = a; c.Height = 720;
     baseline = creates;
@@ -295,6 +296,44 @@ int main(void)
     s->first_hint=GetTickCount64()-1000;
     CHECK(!take_plain(s,&a) && !live);
     vgpuWindowSpareDestroy(&dev);
+    /* Only the optional third entry may carry its private row layout. */
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN_LAYOUT","1"));
+    for (unsigned scenario=0; scenario<4; ++scenario) {
+        layout_fail = scenario==1;
+        s=spare_for(&dev,&c); CHECK(s && !take_plain(s,&c));
+        vgpuWindowVideoHint(&dev,1280,720);
+        drain(s);
+        take(s,&b); take(s,&b);
+        CHECK(!take_plain(s,&wrong) && live==1);
+        if (scenario==2) s->slot[2].layout.owner=&dev;
+        if (scenario==3) s->slot[2].layout.pitch=0;
+        struct evq_window_layout acquired={0};
+        ID3D11Texture2D *texture=spare_take(s,&a,&acquired);
+        CHECK(texture && !s->slot[2].layout.owner && live==1);
+        if (!scenario) {
+            CHECK(evq_layout_matches(&acquired,texture));
+            CHECK(acquired.pitch==8192 && acquired.offset==64);
+            CHECK(!evq_layout_matches(&acquired,&dev));
+        } else {
+            CHECK(!acquired.owner && !acquired.pitch);
+        }
+        release_mock(texture);
+        CHECK(!take_plain(s,&a) && !live);
+        vgpuWindowSpareDestroy(&dev);
+    }
+    layout_fail=FALSE;
+    s=spare_for(&dev,&c); CHECK(!take_plain(s,&c));
+    vgpuWindowVideoHint(&dev,1280,720); drain(s);
+    s->first_hint=GetTickCount64()-1000;
+    CHECK(!take_plain(s,&a) && !live && !s->slot[2].layout.owner);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN_LAYOUT","10"));
+    s=spare_for(&dev,&c); CHECK(!take_plain(s,&c));
+    vgpuWindowVideoHint(&dev,1280,720); drain(s);
+    take(s,&a); take(s,&b); take(s,&b);
+    vgpuWindowSpareDestroy(&dev);
+    CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN_LAYOUT","0"));
+    puts("Prepared main layout PASS (owner, pitch, failure, expiry, exact opt-in)");
     CHECK(SetEnvironmentVariableA("EVQ_WINDOW_MAIN","960x540"));
     s=spare_for(&dev,&a); CHECK(s && s->count==2);
     vgpuWindowSpareDestroy(&dev);

@@ -19,14 +19,14 @@ typedef struct OnsetIds {
     BOOLEAN include;
     BYTE reserved;
     USHORT count;
-    USHORT ids[4];
+    USHORT ids[32];
 } OnsetIds;
 
 static ULONG enable_ids(TRACEHANDLE session, const GUID *id, ULONGLONG mask,
                         OnsetIds ids)
 {
     EVENT_FILTER_DESCRIPTOR desc = {
-        (ULONGLONG)(ULONG_PTR)&ids, sizeof(ids), 0x80000200UL
+        (ULONGLONG)(ULONG_PTR)&ids, (ULONG)(offsetof(OnsetIds,ids)+ids.count*sizeof(USHORT)), 0x80000200UL
     };
     ENABLE_TRACE_PARAMETERS parameters = {0};
     parameters.Version = 2;
@@ -36,17 +36,26 @@ static ULONG enable_ids(TRACEHANDLE session, const GUID *id, ULONGLONG mask,
                           TRACE_LEVEL_VERBOSE, mask, 0, 1000, &parameters);
 }
 
+#ifdef EVQ_CAPTURE_HANDOFF
+#include "handoff_events.h"
+#endif
+
 static ULONG enable_onset(TRACEHANDLE session)
 {
     /* DWM schedule present, process present history, schedule surface update.
      * DXGI Present and PresentMultiplaneOverlay start/stop. */
+#ifdef EVQ_CAPTURE_HANDOFF
+    ULONG rc = enable_handoff(session);
+#else
     ULONG rc = enable_ids(session, &dwm_core, 0x81,
                           (OnsetIds){TRUE, 0, 4, {15, 16, 64, 196}});
+#endif
     if (rc) return rc;
     return enable_ids(session, &dxgi_runtime, 2,
                       (OnsetIds){TRUE, 0, 4, {42, 43, 55, 56}});
 }
 
+#ifndef EVQ_CAPTURE_HANDOFF
 static void onset_record(const EVENT_HEADER *h)
 {
     const char *provider = NULL;
@@ -61,6 +70,8 @@ static void onset_record(const EVENT_HEADER *h)
             h->ProcessId, h->ThreadId);
     event_count++;
 }
+
+#endif
 
 /* Map the temporary browser's children during the inter-play pause.
  * Only record msedge.exe PIDs, parents and the snapshot clock. */

@@ -28,7 +28,7 @@ struct window_spare {
     LONG probes, submitted;
     evq_prepare_size extent, main_size;
     ULONGLONG first_hint;
-    BOOL expired;
+    BOOL expired, main_layout;
     D3D11_TEXTURE2D_DESC outer;
     struct spare_slot slot[3];
 };
@@ -67,6 +67,7 @@ static void spare_expire(struct window_spare *s)
         s->expired = TRUE;
         for (unsigned i = 0; i < s->count; ++i) {
             retired[i] = s->slot[i].ready;
+            s->slot[i].layout = (struct evq_window_layout){0};
             s->slot[i].ready = NULL;
         }
         InterlockedExchange(&s->probes, 12);
@@ -89,7 +90,10 @@ static void CALLBACK spare_prepare(PTP_CALLBACK_INSTANCE instance, PVOID arg, PT
     vgpuAv1TraceEnd(start, 44, SUCCEEDED(hr) && image, (UINT)(c - s->slot), c->desc.Format,
                     c->desc.Width, c->desc.Height);
     struct evq_window_layout layout = {0};
-    if (SUCCEEDED(hr) && image && s->prefetch) {
+    /* Only the unpublished image is queried. No pool lock is held
+     * across a driver call. Keep the two video slots unchanged. */
+    BOOL main_query = s->main_layout && c == &s->slot[2];
+    if (SUCCEEDED(hr) && image && (s->prefetch || main_query)) {
         const UINT64 t = vgpuAv1TraceBegin();
         const BOOL valid = vgpuWindowPrepareLayout(image, &layout);
         if (!valid) layout = (struct evq_window_layout){0};
@@ -103,7 +107,7 @@ static void CALLBACK spare_prepare(PTP_CALLBACK_INSTANCE instance, PVOID arg, PT
         c->ready = image;
         image = NULL;
     }
-    c->layout = layout;
+    c->layout = c->ready ? layout : (struct evq_window_layout){0};
     c->pending = FALSE;
     ReleaseSRWLockExclusive(&s->lock);
     if (image) ID3D11Texture2D_Release(image);
@@ -153,8 +157,11 @@ static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_
         DWORD n = GetEnvironmentVariableA("EVQ_WINDOW_MAIN", value, sizeof(value));
         if (n && n < sizeof(value) && evq_prepare_extent(value, &s->main_size) &&
             s->main_size.width >= extent->width && s->main_size.height >= extent->height &&
-            (s->main_size.width != extent->width || s->main_size.height != extent->height))
+            (s->main_size.width != extent->width || s->main_size.height != extent->height)) {
             s->count = 3;
+            n = GetEnvironmentVariableA("EVQ_WINDOW_MAIN_LAYOUT", value, sizeof(value));
+            s->main_layout = n == 1 && value[0] == '1';
+        }
     }
     for (unsigned i=0; i<s->count; ++i) {
         s->slot[i].owner = s;
@@ -162,6 +169,7 @@ static struct window_spare *spare_for(PTRITON_DEVICE dev, const D3D11_TEXTURE2D_
         if (!s->slot[i].work) {
             if (i == 2) {
                 s->count = 2;
+                s->main_layout = FALSE;
                 break;
             }
             spare_destroy(s);
@@ -198,6 +206,12 @@ static ID3D11Texture2D *spare_take(struct window_spare *s, const D3D11_TEXTURE2D
             index = (unsigned)hit;
             image = s->slot[index].ready;
             s->slot[index].ready = NULL;
+            /* Never infer pitch from another resource with the same extent.
+             * A layout miss preserves the texture hit and synchronous query. */
+            if (index == 2 && s->main_layout &&
+                evq_layout_matches(&s->slot[index].layout, image))
+                *out = s->slot[index].layout;
+            s->slot[index].layout = (struct evq_window_layout){0};
             if (!(pending | (ready & ~(1u << index))))
                 InterlockedExchange(&s->probes, 12);
         }

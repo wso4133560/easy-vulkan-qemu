@@ -28,7 +28,11 @@ static LARGE_INTEGER freq;
 
 static void WINAPI record(EVENT_RECORD *ev)
 {
+#ifdef EVQ_CAPTURE_HANDOFF
+    if (external) handoff_record(ev);
+#else
     if (external) onset_record(&ev->EventHeader);
+#endif
 #ifdef EVQ_CAPTURE_WINDOWS
     if (chain && IsEqualGUID(&ev->EventHeader.ProviderId, &evq_present_guid) &&
         ev->EventHeader.EventDescriptor.Id == 2 &&
@@ -140,7 +144,11 @@ int wmain(int argc, WCHAR **argv)
     if (both) {
         external = _wfopen(header, L"wb");
         if (!external) { fclose(out); CloseTrace(input); return 13; }
+#ifdef EVQ_CAPTURE_HANDOFF
+        fputs("qpc,provider,id,version,opcode,pid,tid,bytes,key,surface,count,state,width,height,producer\n", external);
+#else
         fputs("qpc,provider,id,version,opcode,pid,tid\n", external);
+#endif
     }
 #ifdef EVQ_CAPTURE_WINDOWS
     if (both) {
