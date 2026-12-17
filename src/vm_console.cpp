@@ -8,6 +8,9 @@
 #include <QTcpSocket>
 #include <QWheelEvent>
 #include <QtEndian>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 #include <utility>
 
@@ -154,6 +157,10 @@ VmConsole::VmConsole(QWidget *parent)
     setMouseTracking(true);
     setAttribute(Qt::WA_OpaquePaintEvent);
     m_handshakeTimer.setSingleShot(true);
+#ifdef Q_OS_WIN
+    connect(&m_desktopPoll, &QTimer::timeout, this, &VmConsole::pollDesktop);
+    connect(&m_desktopWake, &QWinEventNotifier::activated, this, &VmConsole::pollDesktop);
+#endif
     connect(&m_handshakeTimer, &QTimer::timeout, this, [this] {
         fail(tr("等待 QEMU 控制台握手超时。"));
     });
@@ -161,6 +168,9 @@ VmConsole::VmConsole(QWidget *parent)
 
 VmConsole::~VmConsole()
 {
+#ifdef Q_OS_WIN
+    closeDesktopWake();
+#endif
     if (m_socket) {
         // QAbstractSocket can emit disconnected while QObject destroys its children.
         m_socket->disconnect(this);
@@ -168,9 +178,89 @@ VmConsole::~VmConsole()
     }
 }
 
-void VmConsole::connectToLocalHost(quint16 port)
+QSize VmConsole::frameSize() const
+{
+#ifdef Q_OS_WIN
+    if (m_usingGpu) return m_gpu.frameSize();
+#endif
+    return m_framebuffer.size();
+}
+
+QImage VmConsole::snapshot()
+{
+#ifdef Q_OS_WIN
+    if (m_usingGpu) return m_gpu.snapshot();
+#endif
+    return m_framebuffer;
+}
+
+#ifdef Q_OS_WIN
+bool VmConsole::publishRecording(const QByteArray &id)
+{
+    return m_connected && m_gpu.publishRecording(id, m_usingGpu ? nullptr : &m_framebuffer);
+}
+
+void VmConsole::closeDesktopWake()
+{
+    if (auto handle = m_desktopWake.handle()) {
+        m_desktopWake.setEnabled(false);
+        m_desktopWake.setHandle(nullptr);
+        CloseHandle(handle);
+    }
+}
+
+void VmConsole::pollDesktop()
+{
+    if (!m_connected || m_framebuffer.isNull()) return;
+    const auto key = m_notice.next(m_desktopView);
+    if (!key.isEmpty()) {
+        // RFB DesktopSize is deferred while pixel requests are suspended.
+        // The new NT texture is authoritative for live display and input.
+        const auto previous = frameSize();
+        if (m_gpu.consume(key, QSize())) {
+            if (previous != m_gpu.frameSize()) m_lastPointer = UnsetPointer;
+            m_lastDesktop.start();
+            if (!std::exchange(m_usingGpu, true)) {
+                // Keep a timer for idle detection, missed notifications and
+                // older renderers. New frames normally wake Qt immediately.
+                m_desktopPoll.start(16);
+                emit transportChanged();
+            }
+            ++m_revision;
+            update();
+            return;
+        }
+        if (m_usingGpu) fallbackGpu();
+        return;
+    }
+    if (m_usingGpu && m_lastDesktop.hasExpired(2000)) fallbackGpu();
+}
+
+void VmConsole::fallbackGpu()
+{
+    m_gpu.reset();
+    if (!m_desktopView.isEmpty()) m_desktopPoll.start(100);
+    m_usingGpu = m_preferGpu = false;
+    m_framebuffer.fill(Qt::black);
+    emit transportChanged();
+    sendEncodings();
+    requestFramebuffer(false);
+}
+#endif
+
+void VmConsole::connectToLocalHost(quint16 port, bool preferShared, bool preferGpu,
+                                   const QByteArray &desktopView)
 {
     disconnectFromHost();
+#ifdef Q_OS_WIN
+    if (preferGpu && desktopView.size() == 16) m_desktopView = desktopView;
+    m_preferShared = preferShared && m_desktopView.isEmpty();
+    m_wantGpu = m_preferGpu = m_preferShared && preferGpu;
+#else
+    Q_UNUSED(desktopView);
+    Q_UNUSED(preferShared);
+    Q_UNUSED(preferGpu);
+#endif
     if (port == 0) {
         emit connectionError(tr("控制台端口无效。"));
         return;
@@ -230,6 +320,18 @@ void VmConsole::closeSocket(bool graceful)
     m_handshakeTimer.stop();
     m_phase = Phase::Version;
     m_framebuffer = {};
+    m_revision = 0;
+    m_usingShared = false;
+#ifdef Q_OS_WIN
+    m_sharedReader.reset();
+    m_desktopPoll.stop();
+    closeDesktopWake();
+    m_desktopView.clear();
+    m_notice.reset();
+    m_gpu.reset();
+    m_usingGpu = m_wantGpu = m_preferGpu = m_refreshAfterRaw = false;
+    m_preferShared = false;
+#endif
     m_pressedKeys.clear();
     m_absolutePointer = true;
     m_lastPointer = UnsetPointer;
@@ -339,6 +441,42 @@ bool VmConsole::readMessage()
     case Phase::RawPixels:
         return readRawRow();
 
+#ifdef Q_OS_WIN
+    case Phase::GpuNotice:
+        if (available < 16) return false;
+        if (!m_gpu.consume(m_socket->read(16), m_framebuffer.size())) {
+            m_phase = Phase::ServerMessage;
+            fallbackGpu();
+            return true;
+        }
+        if (!m_usingGpu) {
+            m_usingGpu = true;
+            emit transportChanged();
+        }
+        m_updateHasPixels = true;
+        finishRectangle();
+        return true;
+    case Phase::SharedNotice:
+        if (available < WinFrameReader::NoticeBytes) {
+            return false;
+        }
+        if (!m_sharedReader.consume(m_socket->read(WinFrameReader::NoticeBytes), m_framebuffer)) {
+            // A stale, truncated or inaccessible view cannot be used as a delta base.
+            m_sharedReader.reset();
+            m_preferShared = false;
+            m_framebuffer.fill(Qt::black);
+            setUsingShared(false);
+            m_phase = Phase::ServerMessage;
+            sendEncodings();
+            requestFramebuffer(false);
+            return true;
+        }
+        setUsingShared(true);
+        m_updateHasPixels = true;
+        finishRectangle();
+        return true;
+#endif
+
     case Phase::ServerCutText:
         if (!discardMetadata()) {
             return false;
@@ -371,20 +509,49 @@ void VmConsole::finishHandshake()
     const QByteArray pixelFormat = QByteArray::fromHex("000000002018000100ff00ff00ff100800000000");
     send(pixelFormat); // 32-bit little endian, 24-bit RGB, B/G/R shifts 0/8/16.
 
-    QByteArray encodings(16, '\0');
-    encodings[0] = 2;
-    qToBigEndian<quint16>(3, encodings.data() + 2);
-    qToBigEndian<qint32>(RawEncoding, encodings.data() + 4);
-    qToBigEndian<qint32>(DesktopSizeEncoding, encodings.data() + 8);
-    qToBigEndian<qint32>(QemuPointerModeEncoding, encodings.data() + 12);
-    send(encodings);
+    sendEncodings();
     requestFramebuffer(false);
 
     if (m_socket) {
         m_handshakeTimer.stop();
         m_connected = true;
+#ifdef Q_OS_WIN
+        if (!m_desktopView.isEmpty()) {
+            const auto name = QStringLiteral("Local\\EVQWake-") + QString::fromLatin1(m_desktopView.toHex());
+            if (auto handle = CreateEventW(nullptr, FALSE, FALSE, reinterpret_cast<LPCWSTR>(name.utf16()))) {
+                m_desktopWake.setHandle(handle);
+                m_desktopWake.setEnabled(true);
+            }
+            m_desktopPoll.start(100);
+        }
+#endif
         update();
         emit connectedChanged(true);
+    }
+}
+
+void VmConsole::sendEncodings()
+{
+    QList<qint32> choices{RawEncoding, DesktopSizeEncoding, QemuPointerModeEncoding};
+#ifdef Q_OS_WIN
+    if (m_preferShared) {
+        choices.prepend(WinFrameReader::Encoding);
+        if (m_preferGpu) choices.prepend(WinGpuView::Encoding);
+    }
+#endif
+    QByteArray encodings(4 + choices.size() * 4, '\0');
+    encodings[0] = 2;
+    qToBigEndian<quint16>(choices.size(), encodings.data() + 2);
+    for (qsizetype i = 0; i < choices.size(); ++i) {
+        qToBigEndian<qint32>(choices[i], encodings.data() + 4 + i * 4);
+    }
+    send(encodings);
+}
+
+void VmConsole::setUsingShared(bool active)
+{
+    if (std::exchange(m_usingShared, active) != active) {
+        emit transportChanged();
     }
 }
 
@@ -412,7 +579,7 @@ bool VmConsole::readServerMessage()
     case 2: // Bell
         m_socket->skip(1);
         return true;
-    case 3: { // ServerCutText. The console does not share the host clipboard.
+    case 3: { // Clipboard synchronization uses a separate opt-in channel.
         if (m_socket->bytesAvailable() < 8) {
             return false;
         }
@@ -442,7 +609,30 @@ bool VmConsole::readRectangle()
     const int height = readU16(header, 6);
     const qint32 encoding = qFromBigEndian<qint32>(header.constData() + 8);
     switch (encoding) {
+#ifdef Q_OS_WIN
+    case WinGpuView::Encoding:
+        if (!m_preferGpu || m_remainingRectangles != 1 || x || y
+            || QSize(width, height) != m_framebuffer.size()) {
+            fail(tr("共享纹理通知不匹配。"));
+            return false;
+        }
+        m_phase = Phase::GpuNotice;
+        return true;
+    case WinFrameReader::Encoding:
+        if (!m_preferShared || m_remainingRectangles != 1 || x || y
+            || QSize(width, height) != m_framebuffer.size()) {
+            fail(tr("共享画面通知与控制台状态不匹配。"));
+            return false;
+        }
+        m_preferGpu = false;
+        m_phase = Phase::SharedNotice;
+        return true;
+#endif
     case RawEncoding:
+#ifdef Q_OS_WIN
+        if (m_preferGpu) m_refreshAfterRaw = true;
+#endif
+        setUsingShared(false);
         m_rectangle = QRect(x, y, width, height);
         if (m_rectangle.isEmpty() || !m_framebuffer.rect().contains(m_rectangle)) {
             fail(tr("QEMU 控制台发送了超出画面范围的像素数据。"));
@@ -505,6 +695,12 @@ bool VmConsole::resizeFramebuffer(int width, int height)
         fail(tr("QEMU 控制台发送了无效或过大的画面尺寸。"));
         return false;
     }
+#ifdef Q_OS_WIN
+    if (m_desktopView.isEmpty()) {
+        m_gpu.reset();
+        if (std::exchange(m_usingGpu, false)) emit transportChanged();
+    }
+#endif
     m_framebuffer = QImage(width, height, QImage::Format_RGB32);
     if (m_framebuffer.isNull()) {
         fail(tr("无法为 QEMU 控制台分配画面内存。"));
@@ -527,6 +723,20 @@ void VmConsole::finishRectangle()
 void VmConsole::finishUpdate()
 {
     m_phase = Phase::ServerMessage;
+#ifdef Q_OS_WIN
+    if (std::exchange(m_refreshAfterRaw, false)) {
+        fallbackGpu();
+        return;
+    }
+#endif
+#ifdef Q_OS_WIN
+    // Firmware can transiently return Raw while switching the VGA mode.
+    if (m_resized && m_wantGpu && !m_preferGpu) {
+        m_preferShared = m_preferGpu = true;
+        sendEncodings();
+    }
+#endif
+    if (m_updateHasPixels) ++m_revision;
     if (m_updateHasPixels || m_resized) {
         update();
         requestFramebuffer(!m_resized);
@@ -535,6 +745,11 @@ void VmConsole::finishUpdate()
 
 void VmConsole::requestFramebuffer(bool incremental)
 {
+#ifdef Q_OS_WIN
+    // Finish the outstanding raw reply, but stop requesting pixels while DWM
+    // is publishing. Keyboard and pointer events still use the same socket.
+    if (!m_desktopView.isEmpty() && m_usingGpu) return;
+#endif
     QByteArray request(10, '\0');
     request[0] = 3;
     request[1] = incremental;
@@ -546,7 +761,7 @@ void VmConsole::requestFramebuffer(bool incremental)
 QRect VmConsole::pictureRect() const
 {
     const QRect content = contentsRect();
-    const QSize size = m_framebuffer.size().scaled(content.size(), Qt::KeepAspectRatio);
+    const QSize size = frameSize().scaled(content.size(), Qt::KeepAspectRatio);
     QRect picture(QPoint(), size);
     picture.moveCenter(content.center());
     return picture;
@@ -558,6 +773,13 @@ void VmConsole::paintEvent(QPaintEvent *)
     painter.fillRect(rect(), QColor(12, 17, 24));
     if (m_connected && !m_framebuffer.isNull()) {
         const QRect picture = pictureRect();
+#ifdef Q_OS_WIN
+        if (m_usingGpu) {
+            painter.end();
+            if (!m_gpu.present(this, picture)) fallbackGpu();
+            return;
+        }
+#endif
         painter.setRenderHint(QPainter::SmoothPixmapTransform, picture.width() < m_framebuffer.width());
         painter.drawImage(picture, m_framebuffer);
     } else {
@@ -639,8 +861,9 @@ QPoint VmConsole::pointerPosition(QPointF position) const
 {
     const QRect picture = pictureRect();
     const QPointF local = position - picture.topLeft();
-    return QPoint(qBound(0, int(local.x() * m_framebuffer.width() / picture.width()), m_framebuffer.width() - 1),
-                  qBound(0, int(local.y() * m_framebuffer.height() / picture.height()), m_framebuffer.height() - 1));
+    const auto size = frameSize();
+    return QPoint(qBound(0, int(local.x() * size.width() / picture.width()), size.width() - 1),
+                  qBound(0, int(local.y() * size.height() / picture.height()), size.height() - 1));
 }
 
 void VmConsole::sendPointer(QPoint position, quint8 buttons)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qemu_process_controller.h"
+#include "clipboard_channel.h"
 #include "qmp_client.h"
 #include "vm_diagnostics.h"
 #include "vm_profile.h"
@@ -31,6 +32,8 @@ public:
     bool isControlReady() const;
     bool canExecute(const QString &command) const;
     quint16 consolePort() const;
+    QByteArray desktopViewId() const { return m_desktopViewId; }
+    ClipboardChannel &clipboard() { return m_clipboard; }
     bool backendReady() const;
     QString log() const;
     QString lastError() const;
@@ -64,6 +67,7 @@ private:
     void handleEvent(const QString &name, const QJsonObject &data);
 
     VmProfile m_profile;
+    QByteArray m_desktopViewId;
     State m_state = State::Stopped;
     QString m_log;
     QString m_lastError;
@@ -85,6 +89,7 @@ private:
     QProcess m_imageProcess;
     QemuProcessController m_qemu;
     QmpClient m_qmp;
+    ClipboardChannel m_clipboard;
     VmDiagnostics m_diagnostics;
 };
 

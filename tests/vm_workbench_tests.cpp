@@ -66,9 +66,35 @@ private slots:
         QVERIFY(dialog.profile().vulkanEnabled);
         QVERIFY(!dialog.profile().venusEnabled);
         QCOMPARE(dialog.profile().accelerator, fresh.accelerator);
+#ifdef Q_OS_WIN
+        auto *shared = dialog.findChild<QCheckBox *>("windowsSharedConsole");
+        QVERIFY(shared && !shared->isChecked());
+        shared->setChecked(true);
+        QVERIFY(dialog.profile().windowsSharedConsole);
+        auto *gpu = dialog.findChild<QCheckBox *>("windowsGpuConsole");
+        auto *clip = dialog.findChild<QCheckBox *>("windowsClipboard");
+        QVERIFY(gpu && gpu->isEnabled() && clip && !clip->isChecked());
+        gpu->setChecked(true);
+        clip->setChecked(true);
+        QVERIFY(dialog.profile().windowsGpuConsole && dialog.profile().windowsClipboard);
+        shared->setChecked(false);
+        QVERIFY(!gpu->isEnabled());
+#endif
         const int venus = graphics->findText(QStringLiteral("Venus"), Qt::MatchContains);
 #ifdef Q_OS_LINUX
         QVERIFY(venus > gfxstream);
+#elif defined(Q_OS_WIN)
+        QVERIFY(venus > gfxstream);
+        gpu->setChecked(false);
+        graphics->setCurrentIndex(venus);
+        QVERIFY(dialog.profile().windowsVenus && !dialog.profile().venusEnabled);
+        QVERIFY(!dialog.profile().vulkanEnabled && !shared->isEnabled());
+        QVERIFY(gpu->isEnabled() && gpu->isChecked());
+        gpu->setChecked(false);
+        VmSettingsDialog reopened(dialog.profile(), {}, {}, {});
+        QVERIFY(reopened.profile().windowsVenus && !reopened.profile().windowsGpuConsole);
+        graphics->setCurrentIndex(0);
+        QVERIFY(!dialog.profile().windowsVenus && shared->isEnabled());
 #else
         QCOMPARE(venus, -1);
 #endif

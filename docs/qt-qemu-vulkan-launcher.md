@@ -4,6 +4,12 @@
 
 Ubuntu 宿主也可运行 [Web 工作台](web-workbench.md)，在浏览器中管理电源、查看日志和使用 noVNC 控制台。
 
+Windows 宿主可在「常规与硬件」启用 D3D11 共享纹理、共享内存和剪贴板工具盘。控制台支持 AMD AMF H.264 录制。双向文本同步需启用 NAT，在来宾的 EVQTOOLS 光盘运行 `Clipboard.exe` 后手动勾选「双向剪贴板」。旧配置默认关闭。详见[本机显示、录制和剪贴板的操作与实测](../patches/qemu_display/win32/README.md)。
+
+Windows Venus 实验版包含 `evq-amf.exe`。使用配套运行时打开控制台，点击「录制 H.264」并选择新的 MP4 或 H.264 文件。录制按钮显示「停止录制 · D3D11 / AMF」时，独立进程负责硬件编码，仍需在 PATH 中提供 FFmpeg 封装码流。画面切换到 RFB 期间会上传收到的像素。改变来宾分辨率会保存并结束当前片段，按新尺寸继续时需重新点击录制。详见[录制与变更分辨率实测](windows-virtio-gpu-research.md#十二d3d11-纹理录制与分辨率切换)。
+
+本机的 Windows Venus 实验版从 `out/QEMU-Workbench-Venus/Start-Venus.cmd` 启动，使用单独配置库和写入层。选择 **Windows 11 - VirtIO GPU / Venus (Lab)** 并点击 **启动**。图形设备选项在「常规与硬件」下，名称为「VirtIO GPU · Windows Venus / vgpu3d（实验）」。需要配套实验运行时和已安装 vgpu3d WDDM 的可信测试镜像。DWM 开始提交后，控制台显示「DWM 桌面 · D3D11 共享纹理 · VNC 输入」。实验机默认关闭 NAT，可在关机时勾选「启用用户模式网络（NAT）」。部署和验证详见 [Windows 图形后端研究](windows-virtio-gpu-research.md#十一workbench-实时桌面)。
+
 ## 在 Linux 上运行 Windows 3D 桌面
 
 Windows 应用需要系统显示驱动时，在虚拟机设置中选择 **vgpu3d · Venus / Windows WDDM**。在 **Venus 与 UEFI** 页选择宿主的 DRM 渲染节点、只读 OVMF CODE 及该虚拟机专用的可写 VARS。默认启用 Venus 单卡，适用于已有 vgpu3d 驱动的 Windows 系统盘。

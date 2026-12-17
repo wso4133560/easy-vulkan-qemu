@@ -27,6 +27,39 @@ class VmProfileTests final : public QObject {
     Q_OBJECT
 
 private slots:
+#ifdef Q_OS_WIN
+    void isolatedWindowsVenus()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto p = makeVmProfile("WDDM");
+        p.qemuDirectory = dir.path();
+        p.diskImage = dir.filePath("test.qcow2");
+        p.windowsVenus = p.windowsGpuConsole = true;
+        p.networkEnabled = false;
+        QVERIFY(createEmptyFile(p.diskImage));
+        QVERIFY(createEmptyFile(dir.filePath("evq-wddm-lab.exe")));
+        QVERIFY(createEmptyFile(vmImageTool(p)));
+        QVERIFY(!validateVmProfile(p).isEmpty());
+        QVERIFY(createEmptyFile(dir.filePath("evq-media.dll")));
+        QVERIFY(validateVmProfile(p).isEmpty());
+        VmProfileStore store(dir.filePath("test.json"));
+        QString error;
+        QVERIFY(store.save({p}, &error));
+        const auto profiles = store.load(&error);
+        QCOMPARE(profiles.size(), 1);
+        QVERIFY(profiles[0].windowsVenus);
+        const auto args = buildVmArguments(profiles[0], 12345);
+        QCOMPARE(args.at(args.indexOf("-vga") + 1), "none");
+        QCOMPARE(args.count("virtio-vga,hostmem=4G,xres=1024,yres=768"), 1);
+        QVERIFY(!args.join(' ').contains("rendernode"));
+        p.vulkanEnabled = true;
+        QVERIFY(!validateVmProfile(p).isEmpty());
+        p.vulkanEnabled = false;
+        p.extraArguments = {"-cpu", "host"};
+        QVERIFY(!validateVmProfile(p).isEmpty());
+    }
+#endif
     void storePersistsConfiguration()
     {
         QTemporaryDir directory;
@@ -39,6 +72,9 @@ private slots:
         profile.seedImage = QStringLiteral("D:/VM/Init.iso");
         profile.memoryMiB = 5120;
         profile.vulkanEnabled = true;
+        profile.windowsSharedConsole = true;
+        profile.windowsGpuConsole = true;
+        profile.windowsClipboard = true;
         profile.extraArguments = {QStringLiteral("-uuid"), profile.id};
         QString error;
         QVERIFY2(store.save({profile}, &error), qPrintable(error));
@@ -52,6 +88,12 @@ private slots:
         QCOMPARE(loaded.first().seedImage, profile.seedImage);
         QCOMPARE(loaded.first().memoryMiB, 5120);
         QVERIFY(loaded.first().vulkanEnabled);
+        QVERIFY(loaded.first().windowsSharedConsole);
+        QVERIFY(loaded.first().windowsGpuConsole);
+        QVERIFY(loaded.first().windowsClipboard);
+        const auto args = buildVmArguments(loaded.first(), 1234, 2345);
+        QVERIFY(args.join(' ').contains("guestfwd=tcp:10.0.2.100:48621-tcp:127.0.0.1:2345"));
+        QVERIFY(args.join(' ').contains("EVQTOOLS.iso,media=cdrom,readonly=on"));
         QCOMPARE(loaded.first().extraArguments, profile.extraArguments);
 
         QVERIFY(!store.save({profile, profile}, &error));
@@ -156,6 +198,9 @@ private slots:
         QCOMPARE(profiles.size(), 1);
         const auto &profile = profiles.first();
         QCOMPARE(profile.sshUser, QStringLiteral("ubuntu"));
+        QVERIFY(!profile.windowsSharedConsole);
+        QVERIFY(!profile.windowsGpuConsole);
+        QVERIFY(!profile.windowsClipboard);
         QVERIFY(profile.sshIdentityFile.isEmpty());
         QVERIFY(profile.sshKnownHostsFile.isEmpty());
         const QDir overlay(directory.filePath(QStringLiteral("overlay/.ssh")));

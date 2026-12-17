@@ -36,7 +36,7 @@ enum class PathKind {
     SshFile
 };
 
-enum GraphicsPreset { Gfxstream = 1, Venus = 2 };
+enum GraphicsPreset { Gfxstream = 1, Venus = 2, WindowsVenus = 3 };
 
 void addImportedChoice(QComboBox *choices, const QString &text, const QVariant &value)
 {
@@ -132,7 +132,8 @@ auto fields(const VmProfile &profile)
                     profile.sshUser, profile.sshIdentityFile, profile.sshKnownHostsFile,
                     profile.vulkanEnabled, profile.venusEnabled, profile.venusInstallDisplay, profile.renderNode, profile.uefiCode,
                     profile.uefiVars, profile.networkEnabled, profile.accelerator, profile.diskBus,
-                    profile.extraArguments);
+                    profile.extraArguments, profile.windowsSharedConsole,
+                    profile.windowsGpuConsole, profile.windowsClipboard, profile.windowsVenus);
 }
 
 QString normalizedPath(const QString &path)
@@ -229,8 +230,8 @@ VmSettingsDialog::VmSettingsDialog(const VmProfile &profile, const QString &titl
     general->addRow(QStringLiteral("CPU 加速后端"), m_accelerator);
     m_graphics = new QComboBox(generalPage);
     m_graphics->setObjectName(QStringLiteral("graphicsPreset"));
-    m_graphics->addItem(QStringLiteral("标准 VGA · 传统显示"), false);
-    m_graphics->addItem(QStringLiteral("Vulkan · virtio-gpu / gfxstream"), true);
+    m_graphics->addItem(QStringLiteral("标准 VGA · 传统显示"), 0);
+    m_graphics->addItem(QStringLiteral("Vulkan · virtio-gpu / gfxstream"), int(Gfxstream));
 #ifdef Q_OS_LINUX
     m_graphics->addItem(QStringLiteral("vgpu3d · Venus / Windows WDDM"), int(Venus));
 #else
@@ -238,9 +239,53 @@ VmSettingsDialog::VmSettingsDialog(const VmProfile &profile, const QString &titl
         addImportedChoice(m_graphics, QStringLiteral("vgpu3d · Venus（需要 Linux 宿主）"), int(Venus));
     }
 #endif
-    m_graphics->setCurrentIndex(profile.venusEnabled ? m_graphics->count() - 1 :
-                                m_graphics->findData(profile.vulkanEnabled));
+#ifdef Q_OS_WIN
+    m_graphics->addItem(QStringLiteral("VirtIO GPU · Windows Venus / vgpu3d（实验）"), int(WindowsVenus));
+#else
+    if (profile.windowsVenus)
+        addImportedChoice(m_graphics, QStringLiteral("Windows Venus（需要 Windows 宿主）"), int(WindowsVenus));
+#endif
+    m_graphics->setCurrentIndex(m_graphics->findData(profile.windowsVenus ? int(WindowsVenus) :
+        profile.venusEnabled ? int(Venus) : int(profile.vulkanEnabled)));
     general->addRow(QStringLiteral("图形设备"), m_graphics);
+#ifdef Q_OS_WIN
+    m_sharedConsole = new QCheckBox(QStringLiteral("优先通过共享内存接收画面"), generalPage);
+    m_sharedConsole->setObjectName(QStringLiteral("windowsSharedConsole"));
+    m_sharedConsole->setChecked(profile.windowsSharedConsole);
+    m_sharedConsole->setToolTip(QStringLiteral("需使用配套的 Windows QEMU。不可用时自动回退到 RFB Raw。"));
+    general->addRow(QStringLiteral("本机控制台"), m_sharedConsole);
+    m_gpuConsole = new QCheckBox(QStringLiteral("优先使用 D3D11 共享纹理"), generalPage);
+    m_gpuConsole->setObjectName(QStringLiteral("windowsGpuConsole"));
+    m_gpuConsole->setChecked(profile.windowsGpuConsole);
+    m_gpuConsole->setEnabled(m_sharedConsole->isChecked());
+    connect(m_sharedConsole, &QCheckBox::toggled, this, [this](bool checked) {
+        m_gpuConsole->setEnabled(checked || m_graphics->currentData().toInt() == WindowsVenus);
+    });
+    m_gpuConsole->setToolTip(QStringLiteral("优先使用共享纹理，失败时尝试共享内存或 Raw。"));
+    general->addRow(QString(), m_gpuConsole);
+    auto *labHint = fieldHint(generalPage, QStringLiteral("仅限可信实验机和配套运行时。需要 vgpu3d WDDM 驱动，单屏，启动时使用 RFB。"));
+    general->addRow(labHint);
+    auto updateLab = [this, labHint](bool changed) {
+        const bool lab = m_graphics->currentData().toInt() == WindowsVenus;
+        labHint->setVisible(lab);
+        m_sharedConsole->setEnabled(!lab);
+        m_gpuConsole->setEnabled(lab || m_sharedConsole->isChecked());
+        m_gpuConsole->setToolTip(lab ? QStringLiteral("直接显示 DWM 桌面纹理，超时回退到 RFB Raw。")
+                                    : QStringLiteral("优先使用共享纹理，失败时尝试共享内存或 Raw。"));
+        if (lab && changed) {
+            m_accelerator->setCurrentIndex(m_accelerator->findData(QStringLiteral("whpx")));
+            m_gpuConsole->setChecked(true);
+        }
+    };
+    connect(m_graphics, &QComboBox::currentIndexChanged, this, [updateLab] { updateLab(true); });
+    updateLab(false);
+    m_clipboard = new QCheckBox(QStringLiteral("挂载双向文本剪贴板工具盘（需 NAT）"), generalPage);
+    m_clipboard->setObjectName(QStringLiteral("windowsClipboard"));
+    m_clipboard->setChecked(profile.windowsClipboard);
+    m_clipboard->setToolTip(QStringLiteral("在 Windows 来宾中运行工具盘的 Clipboard.exe，再在控制台开启双向文本同步。"));
+    general->addRow(QStringLiteral("剪贴板"), m_clipboard);
+    resize(740, 610);
+#endif
     m_network = new QCheckBox(QStringLiteral("启用用户模式网络（NAT）"), generalPage);
     m_network->setChecked(profile.networkEnabled);
     general->addRow(QStringLiteral("网络"), m_network);
@@ -387,6 +432,8 @@ VmProfile VmSettingsDialog::profile() const
     result.diskGiB = m_diskSize->value();
     result.vulkanEnabled = m_graphics->currentData().toInt() == Gfxstream;
     result.venusEnabled = m_graphics->currentData().toInt() == Venus;
+    result.windowsVenus = m_graphics->currentData().toInt() == WindowsVenus;
+    if (result.windowsVenus) result.venusInstallDisplay = false;
     if (m_renderNode) {
         result.venusInstallDisplay = result.venusEnabled && m_venusInstallDisplay->isChecked();
         result.renderNode = m_renderNode->text().trimmed();
@@ -394,6 +441,11 @@ VmProfile VmSettingsDialog::profile() const
         result.uefiVars = m_uefiVars->text().trimmed();
     }
     result.networkEnabled = m_network->isChecked();
+    if (m_sharedConsole) {
+        result.windowsSharedConsole = m_sharedConsole->isChecked();
+        result.windowsGpuConsole = m_gpuConsole->isChecked();
+        result.windowsClipboard = m_clipboard->isChecked();
+    }
     result.hostSshPort = result.networkEnabled ? m_hostSshPort->value() : 0;
     result.sshUser = m_sshUser->text().trimmed();
     result.sshIdentityFile = QDir::fromNativeSeparators(m_sshIdentityFile->text().trimmed());

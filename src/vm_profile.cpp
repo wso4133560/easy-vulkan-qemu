@@ -150,11 +150,15 @@ QJsonObject toJson(const VmProfile &profile)
         {QStringLiteral("sshKnownHostsFile"), profile.sshKnownHostsFile},
         {QStringLiteral("vulkanEnabled"), profile.vulkanEnabled},
         {QStringLiteral("venusEnabled"), profile.venusEnabled},
+        {QStringLiteral("windowsVenus"), profile.windowsVenus},
         {QStringLiteral("venusInstallDisplay"), profile.venusInstallDisplay},
         {QStringLiteral("renderNode"), profile.renderNode},
         {QStringLiteral("uefiCode"), profile.uefiCode},
         {QStringLiteral("uefiVars"), profile.uefiVars},
         {QStringLiteral("networkEnabled"), profile.networkEnabled},
+        {QStringLiteral("windowsSharedConsole"), profile.windowsSharedConsole},
+        {QStringLiteral("windowsGpuConsole"), profile.windowsGpuConsole},
+        {QStringLiteral("windowsClipboard"), profile.windowsClipboard},
         {QStringLiteral("accelerator"), profile.accelerator},
         {QStringLiteral("diskBus"), profile.diskBus},
         {QStringLiteral("extraArguments"), QJsonArray::fromStringList(profile.extraArguments)},
@@ -181,11 +185,15 @@ VmProfile fromJson(const QJsonObject &value)
     profile.sshKnownHostsFile = value.value(QStringLiteral("sshKnownHostsFile")).toString();
     profile.vulkanEnabled = value.value(QStringLiteral("vulkanEnabled")).toBool(profile.vulkanEnabled);
     profile.venusEnabled = value.value(QStringLiteral("venusEnabled")).toBool(false);
+    profile.windowsVenus = value.value(QStringLiteral("windowsVenus")).toBool(false);
     profile.venusInstallDisplay = value.value(QStringLiteral("venusInstallDisplay")).toBool(false);
     profile.renderNode = value.value(QStringLiteral("renderNode")).toString(profile.renderNode);
     profile.uefiCode = value.value(QStringLiteral("uefiCode")).toString();
     profile.uefiVars = value.value(QStringLiteral("uefiVars")).toString();
     profile.networkEnabled = value.value(QStringLiteral("networkEnabled")).toBool(profile.networkEnabled);
+    profile.windowsSharedConsole = value.value(QStringLiteral("windowsSharedConsole")).toBool(false);
+    profile.windowsGpuConsole = value.value(QStringLiteral("windowsGpuConsole")).toBool(false);
+    profile.windowsClipboard = value.value(QStringLiteral("windowsClipboard")).toBool(false);
     profile.accelerator = value.value(QStringLiteral("accelerator")).toString(profile.accelerator);
     profile.diskBus = value.value(QStringLiteral("diskBus")).toString(profile.diskBus);
     for (const auto item : value.value(QStringLiteral("extraArguments")).toArray()) {
@@ -248,6 +256,7 @@ static QString vmTool(const VmProfile &profile, const QString &name)
 
 QString vmQemuBinary(const VmProfile &profile)
 {
+    if (profile.windowsVenus) return vmTool(profile, QStringLiteral("evq-wddm-lab"));
     return vmTool(profile, QStringLiteral("qemu-system-x86_64"));
 }
 
@@ -278,7 +287,7 @@ QString vmSshExecutable()
 QStringList vulkanGuestConfigurationIssues(const VmProfile &profile)
 {
     QStringList issues;
-    if (profile.venusEnabled) {
+    if (profile.venusEnabled || profile.windowsVenus) {
         return {QStringLiteral("请在 Windows 客体运行 vgpu3d 图形验证。")};
     }
     if (!profile.vulkanEnabled) {
@@ -323,7 +332,20 @@ QStringList validateVmProfile(const VmProfile &profile)
     }
     if (profile.qemuDirectory.isEmpty() || !QFileInfo(vmQemuBinary(profile)).isFile()
         || !QFileInfo(vmImageTool(profile)).isFile()) {
-        errors.append(QStringLiteral("请选择包含本平台 qemu-system-x86_64 和 qemu-img 的 QEMU 目录。"));
+        errors.append(profile.windowsVenus
+            ? QStringLiteral("请选择包含 evq-wddm-lab.exe 和 qemu-img.exe 的实验运行时目录。")
+            : QStringLiteral("请选择包含本平台 qemu-system-x86_64 和 qemu-img 的 QEMU 目录。"));
+    }
+    if (profile.windowsVenus) {
+#ifndef Q_OS_WIN
+        errors.append(QStringLiteral("Windows Venus 实验模式需要 Windows 宿主。"));
+#endif
+        if (profile.venusEnabled || profile.vulkanEnabled || profile.venusInstallDisplay
+            || profile.accelerator != QStringLiteral("whpx"))
+            errors.append(QStringLiteral("Windows Venus 需要 WHPX 和单个 VirtIO GPU。"));
+        if (profile.windowsGpuConsole &&
+            !QFileInfo(QDir(profile.qemuDirectory).filePath(QStringLiteral("evq-media.dll"))).isFile())
+            errors.append(QStringLiteral("Windows Venus 共享纹理需要 evq-media.dll，可关闭共享纹理以使用 RFB。"));
     }
     if (!profile.firmwareDirectory.isEmpty() && !QFileInfo(profile.firmwareDirectory).isDir()) {
         errors.append(QStringLiteral("固件目录不存在。"));
@@ -406,6 +428,16 @@ QStringList validateVmProfile(const VmProfile &profile)
         }
     }
 
+    if (profile.windowsClipboard) {
+#ifdef Q_OS_WIN
+        if (!profile.networkEnabled)
+            errors.append(QStringLiteral("双向剪贴板需要启用用户模式网络（NAT）。"));
+        if (!QFileInfo(QDir(profile.qemuDirectory).filePath(QStringLiteral("EVQTOOLS.iso"))).isFile())
+            errors.append(QStringLiteral("QEMU 目录中缺少剪贴板工具盘 EVQTOOLS.iso。"));
+#else
+        errors.append(QStringLiteral("此剪贴板工具盘仅适用于 Windows 宿主。"));
+#endif
+    }
     static const QSet<QString> managedOptions{
         QStringLiteral("-name"), QStringLiteral("-L"), QStringLiteral("-machine"),
         QStringLiteral("-M"), QStringLiteral("-accel"), QStringLiteral("-m"),
@@ -423,7 +455,8 @@ QStringList validateVmProfile(const VmProfile &profile)
         if (option.startsWith(QStringLiteral("--"))) {
             option.remove(0, 1);
         }
-        if (managedOptions.contains(option) || (profile.venusEnabled &&
+        if (managedOptions.contains(option) || (profile.windowsVenus &&
+            (option == QStringLiteral("-cpu") || option == QStringLiteral("-rtc"))) || (profile.venusEnabled &&
             (option == QStringLiteral("-object") || option == QStringLiteral("-cpu")
              || option == QStringLiteral("-bios") || option == QStringLiteral("-pflash")))) {
             errors.append(QStringLiteral("参数 %1 由管理器设置。").arg(option));
@@ -432,7 +465,7 @@ QStringList validateVmProfile(const VmProfile &profile)
     return errors;
 }
 
-QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
+QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort, quint16 clipboardPort)
 {
     const bool venusGraphics = profile.venusEnabled && !profile.venusInstallDisplay;
     QStringList args{
@@ -443,7 +476,7 @@ QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
         QStringLiteral("-smp"), QString::number(profile.cpuCount),
         QStringLiteral("-display"), venusGraphics
             ? QStringLiteral("egl-headless,rendernode=%1").arg(qemuOptionPath(profile.renderNode)) : QStringLiteral("none"),
-        QStringLiteral("-vga"), venusGraphics
+        QStringLiteral("-vga"), (venusGraphics || profile.windowsVenus)
                                     ? QStringLiteral("none") : QStringLiteral("std"),
         QStringLiteral("-vnc"), QStringLiteral("127.0.0.1:30,to=99"),
         QStringLiteral("-qmp"), QStringLiteral("tcp:127.0.0.1:%1,server=on,wait=off").arg(qmpPort),
@@ -470,6 +503,13 @@ QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
     if (profile.hostSshPort > 0) {
         network += QStringLiteral(",hostfwd=tcp:127.0.0.1:%1-:22").arg(profile.hostSshPort);
     }
+    if (profile.windowsClipboard && profile.networkEnabled) {
+        const auto tools = QDir(profile.qemuDirectory).filePath(QStringLiteral("EVQTOOLS.iso"));
+        args << QStringLiteral("-drive")
+             << QStringLiteral("file=%1,media=cdrom,readonly=on").arg(qemuOptionPath(tools));
+        network += QStringLiteral(",guestfwd=tcp:10.0.2.100:48621-tcp:127.0.0.1:%1")
+                       .arg(clipboardPort);
+    }
     args << QStringLiteral("-nic") << (profile.networkEnabled ? network : QStringLiteral("none"));
     if (profile.venusEnabled) {
         args << QStringLiteral("-object")
@@ -482,6 +522,10 @@ QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort)
         if (venusGraphics) {
             args << QStringLiteral("-device") << QStringLiteral("virtio-vga-gl,blob=true,hostmem=4G,venus=true");
         }
+    } else if (profile.windowsVenus) {
+        args << QStringLiteral("-cpu") << QStringLiteral("host")
+             << QStringLiteral("-rtc") << QStringLiteral("base=localtime")
+             << QStringLiteral("-device") << QStringLiteral("virtio-vga,hostmem=4G,xres=1024,yres=768");
     } else if (profile.vulkanEnabled) {
         args << QStringLiteral("-device")
              << QStringLiteral("virtio-gpu-rutabaga-pci,gfxstream-vulkan=on,wsi=surfaceless,hostmem=512M");

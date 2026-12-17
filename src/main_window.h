@@ -7,6 +7,7 @@
 
 class QAction;
 class QCloseEvent;
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -120,6 +121,8 @@ private:
     QLabel *m_consoleStatus = nullptr;
     QLabel *m_consoleAddress = nullptr;
     QPushButton *m_reconnectButton = nullptr;
+    QCheckBox *m_shareText = nullptr;
+    bool m_receivingText = false;
     VmConsole *m_console = nullptr;
     QLineEdit *m_logSearch = nullptr;
     QPlainTextEdit *m_log = nullptr;

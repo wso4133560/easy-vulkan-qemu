@@ -1,6 +1,9 @@
 #include "main_window.h"
 
 #include "diagnostics_page.h"
+#include "h264_recorder.h"
+#include <QDateTime>
+#include <QStandardPaths>
 #include "launcher_config.h"
 #include "vm_console.h"
 #include "vm_session.h"
@@ -9,6 +12,8 @@
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QCheckBox>
+#include <QMimeData>
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -748,6 +753,25 @@ QWidget *MainWindow::buildConsole(QWidget *parent)
     m_reconnectButton->setObjectName(QStringLiteral("reconnectConsoleButton"));
     m_reconnectButton->setToolTip(QStringLiteral("重新连接客户机画面"));
     connect(m_reconnectButton, &QPushButton::clicked, this, [this] { connectConsole(m_consolePort); });
+    m_shareText = new QCheckBox(QStringLiteral("双向剪贴板"), page);
+    m_shareText->setObjectName(QStringLiteral("shareClipboard"));
+    m_shareText->hide();
+    bar->addWidget(m_shareText);
+    connect(m_shareText, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (auto *session = selectedSession()) session->clipboard().enable(enabled);
+    });
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
+        if (index != 1) m_shareText->setChecked(false);
+    });
+    connect(QApplication::clipboard(), &QClipboard::dataChanged, this, [this] {
+        if (m_receivingText || !m_shareText->isChecked() || !m_console->isConnected()) return;
+        auto *session = selectedSession();
+        const auto *data = QApplication::clipboard()->mimeData();
+        if (!session || !data || !data->hasText() || data->hasUrls() || data->hasImage()) return;
+        const QString text = data->text();
+        if (!text.isEmpty() && !session->clipboard().sendText(text))
+            QToolTip::showText(m_shareText->mapToGlobal(QPoint()), QStringLiteral("文本未同步，请检查连接和 16 KiB 长度限制。"), m_shareText);
+    });
     bar->addWidget(m_reconnectButton);
     layout->addLayout(bar);
 
@@ -757,6 +781,35 @@ QWidget *MainWindow::buildConsole(QWidget *parent)
     frameLayout->setContentsMargins(3, 3, 3, 3);
     m_console = new VmConsole(frame);
     m_console->setObjectName(QStringLiteral("vmConsole"));
+#ifdef Q_OS_WIN
+    auto *record = new QPushButton(QStringLiteral("录制 H.264"), page);
+    record->setObjectName(QStringLiteral("recordH264"));
+    record->setToolTip(QStringLiteral("AMD AMF 硬件编码，无音频。配套编码器可直接读取 D3D11 纹理。改变分辨率会结束当前片段。"));
+    auto *encoder = new H264Recorder(m_console);
+    auto updateRecording = [record, encoder, this] {
+        record->setEnabled((m_console->isConnected() || encoder->busy()) && !encoder->stopping());
+        record->setText(encoder->stopping() ? QStringLiteral("正在保存…")
+            : encoder->direct() ? QStringLiteral("停止录制 · D3D11 / AMF")
+            : encoder->busy() ? QStringLiteral("停止录制") : QStringLiteral("录制 H.264"));
+    };
+    connect(encoder, &H264Recorder::changed, this, updateRecording);
+    connect(m_console, &VmConsole::connectedChanged, this, updateRecording);
+    connect(encoder, &H264Recorder::completed, this, [this, record](const QString &path, const QString &error) {
+        if (!error.isEmpty()) QMessageBox::warning(this, QStringLiteral("H.264 录制"), error + "\n" + path);
+        else QToolTip::showText(record->mapToGlobal(QPoint()), QStringLiteral("已保存至 %1").arg(path), record);
+    });
+    connect(record, &QPushButton::clicked, this, [this, encoder] {
+        if (encoder->busy()) { encoder->stop(); return; }
+        const QString name = QDateTime::currentDateTime().toString("'Workbench-'yyyyMMdd-HHmmss'.mp4'");
+        const auto file = QFileDialog::getSaveFileName(this, QStringLiteral("保存 H.264 画面"),
+            QDir(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation)).filePath(name),
+            QStringLiteral("MP4 视频 (*.mp4);;H.264 裸码流 (*.h264)"));
+        if (!file.isEmpty()) encoder->start(file);
+    });
+    bar->insertWidget(bar->count() - 1, record);
+    updateRecording();
+#endif
+    connect(m_console, &VmConsole::transportChanged, this, &MainWindow::updateConsoleStatus);
     frameLayout->addWidget(m_console, 1);
     layout->addWidget(frame, 1);
     layout->addWidget(label(QStringLiteral("点击画面向客户机发送键盘和鼠标输入，点击工具栏返回管理界面。"),
@@ -896,6 +949,13 @@ VmSession *MainWindow::sessionFor(const QString &id)
             appendLog(text);
         }
     });
+    connect(&session->clipboard(), &ClipboardChannel::textReceived, this,
+            [this, id](const QString &text) {
+        if (id != m_selectedId || !m_shareText->isChecked() || !m_console->isConnected()) return;
+        m_receivingText = true;
+        QApplication::clipboard()->setText(text);
+        m_receivingText = false;
+    });
     connect(session, &VmSession::changed, this, [this, id] {
         updateLibraryItem(id);
         if (id == m_selectedId) {
@@ -952,6 +1012,7 @@ void MainWindow::changeSelection()
     const auto *item = m_library->currentItem();
     const QString next = item ? item->data(ProfileIdRole).toString() : QString();
     if (next != m_selectedId) {
+        m_shareText->setChecked(false);
         m_selectedId = next;
         connectConsole(0);
         auto *session = m_selectedId.isEmpty() ? nullptr : sessionFor(m_selectedId);
@@ -1010,6 +1071,7 @@ void MainWindow::refreshSelected()
     }
 
     const QString graphics = profile->venusEnabled && profile->venusInstallDisplay ? QStringLiteral("标准 VGA · 安装模式") :
+                             profile->windowsVenus ? QStringLiteral("VirtIO GPU / Windows Venus（实验）") :
                              profile->venusEnabled ? QStringLiteral("vgpu3d / Venus") :
                              profile->vulkanEnabled ? QStringLiteral("Vulkan / gfxstream") : QStringLiteral("标准 VGA");
     const QString accelerator = profile->accelerator.toUpper();
@@ -1064,6 +1126,9 @@ void MainWindow::refreshSelected()
     if (profile->venusEnabled && profile->venusInstallDisplay) {
         m_backendValue->setText(QStringLiteral("标准 VGA"));
         m_guestEvidence->setText(QStringLiteral("关机并切回 Venus 后验证"));
+    } else if (profile->windowsVenus) {
+        m_backendValue->setText(QStringLiteral("Windows Venus · 单卡"));
+        m_guestEvidence->setText(QStringLiteral("在 Windows 来宾内验证 vgpu3d WDDM"));
     } else if (profile->venusEnabled) {
         m_backendValue->setText(QStringLiteral("已配置 Venus · %1").arg(profile->renderNode));
         m_guestEvidence->setText(QStringLiteral("待在 Windows 来宾验证 WDDM 和 GPU 负载"));
@@ -1100,17 +1165,38 @@ void MainWindow::connectConsole(quint16 port)
     m_consolePort = port;
     if (port != 0) {
         m_consoleConnecting = true;
-        m_console->connectToLocalHost(port);
+        const auto *profile = selectedProfile();
+        auto *session = selectedSession();
+        m_console->connectToLocalHost(port, profile && !profile->windowsVenus && profile->windowsSharedConsole,
+                                      profile && profile->windowsGpuConsole,
+                                      session ? session->desktopViewId() : QByteArray());
     }
     updateConsoleStatus();
 }
 
 void MainWindow::updateConsoleStatus()
 {
+    const auto *profile = selectedProfile();
+    auto *active = selectedSession();
+    bool clip = profile && profile->windowsClipboard;
+    bool ready = clip && active && active->clipboard().ready() && m_console->isConnected();
+    if (!ready) m_shareText->setChecked(false);
+    m_shareText->setVisible(clip);
+    m_shareText->setEnabled(ready);
+    m_shareText->setText(ready ? QStringLiteral("双向剪贴板") : QStringLiteral("等待剪贴板工具"));
+    m_shareText->setToolTip(ready
+        ? QStringLiteral("开启后双方新复制的文本会覆盖另一端剪贴板。切换页面即停止。")
+        : QStringLiteral("在 Windows 来宾的 EVQTOOLS 光盘运行 Clipboard.exe。"));
     m_reconnectButton->setEnabled(m_consolePort != 0);
     m_consoleAddress->setText(m_consolePort ? QStringLiteral("127.0.0.1:%1").arg(m_consolePort) : QString());
     if (m_console->isConnected()) {
-        m_consoleStatus->setText(QStringLiteral("本地 VNC 控制台已连接"));
+        m_consoleStatus->setText(m_console->usingGpuFrames() && profile && profile->windowsVenus
+            ? QStringLiteral("DWM 桌面 · D3D11 共享纹理 · VNC 输入")
+            : m_console->usingGpuFrames()
+            ? QStringLiteral("本地 VNC 控制台已连接 · D3D11 共享纹理")
+            : m_console->usingSharedFrames()
+            ? QStringLiteral("本地 VNC 控制台已连接 · 共享内存画面")
+            : QStringLiteral("本地 VNC 控制台已连接 · RFB Raw"));
     } else if (!m_consoleError.isEmpty()) {
         m_consoleStatus->setText(QStringLiteral("连接失败，可重试。%1").arg(m_consoleError));
     } else if (m_consoleConnecting) {
@@ -1146,6 +1232,10 @@ void MainWindow::showCommand()
         return;
     }
     auto arguments = buildVmArguments(*profile, 0);
+    for (auto &arg : arguments) {
+        if (arg.contains(QStringLiteral("guestfwd=tcp:10.0.2.100:48621-")))
+            arg.replace(QStringLiteral("tcp:127.0.0.1:0"), QStringLiteral("tcp:127.0.0.1:<剪贴板端口>"));
+    }
     const auto qmp = arguments.indexOf(QStringLiteral("-qmp"));
     if (qmp != -1 && qmp + 1 < arguments.size()) {
         arguments[qmp + 1].replace(QStringLiteral(":0,"), QStringLiteral(":<临时端口>,"));

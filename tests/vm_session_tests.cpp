@@ -13,6 +13,67 @@ class VmSessionTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void clipboardFrames()
+    {
+        const std::string value = u8"剪贴板 🌐\r\nsecond\\line";
+        const auto frame = evqclip::packet(value);
+        evqclip::Lines reader;
+        std::string output;
+        auto receive = [&output](const auto &line) { output += evqclip::unpack(line); };
+        auto corrupt = frame;
+        corrupt[20] ^= 1;
+        reader.feed(corrupt, receive);
+        reader.feed(std::string(2 * evqclip::limit + 100, 'x') + '\n', receive);
+        QVERIFY(output.empty());
+        for (char c : frame) reader.feed({&c, 1}, receive);
+        QVERIFY(output == value);
+        QVERIFY(evqclip::packet(std::string(evqclip::limit + 1, 'x')).empty());
+        QVERIFY(evqclip::packet(std::string("x\0y", 3)).empty());
+    }
+
+#ifdef Q_OS_WIN
+    void clipboardConnection()
+    {
+        ClipboardChannel channel;
+        auto port = channel.listen();
+        QVERIFY(port);
+        QTcpSocket client;
+        client.connectToHost(QHostAddress::LocalHost, port);
+        QVERIFY(client.waitForConnected(1500));
+        channel.setPid(QCoreApplication::applicationPid());
+        QSignalSpy text(&channel, &ClipboardChannel::textReceived);
+        const auto value = QStringLiteral("剪贴板 123");
+        const auto data = QByteArray::fromStdString(evqclip::packet(value.toUtf8().toStdString()));
+        client.write("EVQHELLO1\n" + data);
+        QTRY_VERIFY(channel.ready());
+        QTRY_VERIFY(client.canReadLine());
+        QCOMPARE(client.readLine(), QByteArray("EVQOFF1\n"));
+        QVERIFY(!channel.sendText(value));
+        QCOMPARE(text.count(), 0);
+        channel.enable(true);
+        QVERIFY(channel.sendText(value));
+        QTRY_VERIFY(client.bytesAvailable() >= data.size() + 7);
+        QCOMPARE(client.readAll(), QByteArray("EVQON1\n") + data);
+        client.write(data);
+        QTRY_COMPARE(text.count(), 1);
+        QCOMPARE(text.first().first().toString(), value);
+        channel.enable(false);
+        client.write(data);
+        QTest::qWait(60);
+        QCOMPARE(text.count(), 1);
+        client.disconnectFromHost();
+        QTRY_VERIFY(!channel.ready());
+        port = channel.listen();
+        QVERIFY(port);
+        channel.setPid(QCoreApplication::applicationPid() + 1);
+        client.connectToHost(QHostAddress::LocalHost, port);
+        QVERIFY(client.waitForConnected(1500));
+        client.write("EVQHELLO1\n");
+        QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
+        QVERIFY(!channel.ready());
+    }
+#endif
+
     void invalidProfileLeavesSessionStopped()
     {
         VmSession session;

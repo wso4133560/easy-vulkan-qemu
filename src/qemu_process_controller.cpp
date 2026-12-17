@@ -50,7 +50,8 @@ qint64 QemuProcessController::processId() const
     return m_process.processId();
 }
 
-void QemuProcessController::start(const QString &program, const QStringList &arguments)
+void QemuProcessController::start(const QString &program, const QStringList &arguments,
+                                  const QProcessEnvironment &environment)
 {
     if (isRunning()) {
         emit processError(QStringLiteral("QEMU 已在运行，拒绝重复启动"));
@@ -62,6 +63,7 @@ void QemuProcessController::start(const QString &program, const QStringList &arg
     m_gfxstreamInitialized = false;
     m_vulkanDeviceCreated = false;
     m_recentOutput.clear();
+    m_process.setProcessEnvironment(environment);
     m_process.setProgram(program);
     m_process.setArguments(arguments);
     emit logReceived(QStringLiteral("启动：") + program + QStringLiteral("\n"));

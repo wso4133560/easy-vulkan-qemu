@@ -21,11 +21,15 @@ struct VmProfile {
     int hostSshPort = 0;
     bool vulkanEnabled = false;
     bool venusEnabled = false;
+    bool windowsVenus = false;
     bool venusInstallDisplay = false;
     QString renderNode = QStringLiteral("/dev/dri/renderD128");
     QString uefiCode;
     QString uefiVars;
     bool networkEnabled = true;
+    bool windowsSharedConsole = false;
+    bool windowsGpuConsole = false;
+    bool windowsClipboard = false;
     QString accelerator = QStringLiteral("whpx");
     QString diskBus = QStringLiteral("virtio");
     QStringList extraArguments;
@@ -42,7 +46,7 @@ QString vmGuestIdentityFile(const VmProfile &profile);
 QString vmGuestKnownHostsFile(const VmProfile &profile);
 QString vmSshExecutable();
 QStringList vulkanGuestConfigurationIssues(const VmProfile &profile);
-QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort);
+QStringList buildVmArguments(const VmProfile &profile, quint16 qmpPort, quint16 clipboardPort = 0);
 
 class VmProfileStore {
 public:

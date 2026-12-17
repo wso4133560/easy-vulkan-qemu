@@ -135,10 +135,17 @@ void DiagnosticsPage::display(const VmProfile &profile, VmSession *session)
         m_runtimeDetails->setPlainText(checkText);
     }
     m_runtimeDetails->setVisible(!checks.isEmpty());
-    m_verify->setVisible(!profile.venusEnabled);
+    m_verify->setVisible(!profile.venusEnabled && !profile.windowsVenus);
     const bool verifying = diagnostics.verifyingVulkan();
     m_export->setEnabled(!diagnostics.checkingRuntime() && !verifying
                          && (!env.isEmpty() || !diagnostics.backend().isEmpty() || !run.isEmpty()));
+    if (profile.windowsVenus) {
+        m_verify->setEnabled(false);
+        m_vulkanStatus->setText(QStringLiteral("Windows Venus · 实验模式"));
+        m_vulkanDetails->setText(QStringLiteral("仅用于可信的 vgpu3d WDDM 实验来宾。请确认 VirtIO GPU 是唯一主屏，并核对来宾绘制结果和同一 QEMU 进程的 GPU 活动。"));
+        m_vulkanDetails->show();
+        return;
+    }
     if (profile.venusEnabled) {
         m_verify->setEnabled(false);
         m_vulkanDetails->show();

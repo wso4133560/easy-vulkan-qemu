@@ -49,6 +49,9 @@ private:
     QLineEdit *m_sshIdentityFile = nullptr;
     QLineEdit *m_sshKnownHostsFile = nullptr;
     QCheckBox *m_network = nullptr;
+    QCheckBox *m_sharedConsole = nullptr;
+    QCheckBox *m_gpuConsole = nullptr;
+    QCheckBox *m_clipboard = nullptr;
     QPlainTextEdit *m_extra = nullptr;
 };
 

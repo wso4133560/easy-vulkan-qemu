@@ -25,6 +25,8 @@ add_library(qemu-manager-core STATIC
     src/vm_profile.h
     src/vm_session.cpp
     src/vm_session.h
+    src/clipboard_channel.cpp
+    src/clipboard_channel.h
     src/qmp_client.cpp
     src/qmp_client.h
     src/gpu_engine_sampler.h
@@ -38,6 +40,15 @@ add_library(qemu-manager-core STATIC
 )
 target_include_directories(qemu-manager-core PUBLIC src)
 target_link_libraries(qemu-manager-core PUBLIC Qt6::Network)
+if(WIN32)
+    target_link_libraries(qemu-manager-core PRIVATE iphlpapi ws2_32)
+    add_executable(workbench-clipboard EXCLUDE_FROM_ALL guest/clipboard/clipboard.cpp)
+    target_link_libraries(workbench-clipboard PRIVATE ws2_32 user32)
+    set_target_properties(workbench-clipboard PROPERTIES OUTPUT_NAME Clipboard)
+    if(MINGW)
+        target_link_options(workbench-clipboard PRIVATE -static -s)
+    endif()
+endif()
 
 option(EASY_VULKAN_QEMU_BUILD_WEB "Build the Linux Workbench web agent" OFF)
 if(EASY_VULKAN_QEMU_BUILD_WEB)
@@ -61,10 +72,19 @@ add_library(qemu-workbench-ui STATIC
     src/vm_settings_dialog.h
     src/vm_console.cpp
     src/vm_console.h
+    src/win_frame_reader.cpp
+    src/win_frame_reader.h
+    src/win_gpu_view.cpp
+    src/win_gpu_view.h
+    src/h264_recorder.cpp
+    src/h264_recorder.h
     src/diagnostics_page.cpp
     src/diagnostics_page.h
 )
 target_link_libraries(qemu-workbench-ui PUBLIC qemu-manager-core Qt6::Widgets)
+if(WIN32)
+    target_link_libraries(qemu-workbench-ui PRIVATE d3d11 dxgi dxguid)
+endif()
 
 add_executable(qemu-vulkan-launcher WIN32 src/main.cpp)
 target_link_libraries(qemu-vulkan-launcher PRIVATE qemu-workbench-ui)
@@ -106,8 +126,8 @@ if(BUILD_TESTING)
     target_link_libraries(qemu-qmp-tests PRIVATE qemu-manager-core Qt6::Test)
     add_test(NAME qemu-qmp-tests COMMAND qemu-qmp-tests)
 
-    add_executable(qemu-vm-console-tests tests/vm_console_tests.cpp src/vm_console.cpp)
-    target_link_libraries(qemu-vm-console-tests PRIVATE qemu-manager-core Qt6::Widgets Qt6::Test)
+    add_executable(qemu-vm-console-tests tests/vm_console_tests.cpp)
+    target_link_libraries(qemu-vm-console-tests PRIVATE qemu-workbench-ui Qt6::Test)
     add_test(NAME qemu-vm-console-tests COMMAND qemu-vm-console-tests)
     set_tests_properties(qemu-vm-console-tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

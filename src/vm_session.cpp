@@ -31,6 +31,7 @@ bool sameFilePath(const QString &first, const QString &second)
 VmSession::VmSession(QObject *parent)
     : QObject(parent)
 {
+    connect(&m_clipboard, &ClipboardChannel::readyChanged, this, &VmSession::changed);
     m_mediaTimeout.setSingleShot(true);
     m_mediaTimeout.setInterval(30000);
     m_connectionRetry.setSingleShot(true);
@@ -57,6 +58,7 @@ VmSession::VmSession(QObject *parent)
     });
     connect(&m_imageProcess, &QProcess::finished, this, &VmSession::mediaPreparationFinished);
     connect(&m_qemu, &QemuProcessController::processStarted, this, [this] {
+        if (m_profile.windowsClipboard) m_clipboard.setPid(pid());
         appendLog(QStringLiteral("QEMU PID %1\n").arg(pid()));
         tryConnect();
         emit changed();
@@ -185,6 +187,7 @@ void VmSession::reportError(const QString &message)
 void VmSession::finish(State state)
 {
     m_finishing = true;
+    m_clipboard.close();
     m_mediaTimeout.stop();
     m_connectionRetry.stop();
     m_shutdownTimeout.stop();
@@ -338,10 +341,31 @@ void VmSession::startQemu()
     }
     m_qmpPort = reservation.serverPort();
     reservation.close();
-    const auto arguments = buildVmArguments(m_profile, m_qmpPort);
+    const quint16 clipboardPort = m_profile.windowsClipboard ? m_clipboard.listen() : 0;
+    if (m_profile.windowsClipboard && !clipboardPort) {
+        reportError(QStringLiteral("无法分配剪贴板回环端口。"));
+        finish(State::Error);
+        return;
+    }
+    const auto arguments = buildVmArguments(m_profile, m_qmpPort, clipboardPort);
     appendLog(commandSummary(vmQemuBinary(m_profile), arguments) + QLatin1Char('\n'));
     setState(State::Starting);
-    m_qemu.start(vmQemuBinary(m_profile), arguments);
+    m_desktopViewId.clear();
+    auto env = QProcessEnvironment::systemEnvironment();
+    if (m_profile.windowsVenus) {
+        for (const auto &key : env.keys())
+            if (key.startsWith(QStringLiteral("EVQ_LAB_"), Qt::CaseInsensitive)) env.remove(key);
+        env.insert(QStringLiteral("EVQ_WDDM_LAB"), QStringLiteral("1"));
+        env.insert(QStringLiteral("EVQ_LAB_PRIMARY"), QStringLiteral("1"));
+        env.insert(QStringLiteral("EVQ_LAB_DWM"), QStringLiteral("1"));
+        if (m_profile.windowsGpuConsole) {
+            m_desktopViewId = QUuid::createUuid().toRfc4122();
+            env.insert(QStringLiteral("EVQ_LAB_VIEW"), QString::fromLatin1(m_desktopViewId.toHex()));
+            env.insert(QStringLiteral("EVQ_LAB_MEDIA"), QDir::toNativeSeparators(
+                QDir(m_profile.qemuDirectory).absoluteFilePath(QStringLiteral("evq-media.dll"))));
+        }
+    }
+    m_qemu.start(vmQemuBinary(m_profile), arguments, env);
 }
 
 void VmSession::tryConnect()

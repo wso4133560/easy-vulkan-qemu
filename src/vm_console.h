@@ -1,9 +1,16 @@
 #pragma once
 
+#include "win_frame_reader.h"
+#include "win_gpu_view.h"
+
 #include <QHash>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QTimer>
 #include <QWidget>
+#ifdef Q_OS_WIN
+#include <QWinEventNotifier>
+#endif
 
 class QTcpSocket;
 
@@ -16,11 +23,23 @@ public:
     explicit VmConsole(QWidget *parent = nullptr);
     ~VmConsole() override;
 
-    void connectToLocalHost(quint16 port);
+    void connectToLocalHost(quint16 port, bool preferShared = false, bool preferGpu = false,
+                            const QByteArray &desktopView = {});
+    bool usingGpuFrames() const { return m_usingGpu; }
+    QSize frameSize() const;
+#ifdef Q_OS_WIN
+    bool hasDesktopView() const { return !m_desktopView.isEmpty(); }
+    bool publishRecording(const QByteArray &id);
+    void releaseRecording() { m_gpu.releaseRecording(); }
+#endif
+    QImage snapshot();
+    quint64 frameRevision() const { return m_revision; }
+    bool usingSharedFrames() const { return m_usingShared; }
     void disconnectFromHost();
     bool isConnected() const;
 
 signals:
+    void transportChanged();
     void connectedChanged(bool connected);
     void connectionError(const QString &message);
 
@@ -40,7 +59,10 @@ protected:
 private:
     enum class Phase {
         Version, SecurityTypes, SecurityResult, ServerInit, ServerName,
-        ServerMessage, Rectangle, RawPixels, ServerCutText
+        ServerMessage, Rectangle, RawPixels, ServerCutText,
+#ifdef Q_OS_WIN
+        SharedNotice, GpuNotice,
+#endif
     };
 
     bool readMessage();
@@ -50,6 +72,8 @@ private:
     bool discardMetadata();
     bool resizeFramebuffer(int width, int height);
     void finishHandshake();
+    void sendEncodings();
+    void setUsingShared(bool active);
     void finishRectangle();
     void finishUpdate();
     void requestFramebuffer(bool incremental);
@@ -67,6 +91,25 @@ private:
     QTimer m_handshakeTimer;
     Phase m_phase = Phase::Version;
     QImage m_framebuffer;
+    bool m_usingShared = false;
+    bool m_usingGpu = false;
+    quint64 m_revision = 0;
+#ifdef Q_OS_WIN
+    bool m_preferShared = false;
+    WinFrameReader m_sharedReader;
+    WinGpuView m_gpu;
+    WinDesktopNotice m_notice;
+    QTimer m_desktopPoll;
+    QWinEventNotifier m_desktopWake;
+    void closeDesktopWake();
+    QElapsedTimer m_lastDesktop;
+    QByteArray m_desktopView;
+    void pollDesktop();
+    bool m_preferGpu = false;
+    bool m_wantGpu = false;
+    bool m_refreshAfterRaw = false;
+    void fallbackGpu();
+#endif
     QRect m_rectangle;
     int m_nextRow = 0;
     int m_remainingRectangles = 0;

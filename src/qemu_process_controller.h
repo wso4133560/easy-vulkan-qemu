@@ -19,7 +19,8 @@ public:
     qint64 processId() const;
 
 public slots:
-    void start(const QString &program, const QStringList &arguments);
+    void start(const QString &program, const QStringList &arguments,
+               const QProcessEnvironment &environment = QProcessEnvironment::systemEnvironment());
     void stop();
     void forceStop();
 
