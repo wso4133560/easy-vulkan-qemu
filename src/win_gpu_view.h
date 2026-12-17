@@ -23,7 +23,8 @@ public:
     static constexpr qint32 Encoding = 0x45565132;
     WinGpuView();
     ~WinGpuView();
-    bool consume(const QByteArray &id, QSize size);
+    enum class Result { Ready, Busy, Failed };
+    Result consume(const QByteArray &id, QSize size);
     QSize frameSize() const;
     bool publishRecording(const QByteArray &id, const QImage *raw);
     void releaseRecording();

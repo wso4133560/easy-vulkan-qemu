@@ -159,28 +159,35 @@ QSize WinGpuView::frameSize() const
     return d && d->frame ? QSize(d->desc.Width, d->desc.Height) : QSize();
 }
 
-bool WinGpuView::consume(const QByteArray &id, QSize size)
+WinGpuView::Result WinGpuView::consume(const QByteArray &id, QSize size)
 {
-    if (id.size() != 16) return false;
+    if (id.size() != 16) return Result::Failed;
     const bool opening = !d || d->id != id;
+    // A new generation must not evict a visible frame before it is usable.
+    std::unique_ptr<State> candidate;
     if (opening) {
-        d = std::make_unique<State>();
-        if (!d->open(id, size)) { reset(); return false; }
+        candidate = std::make_unique<State>();
+        if (!candidate->open(id, size)) return Result::Failed;
     }
-    if (size.isValid() && frameSize() != size) return false;
+    auto &view = opening ? *candidate : *d;
+    if (!opening && size.isValid() && frameSize() != size) return Result::Failed;
     // The nonzero DWM notice proves this generation has published a frame.
     // A previous viewer may already have returned key 0 on an idle desktop.
     // Reattach under that same lock. EVQ2 notices still require key 1.
     const bool reattach = opening && !size.isValid();
-    HRESULT hr = d->mutex->AcquireSync(1, reattach ? 0 : 20);
+    HRESULT hr = view.mutex->AcquireSync(1, reattach ? 0 : 20);
     if (reattach && hr == WAIT_TIMEOUT) {
-        hr = d->mutex->AcquireSync(0, 0);
-        if (hr == WAIT_TIMEOUT) hr = d->mutex->AcquireSync(1, 20);
+        hr = view.mutex->AcquireSync(0, 0);
+        if (hr == WAIT_TIMEOUT) hr = view.mutex->AcquireSync(1, 20);
     }
-    if (hr != S_OK) return false;
-    d->context->CopyResource(d->frame.Get(), d->shared.Get());
-    d->context->Flush();
-    return d->mutex->ReleaseSync(0) == S_OK && d->device->GetDeviceRemovedReason() == S_OK;
+    if (hr == WAIT_TIMEOUT) return Result::Busy;
+    if (hr != S_OK) return Result::Failed;
+    view.context->CopyResource(view.frame.Get(), view.shared.Get());
+    view.context->Flush();
+    if (view.mutex->ReleaseSync(0) != S_OK || view.device->GetDeviceRemovedReason() != S_OK)
+        return Result::Failed;
+    if (opening) d = std::move(candidate);
+    return Result::Ready;
 }
 
 bool WinGpuView::present(QWidget *parent, const QRect &rect)

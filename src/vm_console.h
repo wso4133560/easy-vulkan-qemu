@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QWidget>
 #ifdef Q_OS_WIN
+#include <QRegion>
 #include <QWinEventNotifier>
 #endif
 
@@ -103,6 +104,8 @@ private:
     QWinEventNotifier m_desktopWake;
     void closeDesktopWake();
     QElapsedTimer m_lastDesktop;
+    bool m_waitingForRaw = false;
+    QRegion m_missingRaw;
     QByteArray m_desktopView;
     void pollDesktop();
     bool m_preferGpu = false;

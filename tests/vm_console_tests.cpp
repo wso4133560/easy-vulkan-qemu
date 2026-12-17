@@ -292,10 +292,33 @@ void VmConsoleTests::desktopStopsRawRequests()
     const auto input = receive(peer, 16);
     QCOMPARE(input.size(), 16);
     QCOMPARE(input.at(0), char(4));
-    QTRY_VERIFY_WITH_TIMEOUT(!console.usingGpuFrames(), 3500);
+    // A coalesced DWM notice can arrive after the latest key was consumed.
+    // It must not tear down the swap chain while the next frame is pending.
+    InterlockedExchange64(counter, 0x1234567800000002LL);
+    QTest::qWait(120);
+    QVERIFY(console.usingGpuFrames());
+    QCOMPARE(peer->bytesAvailable(), 0);
+    const auto previousRevision = console.frameRevision();
+    publish(3);
+    QTRY_VERIFY_WITH_TIMEOUT(console.frameRevision() > previousRevision, 1000);
+    // Two seconds of inactivity still trigger a non-incremental RFB request.
+    // Delay the full answer and fragment it across rectangles and TCP reads.
+    QTRY_VERIFY_WITH_TIMEOUT(peer->bytesAvailable() >= 26, 3500);
     QCOMPARE(receive(peer, 16), QByteArray::fromHex("0200000300000000ffffff21fffffeff"));
     QCOMPARE(receive(peer, 10), QByteArray::fromHex("03000000000004000300"));
-    publish(2);
+    QVERIFY(console.usingGpuFrames());
+    QCOMPARE(console.snapshot().pixel(0, 0), qRgb(255, 0, 0));
+    peer->write(QByteArray::fromHex("00000002000000000400000100000000"));
+    peer->write(QByteArray(1024 * 4, char(0xff)));
+    peer->write(QByteArray::fromHex("00000001040002ff00000000"));
+    QTest::qWait(60);
+    QVERIFY(console.usingGpuFrames());
+    QCOMPARE(console.snapshot().pixel(0, 0), qRgb(255, 0, 0));
+    peer->write(QByteArray(1024 * 767 * 4, char(0xff)));
+    QTRY_VERIFY_WITH_TIMEOUT(!console.usingGpuFrames(), 2000);
+    QCOMPARE(console.snapshot().pixel(0, 767), qRgb(255, 255, 255));
+    QCOMPARE(receive(peer, 10), QByteArray::fromHex("03010000000004000300"));
+    publish(4);
     QTRY_VERIFY_WITH_TIMEOUT(console.usingGpuFrames(), 1000);
     console.disconnectFromHost();
     QVERIFY(!console.usingGpuFrames());
@@ -307,7 +330,7 @@ void VmConsoleTests::desktopStopsRawRequests()
     peer->write(QByteArray::fromHex("000000010000000004000300ffffff21"));
     QTRY_VERIFY_WITH_TIMEOUT(console.usingGpuFrames(), 1000);
     QCOMPARE(console.snapshot().pixel(0, 0), qRgb(255, 0, 0));
-    publish(3);
+    publish(5);
 }
 
 void VmConsoleTests::sharedFrameAndFallback()

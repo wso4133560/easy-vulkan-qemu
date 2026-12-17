@@ -9,6 +9,7 @@
 #include <QWheelEvent>
 #include <QtEndian>
 #ifdef Q_OS_WIN
+#include <QLoggingCategory>
 #include <qt_windows.h>
 #endif
 
@@ -16,6 +17,10 @@
 
 namespace launcher {
 namespace {
+
+#ifdef Q_OS_WIN
+Q_LOGGING_CATEGORY(desktopLog, "evq.desktop", QtWarningMsg)
+#endif
 
 constexpr char RfbVersion[] = "RFB 003.008\n";
 constexpr int RawEncoding = 0;
@@ -217,7 +222,12 @@ void VmConsole::pollDesktop()
         // RFB DesktopSize is deferred while pixel requests are suspended.
         // The new NT texture is authoritative for live display and input.
         const auto previous = frameSize();
-        if (m_gpu.consume(key, QSize())) {
+        const auto result = m_gpu.consume(key, QSize());
+        if (result == WinGpuView::Result::Ready) {
+            if (m_waitingForRaw || !m_usingGpu)
+                qCDebug(desktopLog) << "DWM ready, cancelled pending RFB:" << m_waitingForRaw;
+            m_waitingForRaw = false;
+            m_missingRaw = {};
             if (previous != m_gpu.frameSize()) m_lastPointer = UnsetPointer;
             m_lastDesktop.start();
             if (!std::exchange(m_usingGpu, true)) {
@@ -230,7 +240,11 @@ void VmConsole::pollDesktop()
             update();
             return;
         }
-        if (m_usingGpu) fallbackGpu();
+        // The producer may replace an unread frame or publish a notice for a
+        // frame already consumed. A busy mutex is not a lost desktop.
+        qCDebug(desktopLog) << "DWM read missed, busy:" << (result == WinGpuView::Result::Busy);
+        if (m_usingGpu && (result == WinGpuView::Result::Failed || m_lastDesktop.hasExpired(2000)))
+            fallbackGpu();
         return;
     }
     if (m_usingGpu && m_lastDesktop.hasExpired(2000)) fallbackGpu();
@@ -238,6 +252,17 @@ void VmConsole::pollDesktop()
 
 void VmConsole::fallbackGpu()
 {
+    if (!m_desktopView.isEmpty() && m_usingGpu) {
+        // Keep presenting the last complete texture until RFB has supplied
+        // every pixel. An outstanding incremental update may arrive first.
+        if (m_waitingForRaw) return;
+        qCDebug(desktopLog) << "Requesting RFB after" << m_lastDesktop.elapsed() << "ms";
+        m_waitingForRaw = true;
+        m_missingRaw = m_framebuffer.rect();
+        sendEncodings();
+        requestFramebuffer(false);
+        return;
+    }
     m_gpu.reset();
     if (!m_desktopView.isEmpty()) m_desktopPoll.start(100);
     m_usingGpu = m_preferGpu = false;
@@ -327,6 +352,8 @@ void VmConsole::closeSocket(bool graceful)
     m_desktopPoll.stop();
     closeDesktopWake();
     m_desktopView.clear();
+    m_waitingForRaw = false;
+    m_missingRaw = {};
     m_notice.reset();
     m_gpu.reset();
     m_usingGpu = m_wantGpu = m_preferGpu = m_refreshAfterRaw = false;
@@ -444,7 +471,7 @@ bool VmConsole::readMessage()
 #ifdef Q_OS_WIN
     case Phase::GpuNotice:
         if (available < 16) return false;
-        if (!m_gpu.consume(m_socket->read(16), m_framebuffer.size())) {
+        if (m_gpu.consume(m_socket->read(16), m_framebuffer.size()) != WinGpuView::Result::Ready) {
             m_phase = Phase::ServerMessage;
             fallbackGpu();
             return true;
@@ -682,6 +709,9 @@ bool VmConsole::readRawRow()
         pixels[x] = qFromLittleEndian<quint32>(pixels + x) | 0xff000000u;
     }
     if (++m_nextRow == m_rectangle.height()) {
+#ifdef Q_OS_WIN
+        if (m_waitingForRaw) m_missingRaw -= m_rectangle;
+#endif
         m_updateHasPixels = true;
         finishRectangle();
     }
@@ -707,6 +737,9 @@ bool VmConsole::resizeFramebuffer(int width, int height)
         return false;
     }
     m_framebuffer.fill(Qt::black);
+#ifdef Q_OS_WIN
+    if (m_waitingForRaw) m_missingRaw = m_framebuffer.rect();
+#endif
     m_lastPointer = UnsetPointer;
     return true;
 }
@@ -724,6 +757,18 @@ void VmConsole::finishUpdate()
 {
     m_phase = Phase::ServerMessage;
 #ifdef Q_OS_WIN
+    if (m_waitingForRaw) {
+        if (!m_missingRaw.isEmpty()) {
+            if (m_resized || m_updateHasPixels) requestFramebuffer(false);
+            return;
+        }
+        qCDebug(desktopLog) << "RFB complete after" << m_lastDesktop.elapsed() << "ms";
+        m_waitingForRaw = m_usingGpu = false;
+        m_gpu.reset();
+        m_desktopPoll.start(100);
+        emit transportChanged();
+    }
+    if (!m_desktopView.isEmpty() && m_usingGpu) return;
     if (std::exchange(m_refreshAfterRaw, false)) {
         fallbackGpu();
         return;
@@ -748,7 +793,7 @@ void VmConsole::requestFramebuffer(bool incremental)
 #ifdef Q_OS_WIN
     // Finish the outstanding raw reply, but stop requesting pixels while DWM
     // is publishing. Keyboard and pointer events still use the same socket.
-    if (!m_desktopView.isEmpty() && m_usingGpu) return;
+    if (!m_desktopView.isEmpty() && m_usingGpu && !m_waitingForRaw) return;
 #endif
     QByteArray request(10, '\0');
     request[0] = 3;
