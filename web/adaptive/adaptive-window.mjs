@@ -59,8 +59,8 @@ export class AdaptiveWindow {
 
     // The RFB greeting is small. On a link already limited at connect
     // time, even the smallest full desktop may overstate propagation.
-    noteGreeting(ms) {
-        if (ms >= 12 && ms <= 65) this.greeting = ms;
+    noteGreeting(ms, ceiling = 65) {
+        if (ms >= 12 && ms <= ceiling) this.greeting = ms;
     }
     get rawBase() {
         return Math.min(this.greeting || Infinity, this.originalBase || Infinity, this.base);

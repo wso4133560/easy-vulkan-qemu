@@ -98,6 +98,26 @@ SCANOUT_OUTPUT = {
 }
 
 
+FIRST_GL_OUTPUT = {
+    "egl-headless.c": "19e626580da32ac0e864a28d80c91fd86934273d8c60b2188ec3c263f5799b3a",
+    "evq_egl.inc": "64ab6266eea6ec0537d5f677ed31dd32404b63f9b1661cd69076194d5aa92902",
+    "evq_flow_rfb.inc": "067005ee957cc1d74a9120ee10139a48b4f66e0ef3392f882ac0c1b8678a2346",
+    "evq_gl.h": "23ee602e4cab16832cbfab78481da671225dbe6bbb0312be158cbb91b45c8c96",
+    "evq_vnc_gl.inc": "f17ade4fee64d17db117b7a333e86874a90e429e0701d40d8c20107053f537a6",
+    "vnc.c": "99525a64c03b7e6886b9f02f8324a469b4c1d8f51142f01d0c55fb46ff007c68",
+    "vnc.h": "60efdca9c697d3be33d71eb75b6360e6ab423923b2a80161d0d188b105d2d214",
+}
+
+SOURCE_QP_OUTPUT = {
+    "evq_async.inc": "dd2c394ec00fc9cdbff617fbcf5221ee8e655c000a9a04033a62d5d3b8aca2aa",
+    "evq_flow_rfb.inc": "0b035ebd67b6776e17b46ccdc626dbfe3f70efafd096a43e40ee76abea47cdb1",
+    "evq_h264.h": "d47d898df1e57f0caa407e118b409d7454a5b9704de48887c00a3afb8bbce4a8",
+    "evq_nvenc.c": "4837bb5eed70b59bebb59d8d7465b5805e9f6bdbdfb692491c47025b9a9c64b2",
+    "evq_vnc_gl.inc": "9835a46ecddba395877c5476af05782af92821b21483017b7afa12f6b4398038",
+    "vnc.h": "618820b2212e8cbe2e633649a24734362c64537271a075021cf4906b98fefd5a",
+}
+
+
 def check(path, expected):
     if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
         raise SystemExit(f"Unexpected SHA-256 for {path}")
@@ -117,7 +137,15 @@ def main():
                         help="include the paired private VirtIO 2D upload module")
     parser.add_argument("--scanout", action="store_true",
                         help="build opt-in linear Windows desktop dma-buf import")
+    parser.add_argument("--first-gl", action="store_true",
+                        help="share one GL encoder across the first still and motion")
+    parser.add_argument("--source-qp", action="store_true",
+                        help="accept opt-in local encoder quality changes via Fence")
     args = parser.parse_args()
+    if args.source_qp and not args.first_gl:
+        parser.error("--source-qp requires --first-gl")
+    if args.first_gl and not args.scanout:
+        parser.error("--first-gl requires --scanout")
     if args.scanout and not args.upload:
         parser.error("--scanout requires --upload")
     if args.upload and not args.gl_texture:
@@ -207,6 +235,19 @@ def main():
             for name, digest in {**GL_OUTPUT, **UPLOAD_OUTPUT, **SCANOUT_OUTPUT}.items():
                 check(ui / name, digest)
                 names.add(name)
+        if args.first_gl:
+            subprocess.run(["patch", "--batch", "--forward", "--no-backup-if-mismatch",
+                            "--fuzz=0", "-p1"],
+                           cwd=tmp, input=(gl / "first-frame.patch").read_bytes(), check=True)
+            verified = {**GL_OUTPUT, **UPLOAD_OUTPUT, **SCANOUT_OUTPUT, **FIRST_GL_OUTPUT}
+            for name, digest in verified.items():
+                check(ui / name, digest)
+        if args.source_qp:
+            subprocess.run(["patch", "--batch", "--forward", "--no-backup-if-mismatch",
+                            "--fuzz=0", "-p1"],
+                           cwd=tmp, input=(gl / "source-qp.patch").read_bytes(), check=True)
+            for name, digest in SOURCE_QP_OUTPUT.items():
+                check(ui / name, digest)
         if set(p.name for p in ui.iterdir()) != names:
             parser.error("Unexpected files after applying patch")
         ui.rename(dest)

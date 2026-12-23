@@ -2,3 +2,5 @@ texture.patch text eol=lf whitespace=-blank-at-eol
 *.h text eol=lf
 *.inc text eol=lf
 *.c text eol=lf
+first-frame.patch text eol=lf whitespace=-blank-at-eol
+source-qp.patch text eol=lf whitespace=-blank-at-eol

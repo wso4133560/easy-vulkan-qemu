@@ -1,0 +1,452 @@
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -25,6 +25,7 @@
+     EvqScanout scan;
+     EvqEglBinding owner, saved;
+     bool switched;
++    bool first_gl, published; /* Complete host snapshot of the current desktop. */
+     DisplayChangeListener dcl;
+     DisplayGLCtx *ctx;
+     DisplaySurface *ds;
+@@ -91,6 +92,7 @@
+         d->upload.pending = NULL;
+     }
+     d->upload.unpublished = false;
++    d->published = false;
+ }
+ 
+ static void egl_refresh(DisplayChangeListener *dcl)
+@@ -385,7 +387,7 @@
+     if (evq_offer_composite(edpy) || !edpy->blit_fb.texture) {
+         return;
+     }
+-    egl_fb_read(edpy->ds, &edpy->blit_fb);
++    evq_read_snapshot(edpy, &edpy->blit_fb);
+     qemu_console_update(edpy->dcl.con, x, y, w, h);
+ }
+ 
+@@ -461,6 +463,10 @@
+             g_strcmp0(g_getenv("EVQ_LINEAR_SCANOUT"), "1") == 0;
+         if (edpy->scan.enabled) {
+             info_report("EVQ-Scanout armed on primary display");
++            if (g_strcmp0(g_getenv("EVQ_FIRST_GL"), "1") == 0) {
++                edpy->first_gl = true;
++                evq_gl_set_first_frame(evq_offer_first);
++            }
+         }
+         ctx = g_new0(DisplayGLCtx, 1);
+         ctx->ops = &eglctx_ops;
+@@ -477,6 +483,7 @@
+         return;
+     }
+ 
++    evq_gl_set_first_frame(NULL);
+     for (guint i = 0; i < egl_dpys->len; i++) {
+         egl_dpy *edpy = g_ptr_array_index(egl_dpys, i);
+         g_auto(EvqDisplayGuard) guard = { 0 };
+--- a/ui/evq_egl.inc
++++ b/ui/evq_egl.inc
+@@ -34,6 +34,7 @@
+ {
+     egl_dpy *d = container_of(tex, egl_dpy, direct);
+ 
++    d->published = false;
+     evq_upload_forget(&d->upload);
+     d->upload.blocked = true;
+     if (d->spare_fb.framebuffer) {
+@@ -42,6 +43,22 @@
+         d->spare_fb = (egl_fb) { 0 };
+         d->rotate = false;
+     }
++}
++
++static void evq_read_snapshot(egl_dpy *d, egl_fb *fb)
++{
++    EvqUpload *u = &d->upload;
++
++    egl_fb_read(d->ds, fb);
++    /* Both GL scanout and the external importer publish into blit_fb.
++     * Only publish a complete image of the current source. A transfer
++     * without FLUSH or a failed restore cannot seed a subscription. */
++    d->published = d->first_gl && !u->unpublished && !u->blocked &&
++                   (u->external || (u->source && d->guest_fb.texture == u->source &&
++                                    u->w == fb->width && u->h == fb->height)) &&
++                   fb->width == surface_width(d->ds) &&
++                   fb->height == surface_height(d->ds) &&
++                   glGetError() == GL_NO_ERROR;
+ }
+ 
+ static void evq_finish_snapshot(EvqSnapshot *s);
+@@ -76,7 +93,7 @@
+             evq_compose(d);
+         }
+         if (!defer) {
+-            egl_fb_read(d->ds, &d->blit_fb);
++            evq_read_snapshot(d, &d->blit_fb);
+         }
+         if (d->spare_fb.framebuffer) {
+             if (previous == d->blit_fb.framebuffer ||
+@@ -118,7 +135,7 @@
+     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+     egl_fb_setup_for_tex(&fb, tex->w, tex->h, tex->name, false);
+-    egl_fb_read(d->ds, &fb);
++    evq_read_snapshot(d, &fb);
+     egl_fb_destroy(&fb);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+@@ -248,6 +265,39 @@
+     return evq_pool_fence(p);
+ }
+ 
++/* Both the initial and alternate target use the same display context.
++ * The caller must only pass an empty, producer-owned framebuffer. */
++static bool evq_new_target(egl_fb *fb, int w, int h)
++{
++    GLint read, draw, binding, unpack;
++    bool ok;
++
++    if (fb->texture || fb->framebuffer) {
++        return false;
++    }
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
++    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
++    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++    egl_fb_setup_new_tex(fb, w, h);
++    ok = fb->texture && fb->framebuffer &&
++         glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack);
++    glBindTexture(GL_TEXTURE_2D, binding);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
++    if (glGetError() != GL_NO_ERROR || !ok) {
++        if (!fb->framebuffer && fb->texture) {
++            glDeleteTextures(1, &fb->texture);
++        }
++        egl_fb_destroy(fb);
++        *fb = (egl_fb) { 0 };
++        return false;
++    }
++    return true;
++}
++
+ /* Adopt the completed blit target, then allocate exactly one peer on
+  * first use. Neither GL FBO name is ever used by the encoder context. */
+ static bool evq_pool_handoff(EvqTexture *tex, EvqPool *p, unsigned *slot)
+@@ -259,26 +309,8 @@
+         return false;
+     }
+     if (!p->names[0]) {
+-        GLint read, draw, binding, unpack;
+-        bool complete;
+-
+-        if (d->spare_fb.framebuffer || !d->blit_fb.delete_texture) {
+-            return false;
+-        }
+-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+-        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+-        egl_fb_setup_new_tex(&d->spare_fb, p->w, p->h);
+-        complete = d->spare_fb.texture && d->spare_fb.framebuffer &&
+-                   glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack);
+-        glBindTexture(GL_TEXTURE_2D, binding);
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+-        if (!complete || glGetError() != GL_NO_ERROR) {
+-            egl_fb_destroy(&d->spare_fb);
++        if (!d->blit_fb.delete_texture ||
++            !evq_new_target(&d->spare_fb, p->w, p->h)) {
+             return false;
+         }
+         p->names[0] = tex->name;
+@@ -330,3 +362,57 @@
+     }
+     return false;
+ }
++
++/* On a static desktop the next scanout flush can be seconds away.
++ * Use the last completed composition, never the guest's live dma-buf.
++ * A retired pair may have relinquished both names. In that case use the
++ * existing terminal bitmap once, with no staging copy or per-frame upload. */
++static bool evq_first_target(egl_dpy *d, int w, int h)
++{
++    egl_fb *fb = &d->blit_fb;
++    EvqUpload image = { .pixels = surface_data(d->ds), .w = w, .h = h };
++    EvqArea area = { 0, 0, w, h };
++
++    if (fb->texture) {
++        return fb->delete_texture && fb->framebuffer &&
++               fb->width == w && fb->height == h;
++    }
++    if (!image.pixels || surface_stride(d->ds) != w * 4 ||
++        !evq_new_target(fb, w, h)) {
++        return false;
++    }
++    if (!evq_upload_write(&image, fb->texture, area, false)) {
++        egl_fb_destroy(fb);
++        return false;
++    }
++    return true;
++}
++
++static void evq_offer_first(QemuConsole *con, DisplaySurface *ds)
++{
++    g_auto(EvqDisplayGuard) guard = { 0 };
++    egl_dpy *d;
++    bool resident;
++
++    if (!egl_dpys || !egl_dpys->len) {
++        return;
++    }
++    d = g_ptr_array_index(egl_dpys, 0);
++    if (d->dcl.con != con || d->ds != ds || !d->scan.enabled ||
++        !d->published || d->upload.pending || d->upload.unpublished ||
++        d->upload.blocked ||
++        d->spare_fb.framebuffer || d->rotate ||
++        surface_format(ds) != PIXMAN_x8r8g8b8 ||
++        !evq_enter_display(&guard, d)) {
++        return;
++    }
++    resident = d->blit_fb.texture != 0;
++    if (!evq_first_target(d, surface_width(ds), surface_height(ds))) {
++        return;
++    }
++    d->direct.begin = d->direct.tracing ? g_get_monotonic_time() : 0;
++    d->published = false;
++    if (evq_offer_composite(d)) {
++        info_report("EVQ-First resident=%d", resident);
++    }
++}
+--- a/ui/evq_flow_rfb.inc
++++ b/ui/evq_flow_rfb.inc
+@@ -113,6 +113,17 @@
+         EvqFlowReply reply = evq_flow_ack(f, ldq_be_p(data + 9));
+ 
+         if (reply == EVQ_INVITE) {
++            VncConnection *vc = container_of(vs, VncConnection, vs);
++            /* The cursor may be queued in front of the invitation. Only
++             * a live probe reply can extend the original first-pull window,
++             * once per connection, and never beyond 240 ms from that pull. */
++            if (vc->first_pull_until && !vc->first_pull_extended &&
++                qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < vc->first_pull_until) {
++                const int64_t end = vc->first_pull_until + 100;
++                vc->first_pull_extended = true;
++                vc->first_pull_until = end;
++                vs->vd->pace.active_until = MAX(vs->vd->pace.active_until, end);
++            }
+             evq_end_continuous(vs);
+         } else if (reply == EVQ_RELEASED) {
+             evq_ack_sample(vs, ldq_be_p(data + 9));
+@@ -120,6 +131,8 @@
+         }
+     }
+ }
++
++static void evq_first_desktop(VncState *vs);
+ 
+ static void evq_client_continuous(VncState *vs, uint8_t *data)
+ {
+@@ -135,6 +148,7 @@
+     /* Publish the previous job using the subscription it was queued for. */
+     vnc_jobs_join(vs);
+     evq_gl_leave(vs);
++    container_of(vs, VncConnection, vs)->first_pull_until = 0;
+     evq_flow_subscribe(f, enable, lduw_be_p(data + 2), lduw_be_p(data + 4),
+                        lduw_be_p(data + 6), lduw_be_p(data + 8));
+     if ((active || enable) && vs->update == VNC_STATE_UPDATE_INCREMENTAL) {
+@@ -147,6 +161,8 @@
+     }
+     if (!enable) {
+         evq_end_continuous(vs);
++    } else if (!f->have_frame) {
++        evq_first_desktop(vs);
+     }
+     evq_vnc_notify(vs->vd, vnc_should_update(vs),
+                    vs->has_dirty || vs->update == VNC_STATE_UPDATE_FORCE);
+--- a/ui/evq_gl.h
++++ b/ui/evq_gl.h
+@@ -35,6 +35,10 @@
+ };
+ 
+ bool evq_gl_offer(QemuConsole *con, DisplaySurface *ds, EvqTexture *tex);
++/* Primary EGL producer only. Install and clear on the display main loop.
++ * The callback must offer a previously published, complete desktop. */
++typedef void (*EvqFirstFrame)(QemuConsole *con, DisplaySurface *ds);
++void evq_gl_set_first_frame(EvqFirstFrame offer);
+ void evq_gl_detach(EvqTexture *tex);
+ struct EvqUpload *evq_find_upload(QemuConsole *con);
+ #endif
+--- a/ui/evq_vnc_gl.inc
++++ b/ui/evq_vnc_gl.inc
+@@ -143,13 +143,11 @@
+     }
+ }
+ 
+-bool evq_gl_offer(QemuConsole *con, DisplaySurface *ds, EvqTexture *tex)
++static VncState *evq_single_viewer(QemuConsole *con)
+ {
+     VncDisplay *vd;
+     VncState *vs, *one = NULL;
+-    VncConnection *vc;
+     unsigned count = 0;
+-    EvqFlowRect rect;
+ 
+     QTAILQ_FOREACH(vd, &vnc_displays, next) {
+         if (vd->dcl.con == con) {
+@@ -159,21 +157,110 @@
+             }
+         }
+     }
+-    if (count != 1) {
+-        evq_gl_detach(tex);
+-        return false;
+-    }
+-    vs = one;
+-    vd = vs->vd;
+-    vc = container_of(vs, VncConnection, vs);
+-    rect = evq_flow_clip(&vc->flow, tex->w, tex->h);
++    return count == 1 ? one : NULL;
++}
++
++static bool evq_accept_surface(VncState *vs, DisplaySurface *ds, int w, int h)
++{
++    VncDisplay *vd = vs->vd;
++    VncConnection *vc = container_of(vs, VncConnection, vs);
++    EvqFlowRect rect;
++
++    rect = evq_flow_clip(&vc->flow, w, h);
+     if (!vd->evq_gl || !vd->evq_h264 || !vd->pace.enabled || !vc->flow.active ||
+         !vs->ioc || vs->disconnecting || vd->ds != ds || vc->failures ||
+         vs->client_pf.depth != 24 || vs->vnc_encoding != EVQ_AVC_ENCODING ||
+         qatomic_read(&vc->avc_disabled) || vs->job_update != VNC_STATE_UPDATE_NONE ||
+-        !evq_h264_geometry(tex->w, tex->h) || vs->client_width != tex->w ||
+-        vs->client_height != tex->h || rect.x || rect.y ||
+-        rect.w != tex->w || rect.h != tex->h) {
++        !evq_h264_geometry(w, h) || vs->client_width != w ||
++        vs->client_height != h || rect.x || rect.y ||
++        rect.w != w || rect.h != h) {
++        return false;
++    }
++    return true;
++}
++
++static EvqFirstFrame first_frame;
++
++void evq_gl_set_first_frame(EvqFirstFrame offer)
++{
++    first_frame = offer;
++}
++
++static bool evq_first_candidate(VncState *vs)
++{
++    VncDisplay *vd = vs->vd;
++    VncConnection *vc = container_of(vs, VncConnection, vs);
++
++    return first_frame && vd->evq_async && vd->evq_double && vd->evq_upload &&
++           vd->ds && !vc->texture && !vc->async && !vc->avc && evq_workers < 2 &&
++           !vc->failures && !qatomic_read(&vc->avc_disabled) &&
++           vs->vnc_encoding == EVQ_AVC_ENCODING && vs->client_pf.depth == 24 &&
++           evq_single_viewer(vd->dcl.con) == vs;
++}
++
++/* noVNC sends the first full request together with SetEncodings, before
++ * its two round trips to enable ContinuousUpdates. Keep FORCE pending for
++ * a bounded negotiation window. No protocol traffic, credit or second
++ * job is generated. The existing display timer services a silent peer. */
++static void evq_initial_pull(VncState *vs, unsigned x, unsigned y,
++                             unsigned w, unsigned h)
++{
++    VncConnection *vc = container_of(vs, VncConnection, vs);
++    EvqVncPace *pace = &vs->vd->pace;
++
++    vc->first_pull_until = 0;
++    if (!vc->flow.probe || vc->flow.active || vc->flow.have_frame ||
++        vc->flow.sent || x || y || w != vs->client_width ||
++        h != vs->client_height || !evq_h264_geometry(w, h) ||
++        vs->update != VNC_STATE_UPDATE_NONE ||
++        vs->job_update != VNC_STATE_UPDATE_NONE || !evq_first_candidate(vs)) {
++        return;
++    }
++    vc->first_pull_until = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 140;
++    pace->active_until = MAX(pace->active_until, vc->first_pull_until);
++}
++
++static bool evq_wait_first_pull(VncState *vs)
++{
++    VncConnection *vc = container_of(vs, VncConnection, vs);
++
++    if (!vc->first_pull_until) {
++        return false;
++    }
++    if (!vc->flow.active && (vc->flow.probe || vc->flow.ready) &&
++        !vc->flow.have_frame && evq_first_candidate(vs) &&
++        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < vc->first_pull_until) {
++        return true;
++    }
++    vc->first_pull_until = 0;
++    return false;
++}
++
++/* Only an actual full subscription can use the encoder. */
++static void evq_first_desktop(VncState *vs)
++{
++    VncDisplay *vd = vs->vd;
++
++    if (evq_first_candidate(vs) &&
++        evq_accept_surface(vs, vd->ds, surface_width(vd->ds),
++                           surface_height(vd->ds))) {
++        first_frame(vd->dcl.con, vd->ds);
++    }
++}
++
++bool evq_gl_offer(QemuConsole *con, DisplaySurface *ds, EvqTexture *tex)
++{
++    VncState *vs = evq_single_viewer(con);
++    VncDisplay *vd;
++    VncConnection *vc;
++
++    if (!vs) {
++        evq_gl_detach(tex);
++        return false;
++    }
++    vd = vs->vd;
++    vc = container_of(vs, VncConnection, vs);
++    if (!evq_accept_surface(vs, ds, tex->w, tex->h)) {
+         evq_gl_leave(vs);
+         vc->reads++;
+         if (vc->flow.active) {
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -1275,7 +1275,7 @@
+     }
+ 
+     vs->has_dirty |= has_dirty != 0;
+-    if (!vnc_should_update(vs)) {
++    if (!vnc_should_update(vs) || evq_wait_first_pull(vs)) {
+         return 0;
+     }
+ 
+@@ -2245,6 +2245,7 @@
+             vs->update = VNC_STATE_UPDATE_INCREMENTAL;
+         }
+     } else {
++        evq_initial_pull(vs, x, y, w, h);
+         vs->update = VNC_STATE_UPDATE_FORCE;
+         vnc_set_area_dirty(vs->dirty, vs->vd, x, y, w, h);
+         if (vnc_has_feature(vs, VNC_FEATURE_RESIZE_EXT)) {
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -377,6 +377,8 @@
+     bool avc_disabled;
+     bool avc_refresh;
+     EvqFlow flow;
++    int64_t first_pull_until;
++    bool first_pull_extended;
+     EvqTexture *texture;
+     EvqAvc *gl_encoder;
+     struct EvqAsync *async;

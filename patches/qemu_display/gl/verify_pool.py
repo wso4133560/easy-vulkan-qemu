@@ -23,6 +23,7 @@ static EGLConfig qemu_egl_config;
 @TYPES@
 typedef struct {
     GLuint framebuffer, texture;
+    int width, height;
     bool delete_texture;
 } egl_fb;
 typedef struct {
@@ -32,6 +33,8 @@ typedef struct {
 } egl_dpy;
 static void egl_fb_setup_new_tex(egl_fb *f, int w, int h)
 {
+    f->width = w;
+    f->height = h;
     glGenTextures(1, &f->texture);
     glBindTexture(GL_TEXTURE_2D, f->texture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
@@ -46,6 +49,7 @@ static void egl_fb_destroy(egl_fb *f)
     if (f->delete_texture) {
         glDeleteTextures(1, &f->texture);
     }
+    *f = (egl_fb) { 0 };
 }
 static unsigned slot;
 @ROTATE@
@@ -80,7 +84,9 @@ int main(void)
 {
 @SETUP@
     qemu_egl_config = config;
-    egl_dpy d = { .direct = { .w = W, .h = H }, .blit_fb = { fbo, tex, true } };
+    egl_dpy d = { .direct = { .w = W, .h = H }, .blit_fb = {
+        .framebuffer = fbo, .texture = tex, .width = W, .height = H, .delete_texture = true,
+    } };
     pthread_t thread;
     assert(!pthread_barrier_init(&barrier, NULL, 2));
     assert(!pthread_create(&thread, NULL, encode, NULL));

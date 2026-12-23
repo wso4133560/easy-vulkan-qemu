@@ -1,0 +1,511 @@
+--- a/ui/evq_async.inc
++++ b/ui/evq_async.inc
+@@ -52,6 +52,9 @@
+     EvqEvent event;
+     unsigned slot, delay, fail;
+     bool force, ok, trace;
++    enum { EVQ_ENCODE, EVQ_OPENING, EVQ_FENCED } stage;
++    uint64_t qp_ticket;
++    unsigned qp_target, qp_result;
+     uint64_t seq;
+ } EvqAsync;
+ 
+@@ -157,6 +160,15 @@
+     vnc_write_u32(vs, pkt.flags);
+     vnc_write(vs, pkt.bytes, pkt.count);
+     evq_vnc_frame_published(vs);
++    /* This is a status Fence, never a flow-control ticket. Publish it
++     * only after the first successfully encoded picture using this job. */
++    if (vc->async && vc->async->qp_ticket) {
++        uint8_t data[16];
++        stl_be_p(data, EVQ_QP_SERVER);
++        stl_be_p(data + 4, vc->async->qp_result);
++        stq_be_p(data + 8, vc->async->qp_ticket);
++        evq_write_fence(vs, EVQ_FENCE_REQUEST, data, sizeof(data));
++    }
+     if (force) {
+         vs->force_update_offset = vs->output.offset;
+     }
+@@ -192,6 +204,8 @@
+     }
+ }
+ 
++static bool evq_select_first(EvqAsync *a);
++
+ static void evq_complete(void *opaque)
+ {
+     EvqAsync *a = opaque;
+@@ -206,8 +220,18 @@
+         g_async_queue_push(a->jobs, &evq_quit);
+         return;
+     }
++    assert(vc->async == a && vc->reserved == 1);
++    if (a->ok && a->stage == EVQ_OPENING &&
++        !vc->vs.disconnecting && vc->vs.ioc) {
++        /* Keep the same reservation and deadline across both steps.
++         * No VNC serial, quality reply or output credit exists yet. */
++        a->ok = evq_select_first(a);
++        if (a->ok) {
++            g_async_queue_push(a->jobs, a);
++            return;
++        }
++    }
+     timer_del(a->timer);
+-    assert(vc->async == a && vc->reserved == 1);
+     vc->reserved = 0;
+     if (vc->vs.disconnecting || !vc->vs.ioc) {
+         evq_gl_leave(&vc->vs);
+@@ -239,19 +263,30 @@
+         if (a->trace) {
+             e->wake = g_get_monotonic_time();
+         }
+-        a->ok = p->ready(p);
++        /* No new fence exists if the original snapshot was retained. */
++        a->ok = a->stage == EVQ_FENCED || p->ready(p);
+         if (a->trace) {
+             e->ready = g_get_monotonic_time();
+-            if (a->delay) {
++            if (a->delay && a->stage != EVQ_OPENING) {
+                 g_usleep(a->delay * 1000);
+             }
+         }
+         if (a->fail == a->seq) {
+             a->ok = false;
+         }
+-        a->ok = a->ok &&
+-                evq_avc_timed(&encoder, p->w, p->h, p->names[a->slot],
+-                              a->force, &a->packet, a->trace ? &e->codec : NULL);
++        if (a->stage == EVQ_OPENING) {
++            a->ok = a->ok && evq_avc_open_gl(&encoder, p->w, p->h,
++                                            p->names[a->slot], NULL);
++        } else {
++            a->stage = EVQ_ENCODE;
++            if (a->ok && a->qp_ticket) {
++                a->qp_result = evq_avc_quality(encoder, a->qp_target)
++                               ? a->qp_target : UINT32_MAX;
++            }
++            a->ok = a->ok &&
++                    evq_avc_timed(&encoder, p->w, p->h, p->names[a->slot],
++                                  a->force, &a->packet, a->trace ? &e->codec : NULL);
++        }
+         if (a->trace) {
+             e->done = g_get_monotonic_time();
+         }
+--- a/ui/evq_flow_rfb.inc
++++ b/ui/evq_flow_rfb.inc
+@@ -90,6 +90,70 @@
+     }
+ }
+ 
++/* Private, opt-in controller. The ordinary Fence in both directions
++ * retains its exact payload and flags. A distinct request is correlated
++ * with a still-live video ticket; it cannot grant or create credit. */
++#define EVQ_QP_CLIENT 0x45565135U
++#define EVQ_QP_SERVER 0x45565136U
++#define EVQ_QP_STILL  0x45565137U
++#define EVQ_QP_SETTLE 0x45565138U
++
++static void evq_request_quality(VncState *vs, const uint8_t *data)
++{
++    VncConnection *vc = container_of(vs, VncConnection, vs);
++    EvqFlow *f = &vc->flow;
++    uint64_t token = ldq_be_p(data + 8);
++    uint32_t quality = ldl_be_p(data + 4);
++    uint32_t tag = ldl_be_p(data);
++    bool still = tag == EVQ_QP_STILL;
++    bool settle = tag == EVQ_QP_SETTLE;
++    const char *enabled;
++
++    if ((!still && !settle && tag != EVQ_QP_CLIENT) ||
++        (still && (quality || !vc->qp_target)) ||
++        !f->active || !vc->texture || !vc->async || !vs->vd->evq_double ||
++        !vs->sioc || vs->sioc->localAddr.ss_family != AF_UNIX ||
++        (quality && (quality < 21 || quality > 46))) {
++        return;
++    }
++    if (settle) {
++        /* At idle a previously ordered change may still be waiting for
++         * its first job. A live local ticket can settle that job once.
++         * Once handed off, only the worker may finish it. */
++        if (quality || !vc->qp_pending || !vc->qp_settleable ||
++            token < vc->qp_last) {
++            return;
++        }
++    } else if (vc->qp_pending || token <= vc->qp_last) {
++        return;
++    }
++    enabled = getenv("EVQ_SOURCE_QP");
++    if (!enabled || strcmp(enabled, "1")) {
++        return;
++    }
++    for (unsigned i = 0; i < EVQ_FLOW_LIMIT; i++) {
++        if (token == f->pending[i]) {
++            /* Retain the original status token when settling. The same
++             * job has a single result even if a newer ticket was used. */
++            vc->qp_settleable = !settle && !still && (quality || vc->qp_target);
++            if (!settle) {
++                vc->qp_pending = token;
++            }
++            vc->qp_last = token;
++            vc->qp_target = quality;
++            if (still || settle) {
++                /* Restore after a quiet period. Use normal admission and
++                 * a full IDR without synthesizing a desktop size event.
++                 * An actual mode change still retires this generation. */
++                vs->update = VNC_STATE_UPDATE_FORCE;
++                evq_invalidate_region(vs);
++                evq_gl_wake(vs, EVQ_FORCE);
++            }
++            return;
++        }
++    }
++}
++
+ static void evq_client_fence(VncState *vs, uint8_t *data)
+ {
+     EvqFlow *f = evq_flow(vs);
+@@ -100,6 +164,9 @@
+         if (!(f->ready || f->probe)) {
+             vnc_client_error(vs);
+             return;
++        }
++        if (flags == EVQ_FENCE_REQUEST && size == 16) {
++            evq_request_quality(vs, data + 9);
+         }
+         if (flags & EVQ_FENCE_BEFORE) {
+             vnc_jobs_join(vs);
+--- a/ui/evq_h264.h
++++ b/ui/evq_h264.h
+@@ -91,6 +91,10 @@
+     uint32_t flags;
+ } EvqAvcOutput;
+ 
++/* Create the GL session on its owner thread without mapping or submitting
++ * any picture. The caller retains its fenced texture until the selection. */
++bool evq_avc_open_gl(EvqAvc **session, int width, int height, uint32_t texture,
++                     EvqStages *trace);
+ bool evq_avc_timed(EvqAvc **session, int width, int height, uint32_t texture,
+                    bool refresh, EvqAvcOutput *packet, EvqStages *trace);
+ 
+@@ -101,6 +105,8 @@
+                     const uint8_t *bgrx, bool refresh, EvqAvcOutput *packet);
+ bool evq_avc_encode_gl(EvqAvc **session, int width, int height, uint32_t texture,
+                        bool refresh, EvqAvcOutput *packet);
++/* One owning GL worker. Zero restores the exact initial constant QPs. */
++bool evq_avc_quality(EvqAvc *session, unsigned quality);
+ void evq_avc_close(EvqAvc **session);
+ 
+ #endif
+--- a/ui/evq_nvenc.c
++++ b/ui/evq_nvenc.c
+@@ -37,6 +37,11 @@
+     uint8_t *packet;
+     size_t capacity;
+     uint64_t frames, bytes;
++    NV_ENC_INITIALIZE_PARAMS original_init;
++    NV_ENC_CONFIG original_config;
++    unsigned quality;
++    bool can_set_qp, scheduled_idr, rolling;
++    uint64_t last_idr;
+ };
+ 
+ static bool nv_ok(int result, const char *what)
+@@ -104,6 +109,19 @@
+     return false;
+ }
+ 
++static bool evq_supported(EvqAvc *s, NV_ENC_CAPS cap)
++{
++    NV_ENC_CAPS_PARAM query = {0};
++    int value = 0;
++
++    query.version = NV_ENC_CAPS_PARAM_VER;
++    query.capsToQuery = cap;
++    return s->api.nvEncGetEncodeCaps &&
++           s->api.nvEncGetEncodeCaps(s->encoder, NV_ENC_CODEC_H264_GUID,
++                                     &query, &value) == NV_ENC_SUCCESS &&
++           value > 0;
++}
++
+ static bool create_encoder(EvqAvc *s)
+ {
+     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = {0};
+@@ -138,7 +156,14 @@
+ 
+     cfg->version = NV_ENC_CONFIG_VER;
+     cfg->profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+-    cfg->gopLength = 120;
++    /* GOP structure cannot be changed during reconfiguration. For
++     * opted-in capable GL sessions only, enforce bounded IDRs at
++     * submission instead. All other sessions use the original GOP. */
++    const char *adjust = getenv("EVQ_SOURCE_QP");
++    s->scheduled_idr = s->texture && adjust && !strcmp(adjust, "1") &&
++                       s->api.nvEncReconfigureEncoder &&
++                       evq_supported(s, NV_ENC_CAPS_SUPPORT_DYN_FORCE_CONSTQP);
++    cfg->gopLength = s->scheduled_idr ? NVENC_INFINITE_GOPLENGTH : 120;
+     cfg->frameIntervalP = 1;
+     cfg->rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+     cfg->rcParams.constQP.qpIntra = 18;
+@@ -158,6 +183,20 @@
+     avc->outputPictureTimingSEI = 0;
+     avc->outputBufferingPeriodSEI = 0;
+     avc->chromaFormatIDC = 1;
++    /* Rolling refresh is useful only on a constrained, ordered link.
++     * Keep automatic refresh off even after a forced IDR. Full-rate
++     * sessions and normal periodic keys must keep their old cadence. */
++    const char *rolling = getenv("EVQ_QP_REFRESH");
++    s->rolling = s->scheduled_idr && s->height >= 512 && rolling &&
++                 !strcmp(rolling, "1") &&
++                 evq_supported(s, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) &&
++                 evq_supported(s, NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH);
++    if (s->rolling) {
++        avc->enableIntraRefresh = 1;
++        avc->singleSliceIntraRefresh = 1;
++        avc->intraRefreshPeriod = NVENC_INFINITE_GOPLENGTH;
++        avc->intraRefreshCnt = 32;
++    }
+     /*
+      * Publish zeroReorderDelay in the SPS, not just in the rate control
+      * configuration. Windows WebCodecs may otherwise hold the first frame
+@@ -173,6 +212,12 @@
+     vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+     NV_CHECK(s->api.nvEncInitializeEncoder(s->encoder, &init));
+ 
++    if (s->scheduled_idr) {
++        s->original_config = *cfg;
++        s->original_init = init;
++        s->original_init.encodeConfig = &s->original_config;
++        s->can_set_qp = true;
++    }
+     STAMP(opened);
+     if (!s->texture) {
+         input.version = NV_ENC_CREATE_INPUT_BUFFER_VER;
+@@ -185,6 +230,37 @@
+     output.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+     NV_CHECK(s->api.nvEncCreateBitstreamBuffer(s->encoder, &output));
+     s->bitstream = output.bitstreamBuffer;
++    return true;
++}
++
++/* Apply between two GL jobs while the worker owns its context. Neither
++ * the RC mode nor the reference chain changes. A declined configuration
++ * leaves the prior values in force and is reported to the local relay. */
++bool evq_avc_quality(EvqAvc *s, unsigned quality)
++{
++    NV_ENC_RECONFIGURE_PARAMS rc = {0};
++    NV_ENC_CONFIG config;
++
++    if (!s || !s->can_set_qp || (quality && (quality < 21 || quality > 46))) {
++        return false;
++    }
++    if (s->quality == quality) {
++        return true;
++    }
++    config = s->original_config;
++    if (quality) {
++        config.rcParams.constQP.qpIntra = quality + (quality < 25 ? quality - 21u : 4u);
++        config.rcParams.constQP.qpInterP = quality;
++        config.rcParams.constQP.qpInterB = quality;
++    }
++    rc.version = NV_ENC_RECONFIGURE_PARAMS_VER;
++    rc.reInitEncodeParams = s->original_init;
++    rc.reInitEncodeParams.encodeConfig = &config;
++    if (s->api.nvEncReconfigureEncoder(s->encoder, &rc) != NV_ENC_SUCCESS) {
++        s->can_set_qp = false;
++        return false;
++    }
++    s->quality = quality;
+     return true;
+ }
+ 
+@@ -246,8 +322,17 @@
+     pic.bufferFmt = format;
+     pic.outputBitstream = s->bitstream;
+     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+-    if (refresh) {
++    /* Avoid injecting a full picture every two seconds into a slow
++     * link. Return to the ordinary cadence as soon as quality is
++     * restored. A periodic IDR is not a new desktop generation. */
++    uint64_t since = s->frames - s->last_idr;
++    unsigned period = !s->quality ? 120u : s->rolling ? 1440u : 480u;
++    bool intra = refresh || (s->scheduled_idr && since >= period);
++    if (intra) {
+         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
++    } else if (s->rolling && s->quality && since && !(since % 480u)) {
++        /* This is never an independent picture or a decoder reset. */
++        pic.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = 32;
+     }
+     NV_CHECK(s->api.nvEncEncodePicture(s->encoder, &pic));
+     STAMP(submit);
+@@ -258,7 +343,7 @@
+     STAMP(locked);
+     size_t n = out.bitstreamSizeInBytes;
+     bool ok = out.outputTimeStamp == pic.inputTimeStamp &&
+-              evq_h264_packet(out.bitstreamBufferPtr, n, refresh);
++              evq_h264_packet(out.bitstreamBufferPtr, n, intra);
+     if (ok && n > s->capacity) {
+         uint8_t *next = realloc(s->packet, n);
+         if (next) {
+@@ -278,6 +363,9 @@
+         fprintf(stderr, "EVQ-NVENC invalid access unit (%zu bytes)\n", n);
+         return false;
+     }
++    if (intra) {
++        s->last_idr = s->frames;
++    }
+     s->frames++;
+     s->bytes += n;
+     packet->bytes = s->packet;
+@@ -322,6 +410,30 @@
+     return evq_avc_timed(session, width, height, texture, refresh, packet, NULL);
+ }
+ 
++bool evq_avc_open_gl(EvqAvc **session, int width, int height, uint32_t texture,
++                     EvqStages *trace)
++{
++    EvqAvc *s;
++
++    if (*session || !texture || !evq_h264_geometry(width, height)) {
++        return false;
++    }
++    *session = s = calloc(1, sizeof(*s));
++    if (!s) {
++        return false;
++    }
++    s->trace = trace;
++    s->texture = texture;
++    s->width = width;
++    s->height = height;
++    if (!open_device(s) || !create_encoder(s)) {
++        evq_avc_close(session);
++        return false;
++    }
++    s->trace = NULL;
++    return true;
++}
++
+ bool evq_avc_timed(EvqAvc **session, int width, int height, uint32_t texture,
+                    bool refresh, EvqAvcOutput *packet, EvqStages *trace)
+ {
+@@ -341,19 +453,12 @@
+         s = NULL;
+     }
+     if (!s) {
+-        *session = s = calloc(1, sizeof(*s));
+-        if (!s) {
++        if (!evq_avc_open_gl(session, width, height, texture, trace)) {
+             return false;
+         }
+-        s->trace = trace;
+-        s->texture = texture;
+-        s->width = width;
+-        s->height = height;
+-        if (!open_device(s) || !create_encoder(s)) {
+-            goto fail;
+-        }
+-        refresh = true;
+-    }
++        s = *session;
++    }
++    refresh |= !s->frames;
+     s->trace = trace;
+     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+     if (!register_texture(s, texture, &map.registeredResource)) {
+--- a/ui/evq_vnc_gl.inc
++++ b/ui/evq_vnc_gl.inc
+@@ -35,6 +35,9 @@
+         return;
+     }
+     vc->session_frames = 0;
++    vc->qp_pending = 0;
++    vc->qp_target = 0;
++    vc->qp_settleable = false;
+     /* Detach producer FBOs before the idle worker can delete its names.
+      * A busy job can only complete via the main loop, after this call. */
+     vc->texture = NULL;
+@@ -186,6 +189,57 @@
+     first_frame = offer;
+ }
+ 
++/* Main-loop continuation of the very first job. During initialization the
++ * producer was free to update its other target. Only a complete published
++ * peer may replace the fenced image. No wait, map or OpenGL copy here. */
++static bool evq_select_first(EvqAsync *a)
++{
++    VncConnection *vc = a->owner;
++    VncState *vs = &vc->vs;
++    EvqTexture *tex = vc->texture;
++    EvqUpload *u = tex->upload;
++    EvqPool *p = &a->pool;
++    EvqEvent *e = &a->event;
++    bool ok;
++
++    a->stage = EVQ_FENCED;
++    if (!vc->pending_gl || !u || u->pending || u->blocked || u->unpublished ||
++        !tex->name || tex->name != p->names[1 - a->slot] ||
++        tex->w != p->w || tex->h != p->h ||
++        !evq_accept_surface(vs, vs->vd->ds, p->w, p->h) ||
++        evq_single_viewer(vs->vd->dcl.con) != vs) {
++        return true;
++    }
++    if (a->trace) {
++        info_report("EVQ-Select offered=%" PRIu64 " wait_us=%" PRId64
++                    " open_us=%" PRId64 " age_us=%" PRId64,
++                    vc->offered, e->ready - e->queued, e->done - e->ready,
++                    g_get_monotonic_time() - e->input);
++        e->seq = vc->offered;
++        e->offer = tex->begin;
++        e->compose = tex->composite;
++        e->input = vc->last_offer;
++        e->begin = g_get_monotonic_time();
++    }
++    if (!tex->bind(tex)) {
++        return false;
++    }
++    ok = tex->handoff(tex, p, &a->slot);
++    tex->restore(tex, false, false);
++    if (!ok) {
++        return false;
++    }
++    a->stage = EVQ_ENCODE;
++    vc->handoffs++;
++    vc->pending_gl = false;
++    vs->has_dirty = 0;
++    if (a->trace) {
++        e->slot = a->slot;
++        e->queued = g_get_monotonic_time();
++    }
++    return true;
++}
++
+ static bool evq_first_candidate(VncState *vs)
+ {
+     VncDisplay *vd = vs->vd;
+@@ -373,6 +427,15 @@
+     vc->pending_gl = false;
+     if (a) {
+         vc->reserved = 1;
++        a->qp_ticket = vc->qp_pending;
++        a->qp_target = vc->qp_target;
++        vc->qp_pending = 0;
++        vc->qp_settleable = false;
++        if (a->seq == 1 && first_frame && vs->vd->evq_double &&
++            vs->vd->evq_upload && !vc->flow.have_frame && !a->qp_ticket &&
++            !g_strcmp0(g_getenv("EVQ_FIRST_LATEST"), "1")) {
++            a->stage = EVQ_OPENING;
++        }
+         if (vs->vd->evq_double) {
+             vc->handoffs++;
+         } else {
+--- a/ui/vnc.h
++++ b/ui/vnc.h
+@@ -379,6 +379,9 @@
+     EvqFlow flow;
+     int64_t first_pull_until;
+     bool first_pull_extended;
++    uint64_t qp_pending, qp_last;
++    unsigned qp_target;
++    bool qp_settleable;
+     EvqTexture *texture;
+     EvqAvc *gl_encoder;
+     struct EvqAsync *async;

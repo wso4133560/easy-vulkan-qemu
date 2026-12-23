@@ -31,15 +31,17 @@ TEST = r"""
 #include "evq_upload.h"
 #include "evq_upload_gl.h"
 @BINDING@
-typedef struct { GLuint framebuffer, texture; bool delete_texture; } egl_fb;
+typedef struct { GLuint framebuffer, texture; int width, height; bool delete_texture; } egl_fb;
+#define surface_width(ds) W
+#define surface_height(ds) H
 typedef struct {
     EvqTexture direct;
     EvqUpload upload;
     EvqEglBinding owner, saved;
-    egl_fb blit_fb,spare_fb;
+    egl_fb blit_fb,spare_fb,guest_fb;
     struct {int con;} dcl;
     void *ds;
-    bool switched,rotate;
+    bool switched,rotate,first_gl,published;
 } egl_dpy;
 @FB@
 static int updates;
@@ -48,6 +50,8 @@ static unsigned char src[SIZE],committed[SIZE],seen[SIZE];
 static void egl_fb_setup_for_tex(egl_fb *fb,int w,int h,GLuint tex,bool own)
 {
     assert(w==W && h==H && !own && !reserved);
+    fb->width=w;
+    fb->height=h;
     fb->texture=tex;
     glGenFramebuffers(1,&fb->framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER,fb->framebuffer);
@@ -73,13 +77,81 @@ static void evq_compose(egl_dpy *d)
 }
 @CANCEL@
 @TRANSITION@
+#ifdef EVQ_TEST_FIRST
+static int first_stride = W*4;
+#define surface_data(ds) ((uint8_t *)(ds))
+#define surface_stride(ds) first_stride
+@FIRST@
+
+static void check_first(egl_dpy *d, egl_fb *guest)
+{
+    GLint value;
+    GLuint pbo;
+    assert(d->published && !d->blit_fb.framebuffer && !d->spare_fb.framebuffer);
+    d->ds = seen;
+    first_stride += 4;
+    assert(!evq_first_target(d, W, H));
+    first_stride = W*4;
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, 8, NULL, GL_STREAM_DRAW);
+    glBindTexture(GL_TEXTURE_2D, guest->texture);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, guest->framebuffer);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, W + 4);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 2);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 8);
+
+    assert(evq_first_target(d, W, H));
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &value);
+    assert(!value);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &value);
+    assert(value == guest->framebuffer);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &value);
+    assert(value == guest->texture);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &value);
+    assert(value == pbo);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &value);
+    assert(value == W + 4);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &value);
+    assert(value == 1);
+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &value);
+    assert(value == 2);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &value);
+    assert(value == 8);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glDeleteBuffers(1, &pbo);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    GLuint id = d->blit_fb.texture;
+    assert(id && id != guest->texture && !d->upload.pixels);
+    assert(!evq_first_target(d, W-1, H));
+    d->blit_fb.delete_texture = false;
+    assert(!evq_first_target(d, W, H));
+    d->blit_fb.delete_texture = true;
+    memset(seen, 0x5a, SIZE);
+    assert(evq_first_target(d, W, H));
+    assert(id == d->blit_fb.texture);
+    egl_fb_read(NULL, &d->blit_fb);
+    assert(!memcmp(seen, committed, SIZE));
+    evq_cancel_snapshot(d);
+    assert(!d->published);
+    egl_fb_destroy(&d->blit_fb);
+    assert(!glIsTexture(id) && glIsTexture(guest->texture));
+}
+#endif
 int main(void)
 {
 @SETUP@
     glDeleteFramebuffers(1,&fbo);
     glDeleteTextures(1,&tex);
-    for (int pass=0;pass<4;pass++) {
+    for (int pass=0;pass<5;pass++) {
         egl_dpy d={.direct={.w=W,.h=H},.upload={.w=W,.h=H},.rotate=true};
+        d.first_gl=true;
         EvqSnapshot job={0};
         egl_fb guest={0};
         egl_fb_setup_new_tex(&guest,W,H);
@@ -91,6 +163,7 @@ int main(void)
         d.owner=evq_binding();
         d.direct.name=names[0];
         d.upload.source=guest.texture;
+        d.guest_fb=guest;
         d.upload.pixels=malloc(SIZE);
         struct iovec iov={src,SIZE};
         for(int j=0;j<SIZE;j++)src[j]=committed[j]=(uint8_t)(j+pass);
@@ -98,17 +171,23 @@ int main(void)
         assert(evq_upload_paint(&d.upload,names[0]));
         evq_cancel_snapshot(&d);
         assert(!d.upload.unpublished);
-        reserved=(pass!=2);
+        reserved=(pass!=2 && pass!=4);
         if(pass==3) {
+#ifdef EVQ_TEST_FIRST
+            d.published=true;
+#endif
             evq_abandon(&d.direct);
+            assert(!d.published);
             assert(d.upload.blocked && !d.upload.pixels);
             glDeleteTextures(2,names);
             egl_fb_destroy(&guest);
-            break;
+            continue;
         }
-        memset(src,0xec,SIZE);
+        if(pass!=4)memset(src,0xec,SIZE);
         assert(evq_gather(&d.upload,&iov,1,0,0,0,W,H));
         assert(d.upload.unpublished);
+        /* A complete GL publication without any later pending transfer. */
+        if(pass==4)evq_cancel_snapshot(&d);
 #ifdef EVQ_TEST_EXTERNAL
         /* The dma-buf source has no unpublished CPU transfer. Simulate a
          * newer guest image by dropping the staging buffer before detach. */
@@ -127,6 +206,7 @@ int main(void)
         assert(d.upload.restores==1);
 #endif
         if(reserved) {
+            assert(!d.published);
             assert(job.tex && job.finish && updates==0);
             if(pass==1)evq_cancel_snapshot(&d);
             reserved=false;
@@ -135,7 +215,17 @@ int main(void)
         assert(!job.tex && !d.upload.pending);
         if(pass==1)assert(updates==0);
         else assert(updates==1 && !memcmp(seen,committed,SIZE));
+#if defined(EVQ_TEST_FIRST) && defined(EVQ_TEST_EXTERNAL)
+        if(pass==1)assert(!d.published);
+        else check_first(&d, &guest);
+#endif
 #ifndef EVQ_TEST_EXTERNAL
+#ifdef EVQ_TEST_FIRST
+        if(pass==4)check_first(&d,&guest);
+        else assert(!d.published);
+#else
+        assert(!d.published);
+#endif
         egl_fb_read(NULL,&guest);
         assert(!memcmp(seen,src,SIZE));
 #endif
@@ -163,6 +253,13 @@ def run(ui):
     main = main.replace('@BINDING@', display[display.index('typedef struct EvqEglBinding'):display.index('typedef struct egl_dpy')])
     main = main.replace('@CANCEL@', display[display.index('static void evq_cancel_snapshot'):display.index('static void egl_refresh')])
     main = main.replace('@TRANSITION@', egl[:egl.index('static bool evq_pool_current')])
+    first = 'static bool evq_first_target' in egl
+    helpers = ''
+    if first:
+        helpers = (egl[egl.index('static bool evq_new_target'):egl.index('static bool evq_pool_handoff')]
+                   + egl[egl.index('static bool evq_first_target'):egl.index('static void evq_offer_first')])
+        main = '#define EVQ_TEST_FIRST\n' + main
+    main = main.replace('@FIRST@', helpers)
     main = main.replace('@FB@', fb[fb.index('static void egl_fb_setup_new_tex'):fb.index('static unsigned slot;')])
     with tempfile.TemporaryDirectory() as root:
         src = Path(root) / 'test.c'
@@ -176,6 +273,8 @@ def run(ui):
                             '-lepoxy', '-o', binary], check=True)
             subprocess.run([binary], check=True, timeout=20)
             print("PASS external desktop pending unmap with no CPU staging")
+            if first:
+                print("PASS first frame on GL and external, pixel identity, reuse, cancellation and GL state")
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)

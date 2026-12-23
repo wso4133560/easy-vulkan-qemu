@@ -6,6 +6,8 @@
 
 此功能只供隔离的 Linux NVIDIA 测试运行时使用，默认关闭。构建针对 QEMU 11.1.4。保留原有 WDDM、Venus、Edge、RFB 编码 50、WebCodecs 和流控。更改位于 egl-headless 合成之后，远程传输仍是 H.264，AV1 是客体网页播放的素材。
 
+[首张静态桌面复用后台编码器](FIRST.md) 说明如何避免点击后再次初始化 GL 编码器，以及首次出图和订阅协商的代价。
+
 ## 工作方式
 
 1. `egl_scanout_flush` 完成整桌面 blit 和可用的光标混合。满足条件时，EGL 层把当前 `blit_fb.texture` 借给 VNC，跳过这次 `egl_fb_read`。CPU 侧不建立新桌面副本。
@@ -56,3 +58,7 @@ python3 video/tools/desktop/modules.py "$src" "$build" "$stage/runtime" \
 ## 合成后直接提交
 
 双缓冲之上显式开启 evq-submit=on，可在合成完成时检查额度并直接交给同一后台线程。默认关闭。配置、计数器、诊断和回退见[直接提交说明](ASYNC.md#合成完成后直接提交)。
+
+## 可选的源头质量反馈
+
+在单个受信任的本机网关、双缓冲和后台编码条件下，网关可以观察拥塞并请求原编码器调整质量，静止时再恢复。构建和两个运行时开关默认均关闭。见[验证、使用及回退说明](SOURCE-QP.md)。

@@ -45,7 +45,7 @@ out=$(mktemp -d "$PWD/temp/web-relay-XXXXXXXX")
 bash web/adaptive/build.sh "$FF_INC" "$NV_INC" "$out/cuda-relay"
 test_script="$PWD/web/adaptive/test_cuda.py"
 (cd "$out" && python3 -B "$test_script" gpu-check.json)
-(cd web && node --test test/adaptive.test.mjs)
+(cd web && node --test test/adaptive.test.mjs test/source-quality.test.mjs)
 ```
 
 完整网页回归可在 web 目录提供 WORKBENCH_AGENT 指向现有私有测试程序，再运行 node --test。硬件测试使用合成画面，验证帧数、解码正确性、尺寸来回切换、码率改变以及中途强制生成的可独立解码关键帧。
@@ -59,7 +59,7 @@ mkdir "$out/stage"
 python3 -B web/adaptive/adapter.py "$ORIGINAL_GATEWAY" "$out/stage"
 ```
 
-部署时仅替换独立网页服务目录中的 console-bridge.mjs、display-route.mjs、display-control。将本目录四个 mjs 文件及私有可执行文件 cuda-relay 放入该目录的 adaptive 子目录。先备份目标文件及其校验清单，在无观看者时更新并核对清单，只重载独立网页服务。适配器不新增监听器，不变更现有 Host、Origin、网络白名单和 TLS 证书。辅助进程按需启动，断开后退出。默认日志只有连接级计数，临时采样开关 adaptive-sample 用于诊断，不记录画面、键值和坐标。
+部署时仅替换独立网页服务目录中的 console-bridge.mjs、display-route.mjs、display-control。将本目录五个 mjs 文件及私有可执行文件 cuda-relay 放入该目录的 adaptive 子目录。先备份目标文件及其校验清单，在无观看者时更新并核对清单，只重载独立网页服务。适配器不新增监听器，不变更现有 Host、Origin、网络白名单和 TLS 证书。辅助进程按需启动，断开后退出。默认日志只有连接级计数，临时采样开关 adaptive-sample 用于诊断，不记录画面、键值和坐标。
 
 已经部署过的专用实例可以直接从实例根目录执行以下命令，切换时关闭观看页，保留客户机运行。
 
@@ -74,3 +74,9 @@ python3 -B web/adaptive/adapter.py "$ORIGINAL_GATEWAY" "$out/stage"
 第一行查看设置。后四行各自独立，依次选择按需模式、常驻模式、仅做网页调度和原始模式。切换只影响后续访问。适配启用时，单次对比可用 `/?display=adaptive-v2`、`/?display=adaptive-v1`、`/?display=paced-v1` 或 `/?display=legacy`。原始模式关闭适配。多窗口和分辨率切换的辅助连接不保证走该路径。
 
 复核时只保留一个观看窗口。确认网页和 WebSocket 都来自预期直连主机。检查 `adaptive-session` 汇总中的 `direct`、`reencoded`、`prepared`、`replayed`、`historyPeak`、`refresh`、`peak` 与关闭原因。准备过一次并不代表已经转码。客机播放帧数、观看端新画面和交互回显要分别核验。
+
+## 可选的单次编码
+
+兼容的私有 QEMU 可以使用[源头量化调节](../../patches/qemu_display/gl/SOURCE-QP.md)。原有 adaptive-v2 仍可单独部署。仅当 QEMU 是配套构建、两个进程分别显式设置 EVQ_SOURCE_QP=1、使用受信任的本地 Unix 通道且连接满足条件时，才会依据确认进度直接调整原编码器。普通浏览器参数不启用此控制。若直播画质、长间隔或交互变差，关闭网关选项并在无观看者时重载独立网关。原有的按需转码和显示模式选择继续可用。
+
+当原画模式的五次回报提示积压时，若最新两段回报合计不超过 35 ms、往返连续下降且累计至少降低 8 ms、最后一次不高于基准加 21 ms，就暂不采用这一次短提示。更长的拥塞判断、硬性超时和已调低时的恢复规则保持原样。只观察真实完整回报，未修改在途上限、票号、画面内容或输入顺序。该保护只在显式启用源端控制时生效。
