@@ -17,21 +17,23 @@ bridge="""import {adaptiveBridge} from './adaptive/adaptive-bridge.mjs';
 import {existsSync} from 'node:fs';
 """+bridge
 bridge=subst(bridge,"      const pipe=createWebSocketStream(ws);\n","")
-bridge=subst(bridge,"      vnc.on('error',()=>pipe.destroy());","""      if (req.url===consolePath+'?display=adaptive-v1' &&
+bridge=subst(bridge,"      vnc.on('error',()=>pipe.destroy());","""      const onDemand=req.url===consolePath+'?display=adaptive-v2';
+      if ((onDemand || req.url===consolePath+'?display=adaptive-v1') &&
           pacedPeer(req.socket.remoteAddress) && wss.clients.size===1) {
         // Aggregate diagnostics only. Never record screen content, pointer positions or key values.
         const sample=existsSync(new URL('./adaptive-sample',import.meta.url)) ?
           row=>console.log('adaptive-sample',JSON.stringify(row)) : undefined;
-        adaptiveBridge(ws,vnc,{direct:true,sample,report:r=>console.log('adaptive-session',JSON.stringify(r))});
+        adaptiveBridge(ws,vnc,{direct:true,onDemand,sample,report:r=>console.log('adaptive-session',JSON.stringify(r))});
         return;
       }
       const pipe=createWebSocketStream(ws);
       vnc.on('error',()=>pipe.destroy());""")
 emit('console-bridge.mjs',bridge)
 route=pinned('display-route.mjs','dbf55bb54f84ca4d80dd996e986051675cb128f907ce235735e99309fd254959')
-route=subst(route,"url.searchParams.set('display','paced-v1')","url.searchParams.set('display', useAdaptive ? 'adaptive-v1' : 'paced-v1')")
+route=subst(route,"url.searchParams.set('display','paced-v1')","url.searchParams.set('display', useAdaptive ? requestedMode : 'paced-v1')")
 route=subst(route,"  app=app.replace(pivot,flag+pivot);",r"""  const choice = "\nconst preference = new URLSearchParams(location.search).get('display');\n" +
-    "let useAdaptive = usePaced && (preference==='adaptive-v1' || (!preference && __P3_DEFAULT__));\n";
+    "const requestedMode = preference || __EVQ_DEFAULT_MODE__;\n" +
+    "let useAdaptive = usePaced && ['adaptive-v1','adaptive-v2'].includes(requestedMode);\n";
   const after="  rfb = client;";
   if(app.split(after).length!==2)return null;
   app=app.replace(pivot,flag+choice+pivot)
@@ -48,10 +50,13 @@ route=subst(route,"  app=app.replace(pivot,flag+pivot);",r"""  const choice = "\
     }, {once:true});
   }`);
 """)
-route=subst(route,"return read('./display-mode').trim()==='paced-v1'","return ['paced-v1','adaptive-v1'].includes(read('./display-mode').trim())")
-route=subst(route,"  const body=path==='/app.mjs'?files.app:files.worker;",'''  let adaptive=false;
-  try{adaptive=read('./display-mode').trim()==='adaptive-v1'}catch{}
-  const body=path==='/app.mjs'?files.app.replace('__P3_DEFAULT__',String(adaptive)):files.worker;''')
+route=subst(route,"return read('./display-mode').trim()==='paced-v1'","return ['paced-v1','adaptive-v1','adaptive-v2'].includes(read('./display-mode').trim())")
+route=subst(route,"  const body=path==='/app.mjs'?files.app:files.worker;",'''  let mode='paced-v1';
+  try{
+    const configured=read('./display-mode').trim();
+    if(['adaptive-v1','adaptive-v2'].includes(configured))mode=configured;
+  }catch{}
+  const body=path==='/app.mjs'?files.app.replace('__EVQ_DEFAULT_MODE__',JSON.stringify(mode)):files.worker;''')
 emit('display-route.mjs',route)
 ctrl=pinned('display-control','f6b22b8d7978991ed20f3d3401cba39af8d75f41edb0471bb18f7bb9b96d7fa5')
-emit('display-control',ctrl.replace('original|paced-v1','original|paced-v1|adaptive-v1'))
+emit('display-control',ctrl.replace('original|paced-v1','original|paced-v1|adaptive-v1|adaptive-v2'))

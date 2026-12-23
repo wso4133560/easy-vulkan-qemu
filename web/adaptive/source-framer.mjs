@@ -123,3 +123,33 @@ export function update(w, h, bytes, reset) {
     header.writeUInt32BE(reset ? 2 : 0, 20);
     return header;
 }
+
+// Retain only one independently decodable, compressed prefix in this
+// connection's memory. Never keep a slice of a larger coalesced RFB read.
+export class AccessUnitHistory {
+    constructor(bytes = 4 << 20) {
+        this.capacity = Math.min(4 << 20, Math.max(0, bytes));
+        this.clear();
+    }
+    clear() {
+        this.frames = [];
+        this.bytes = 0;
+    }
+    remember(data, key) {
+        if (key) this.clear();
+        else if (!this.frames.length) return;
+        if (this.frames.length >= 120 || this.bytes + data.length > this.capacity) {
+            this.clear();
+            return;
+        }
+        const payload = Buffer.allocUnsafeSlow(data.length);
+        data.copy(payload);
+        this.frames.push(payload);
+        this.bytes += payload.length;
+    }
+    take() {
+        const frames = this.frames;
+        this.clear();
+        return frames;
+    }
+}

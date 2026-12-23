@@ -1,5 +1,5 @@
 import {AdaptiveWindow, fence, inputKind} from './adaptive-window.mjs';
-import {SourceFramer, update} from './source-framer.mjs';
+import {AccessUnitHistory, SourceFramer, update} from './source-framer.mjs';
 import {GpuRelay} from './gpu-relay.mjs';
 
 const startCode = Buffer.of(0, 0, 1);
@@ -17,7 +17,7 @@ function independent(data) {
 }
 
 // Unmodified noVNC and QEMU, two *independent* credit domains. The local
-// ticket is returned only after hardware decode. The viewer receives a new
+// ticket is returned only once that row is consumed. The viewer receives a new
 // ticket for each emitted picture. Never return a synthetic ticket upstream.
 export function adaptiveBridge(ws, vnc, options = {}) {
     const now = options.now || (() => performance.now());
@@ -27,7 +27,40 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         localAck:0, key:0, pointer:0, inputs:0, priority:0, advanced:0, reason:'', maxPending:0};
     let worker = null, pending = 0, encoding = false, latest = null, lastSource = null;
     let epoch = 0, subscription = false, mustReset = true;
-    let releaseTimer = null;
+    let releaseTimer = null, refreshTimer = null;
+    // The opt-in path starts a new reference chain only on demand. Once a
+    // decoder is needed it stays warm for the rest of this connection.
+    const onDemand = !!(options.onDemand && options.direct);
+    let lazy = onDemand;
+    const history = onDemand ? new AccessUnitHistory(options.historyBytes) : null;
+    let priming = null;
+    counters.replayed = counters.historyPeak = 0;
+    counters.refresh = counters.discarded = counters.prepared = 0;
+    const spawnRelay = options.worker || (cb => new GpuRelay(cb));
+    let standby = null, retire = null, warmAt = -Infinity;
+    function retireStandby() {
+        clearTimeout(retire);
+        const unused = standby;
+        standby = null;
+        unused?.close();
+    }
+    function prepareRelay(t) {
+        if (worker || standby || !lazy || !direct || t - warmAt < 5000) return;
+        warmAt = t;
+        // CUDA startup can exceed the entire grace period. Overlap it
+        // with a stalled drain. No frames are decoded on speculation.
+        let relay;
+        try {
+            relay = spawnRelay(reason => {
+                if (worker === relay) fail(reason);
+                else if (standby === relay) retireStandby();
+            });
+        } catch { return; }
+        counters.prepared++;
+        counters.prepareAt ??= Math.round(t - start);
+        standby = relay;
+        retire = setTimeout(retireStandby, 2000);
+    }
     let stopped = false, timer = null, timerAt = Infinity, immediate = null;
     let lastMask = 0, lastLocal = 0n, lastInput = -Infinity, lastReport = now();
     let lastOutput = 0, lastBytes = 0, start = now();
@@ -48,7 +81,7 @@ export function adaptiveBridge(ws, vnc, options = {}) {
     const framer = new SourceFramer(deliver);
     const summary = () => ({...counters, diagnostics:diag || undefined, duration:Math.round(now() - start),
         pending:pace.flight.size, peak:pace.peak, peakBytes:pace.peakBytes, acks:pace.acks,
-        up:pace.up, down:pace.down, low:pace.minLevel, high:pace.maxLevel,
+        probes:pace.probes, up:pace.up, down:pace.down, low:pace.minLevel, high:pace.maxLevel,
         kbps:pace.bps / 1000, fps:pace.fps, rtt:Math.round(pace.rtt)});
 
     function finish(reason) {
@@ -59,8 +92,12 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         clearTimeout(timer);
         clearImmediate(immediate);
         clearTimeout(releaseTimer);
+        clearTimeout(refreshTimer);
         latest = lastSource = null;
         ackQueue.length = 0;
+        history?.clear();
+        priming = null;
+        retireStandby();
         worker?.close();
         vnc.destroy();
         if (ws.readyState === 1) {
@@ -96,8 +133,13 @@ export function adaptiveBridge(ws, vnc, options = {}) {
     }
     function pump() {
         if (closing()) return;
-        const wait = pace.wait(latest.at, ws.bufferedAmount);
+        const handoff = onDemand && mustReset && counters.direct > 0 && !direct;
+        const wait = pace.wait(latest.at, ws.bufferedAmount, handoff);
         if (wait > 0) return schedule(wait);
+        // Admission has already succeeded. This adjustment can only reduce what
+        // we encode and tightens the limits for every subsequent picture.
+        if (handoff && pace.refineHandoff()) counters.entryKbps = pace.bps / 1000;
+        if (handoff && pace.flight.size) counters.overlap = (counters.overlap || 0) + 1;
         const row = latest;
         if (row.at >= pace.inputAt && now() < Math.min(pace.inputDeadline, pace.next)) {
             counters.advanced++;
@@ -118,7 +160,11 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         const h = update(row.width, row.height, data.length, mustReset);
         const ack = fence(pace.sent(h.length + data.length + 17, !raw));
         send(Buffer.concat([h, data, ack]));
-        if (raw) counters.direct++; else counters.reencoded++;
+        if (raw) counters.direct++;
+        else {
+            counters.firstCompressed ??= Math.round(now() - start);
+            counters.reencoded++;
+        }
         mustReset = false;
         counters.output++;
         counters.bytes += data.length;
@@ -138,20 +184,38 @@ export function adaptiveBridge(ws, vnc, options = {}) {
             lastBytes = counters.bytes;
         }
     }
-    // Healthy path: retain the original QEMU access units. NVDEC follows
+    // Healthy path: retain the original QEMU access units. A warm NVDEC follows
     // the upstream chain so we can switch immediately, even on a P frame.
     // Do not confuse TCP slow-start on the first intra picture with steady pressure.
     function rawDeadline() { return pace.acks < 6 ? 465 : 165; }
+    // A single IDR can spill into the ws write buffer even on a fast link.
+    // Stall upstream credit, not user input. Only QEMU's already admitted
+    // pictures may follow it during this short grace period.
+    let burstAt = null;
+    function briefBurst(t, bytes = 0) {
+        if (!onDemand || !direct || ws.bufferedAmount <= 131072) {
+            burstAt = null;
+            return false;
+        }
+        burstAt ??= t;
+        return t - burstAt < 120 && Math.max(ws.bufferedAmount, pace.bytes) + bytes <= 262144;
+    }
     function pass(row, data) {
         if (!options.direct) return false;
         const t = now();
         const age = pace.oldest ? t - pace.oldest.sent : 0;
-        const blocked = pace.flight.size >= 6 || ws.bufferedAmount > 131072 ||
+        const brief = briefBurst(t, data.length + 41);
+        const blocked = pace.flight.size >= 6 || (ws.bufferedAmount > 131072 && !brief) ||
             pace.bytes > 262144 || age > rawDeadline() || (pace.acks >= 12 && pace.rtt > 113);
-        if (direct && blocked) {
+        const sustained = onDemand && direct && !blocked && pace.rawLimited(350);
+        if (sustained) prepareRelay(t);
+        const limited = sustained && pace.rawLimited(650);
+        if (direct && (blocked || limited)) {
+            if (limited) counters.limited = (counters.limited || 0) + 1;
             options.sample?.({t:Math.round(t - start), transition:'encode', age:Math.round(age),
                 outstanding:pace.flight.size, buffered:ws.bufferedAmount, bytes:pace.bytes,
                 acks:pace.acks, rtt:Math.round(pace.rtt)});
+            counters.encodeAt ??= Math.round(t - start);
             direct = false;
             mustReset = true;
             counters.switches++;
@@ -161,7 +225,8 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         // an intra picture alone or while an adaptive encode is in flight.
         const key = independent(data);
         if (!direct && !encoding && !blocked && key && pace.index >= 11 &&
-            pace.rtt < 66 && pace.flight.size < 4 && t - pace.lastChange > 500) {
+            pace.rtt < 66 && pace.flight.size < 4 && t - pace.lastChange > 500 &&
+            (!onDemand || pace.mayReturn())) {
             direct = true;
             counters.switches++;
             mustReset = true;
@@ -171,13 +236,17 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         if (!direct) return false;
         if (mustReset && !key) throw new Error('source-idr');
         publish(row, data, key, true);
+        if (lazy && !stopped) {
+            history.remember(data, key);
+            counters.historyPeak = Math.max(counters.historyPeak, history.bytes);
+        }
         return true;
     }
 
     // Defer *local* media credits one turn. Keyboard and mouse writes are
     // immediate, ordered, and unaffected by downstream WebSocket congestion.
     function grant(row) {
-        if (!row?.decoded || !row.ticket || stopped) return;
+        if (!row?.consumed || !row.ticket || stopped) return;
         if (row.ticket <= lastLocal || ackQueue.length >= 4) return fail('ticket-order');
         lastLocal = row.ticket;
         ackQueue.push(fence(row.ticket, false));
@@ -189,25 +258,81 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         clearTimeout(releaseTimer);
         immediate = setImmediate(() => {
             immediate = null;
-            if (stopped) return;
+            // A close handshake can start between queuing and draining.
+            // Never wake a decoder or the upstream producer for a departed peer.
+            if (closing()) return;
             if (vnc.destroyed || vnc.writableLength > 65536) return fail('local-backlog');
             // QEMU itself allows two tickets. Respect the receiver during
             // startup bursts before deciding if a lower bitrate is needed.
             const oldest = pace.oldest;
             const age = oldest ? now() - oldest.sent : 0;
-            const limit = direct && age <= rawDeadline() ? Math.max(0, 3 - pace.flight.size) : 4;
+            const t = now();
+            const hold = briefBurst(t);
+            // Kernel and VPN queues are invisible to ws.bufferedAmount.
+            // A full three-picture window and missing feedback can give
+            // CUDA a head start without changing rate or emitting an IDR.
+            const stalled = pace.acks >= 8 && pace.flight.size >= 3 &&
+                age >= Math.max(80, pace.base + 42) && t - pace.lastAck >= 55;
+            if ((hold && t - burstAt >= 60) || stalled) prepareRelay(t);
+            const limit = hold ? 0 : direct && age <= rawDeadline() ? Math.max(0, 3 - pace.flight.size) : 4;
             for (let i = 0; i < limit && ackQueue.length; i++) {
                 vnc.write(ackQueue.shift());
                 counters.localAck++;
             }
-            if (ackQueue.length) releaseTimer = setTimeout(drainCredits, 18);
+            if (ackQueue.length) releaseTimer = setTimeout(drainCredits, hold ? 6 : 18);
         });
     }
     function reset() {
         epoch++;
         mustReset = true;
         latest = null;
+        history?.clear();
         counters.reset++;
+    }
+    function requestRefresh(row) {
+        // RFB FramebufferUpdateRequest, incremental=false. Even a stationary
+        // desktop must produce a new, complete image. No input is synthesized.
+        if (vnc.destroyed || vnc.writableLength > 65536) throw new Error('local-backlog');
+        const b = Buffer.alloc(10);
+        b[0] = 3;
+        b.writeUInt16BE(row.width, 6);
+        b.writeUInt16BE(row.height, 8);
+        vnc.write(b);
+        counters.refresh++;
+        counters.requestAt ??= Math.round(now() - start);
+        refreshTimer = setTimeout(() => fail('source-refresh'), 1250);
+    }
+
+    // Retained pictures reconstruct only the decoder's references. They
+    // never own a second local credit or enter the outgoing image queue.
+    function decode(row, data, prefix, done) {
+        if (!priming && !prefix?.length) return worker.decode(data, row, done);
+        if (priming) {
+            priming.push({row, data, done});
+            return;
+        }
+        priming = [{row, data, done}]; // counted in the live pending limit
+        let cursor = 0;
+        function advance() {
+            if (closing()) return;
+            if (cursor < prefix.length && row.epoch === epoch) {
+                const header = {width:row.width, height:row.height, reset:cursor === 0};
+                const packet = prefix[cursor];
+                prefix[cursor++] = null;
+                counters.replayed++;
+                worker.decode(packet, header, advance);
+                return;
+            }
+            const live = priming;
+            priming = null;
+            counters.primedAt = Math.round(now() - start);
+            for (const target of live) {
+                if (closing()) return;
+                if (target.row.epoch === epoch) worker.decode(target.data, target.row, target.done);
+                else target.done();
+            }
+        }
+        advance();
     }
     function deliver(msg, b) {
         if (closing()) return;
@@ -226,8 +351,12 @@ export function adaptiveBridge(ws, vnc, options = {}) {
             return;
         }
         const v = msg.video;
-        if (v.flags) reset();
-        const row = {width:v.width, height:v.height, epoch, at:now(), decoded:false, ticket:null};
+        if (v.flags) {
+            if (counters.refresh && counters.resetsAfter == null) counters.resetsAfter = [];
+            if (counters.resetsAfter?.length < 5) counters.resetsAfter.push(Math.round(now() - start));
+            reset();
+        }
+        const row = {width:v.width, height:v.height, epoch, at:now(), consumed:false, ticket:null};
         // Reset the upstream decoder exactly once per new reference chain.
         row.reset = !!v.flags || !worker || decoderEpoch !== epoch;
         decoderEpoch = epoch;
@@ -240,15 +369,43 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         }
         lastVideo = row.at;
         counters.source++;
-        if (++pending > 4) return fail('source-depth');
-        counters.maxPending = Math.max(counters.maxPending, pending);
-        worker ??= (options.worker || (cb => new GpuRelay(cb)))(fail);
-        worker.decode(b.subarray(24), row, () => {
+        const data = b.subarray(24);
+        if (lazy && direct && pass(row, data)) {
+            row.consumed = true;
+            return;
+        }
+        if (pending >= 4) return fail('source-depth');
+        if (!worker) {
+            clearTimeout(retire);
+            worker = standby ?? spawnRelay(fail);
+            standby = null;
+        }
+        let prefix;
+        if (lazy) {
+            // Restart on the current IDR or reconstruct from the last IDR.
+            // A truncated prefix cannot be used, even if some deltas remain.
+            const key = independent(data);
+            if (!key) prefix = history.take();
+            else history.clear();
+            if (!key && !prefix.length) {
+                if (++counters.discarded > 8) return fail('source-refresh');
+                if (!refreshTimer) requestRefresh(row);
+                row.consumed = true;
+                return;
+            }
+            clearTimeout(refreshTimer);
+            refreshTimer = null;
+            if (key) counters.independentAt = Math.round(now() - start);
+            lazy = false;
+            row.reset = key;
+        }
+        counters.maxPending = Math.max(counters.maxPending, ++pending);
+        decode(row, data, prefix, () => {
             if (closing()) return;
             pending--;
-            row.decoded = true;
+            row.consumed = true;
             grant(row);
-            if (row.epoch === epoch && !pass(row, b.subarray(24))) {
+            if (row.epoch === epoch && !pass(row, data)) {
                 if (latest) counters.replaced++;
                 latest = row;
             }
@@ -263,10 +420,11 @@ export function adaptiveBridge(ws, vnc, options = {}) {
         try {
             if (helloAt != null && b.length === 12 && b.toString('ascii') === 'RFB 003.008\n') {
                 counters.handshake = Math.round(now() - helloAt);
+                if (onDemand) pace.noteGreeting(counters.handshake);
                 if (counters.handshake > 65) direct = false;
                 helloAt = null;
             }
-            if (pace.feedback(b)) { drainCredits(); return schedule(); }
+            if (pace.feedback(b, onDemand && !direct)) { drainCredits(); return schedule(); }
             if (b.length === 10 && b[0] === 150) subscription = b[1] === 1;
             const kind = inputKind(b);
             if (kind) {
