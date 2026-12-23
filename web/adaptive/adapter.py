@@ -23,7 +23,8 @@ bridge=subst(bridge,"      vnc.on('error',()=>pipe.destroy());","""      const o
         // Aggregate diagnostics only. Never record screen content, pointer positions or key values.
         const sample=existsSync(new URL('./adaptive-sample',import.meta.url)) ?
           row=>console.log('adaptive-sample',JSON.stringify(row)) : undefined;
-        adaptiveBridge(ws,vnc,{direct:true,onDemand,sample,report:r=>console.log('adaptive-session',JSON.stringify(r))});
+        const earlyStart=onDemand && process.env.EVQ_EARLY_START==='1';
+        adaptiveBridge(ws,vnc,{direct:true,onDemand,earlyStart,sample,report:r=>console.log('adaptive-session',JSON.stringify(r))});
         return;
       }
       const pipe=createWebSocketStream(ws);

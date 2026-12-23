@@ -184,7 +184,47 @@ export class AdaptiveWindow {
 
     // Enter the encoder near the recently delivered payload rate, with
     // headroom for the new IDR, transport overhead and input responses.
-    enterCompression() {
+    // The first acknowledged full desktop precedes most interactive video
+    // starts. Use it only to warm a lazy relay for a recent input. A lone
+    // full desktop, cursor update or disconnected timeline cannot switch.
+    firstBudget() {
+        const a = this.recent[0];
+        if (!this.greeting || !a || this.acks > 6 || a.encoded ||
+            a.bytes < 16000 || this.now() - a.t > 2450) return 0;
+        const transfer = a.rtt - this.greeting;
+        if (transfer < 43 || transfer > 420) return 0;
+        const rate = a.bytes * 8 / (transfer - 4);
+        // Use the stream's existing 72% entry budget. Above the top
+        // encoder tier the estimate alone does not justify a new relay.
+        if (rate < 950 || rate * .72 > levels.at(-1)[0]) return 0;
+        return rate;
+    }
+
+    anticipateInput() {
+        const rate = this.firstBudget();
+        if (!rate || this.inputAt < this.lastAck + 75) return false;
+        this.opening = {rate, at:this.inputAt, previous:null};
+        return true;
+    }
+
+    earlyRate(bytes) {
+        const o = this.opening;
+        if (!o) return 0;
+        const t = this.now();
+        if (t - o.at > 1250 || this.acks > 10) {
+            this.opening = null;
+            return 0;
+        }
+        if (bytes < 4096) return 0;
+        const previous = o.previous;
+        o.previous = {bytes, at:t};
+        if (!previous || t - previous.at > 60 ||
+            8 * Math.min(previous.bytes, bytes) < 18 * o.rate) return 0;
+        this.opening = null;
+        return o.rate;
+    }
+
+    enterCompression(estimate = 0) {
         const t = this.now(), span = t - this.recent[0]?.t;
         let index = 4;
         if (this.recent.length >= 4 && span > 325 && span < 1500) {
@@ -194,7 +234,11 @@ export class AdaptiveWindow {
             while (index < 9 && levels[index+1][0] <= budget) index++;
         }
         this.budget = Infinity;
-        if (this.acks >= 12 && this.measured && this.rawBase <= 65) {
+        if (estimate) {
+            index = 0;
+            while (index < 9 && levels[index+1][0] <= estimate * .72) index++;
+        }
+        if ((estimate || this.acks >= 12) && this.measured && this.rawBase <= 65) {
             this.originalBase = this.rawBase;
         }
         this.resetFloor = true;
@@ -207,7 +251,27 @@ export class AdaptiveWindow {
     // cadence indefinitely even when no individual ACK is especially late.
     // At ACK time two *other* pictures must still be outstanding. A slow
     // source or an idle desktop alone does not indicate congestion.
-    rawLimited(ms) {
+    // The source can be paced below 60 fps even when the link is keeping
+    // up. Lend a fourth slot only when both upstream credits are held.
+    // Never speculate on the capacity behind a late ACK or a queued socket.
+    canFillOriginal(held, buffered) {
+        if (held !== 2 || this.flight.size !== 3 || this.bytes > 65536 ||
+            buffered > 65536 || !this.greeting || !this.measured ||
+            this.recent.length < 8 || this.rawBase > 65 || this.rtt >= this.rawBase + 18) return false;
+        const t = this.now();
+        if (t - this.lastAck > 35 || t - this.oldest.sent > this.rawBase + 18) return false;
+        const start = this.recent.length - 8;
+        if (this.lastAck - this.recent[start].t > 185) return false;
+        let full = 0;
+        for (let j = start; j < this.recent.length; ++j) {
+            const row = this.recent[j];
+            if (row.encoded) return false;
+            if (row.full) full++;
+        }
+        return full >= 6;
+    }
+
+    rawLimited(ms, below = 52) {
         const a = this.recent;
         const base = this.rawBase;
         if (!this.measured || this.rtt < base + 16 ||
@@ -219,7 +283,7 @@ export class AdaptiveWindow {
             if (row.full && row.rtt >= base + 14) busy++;
             const span = this.lastAck - row.t;
             if (span >= ms) {
-                return n >= 8 && n * 1000 < 52 * span && busy * 5 >= 4 * (n + 1);
+                return n >= 8 && n * 1000 < below * span && busy * 5 >= 4 * (n + 1);
             }
             n++;
         }
@@ -246,7 +310,19 @@ export class AdaptiveWindow {
         return bytes * 8000 >= this.bps * span * .80;
     }
 
-    mayReturn() {
+    mayReturn(originalBytes = 0) {
+        // Tier probes carry no picture. A real hand-back must be safe
+        // for this particular independent frame, not just the recent deltas.
+        if (originalBytes && this.originalBase && this.rtt > this.originalBase + 9) return false;
+        if (originalBytes && this.budget !== Infinity) {
+            if (!this.originalBase || this.recent.length < 8) return false;
+            const recentBytes = this.recent.slice(-8).reduce((sum, row) => sum + row.bytes, 0);
+            // Scale excess delay by size. Keep an old rate cap from
+            // vetoing a recovered route if this picture is estimated to
+            // fit in two frame intervals. No extra traffic or credit.
+            const excess = Math.max(1, this.rtt - this.rawBase);
+            if (originalBytes * excess * this.fps > recentBytes / 8 * 2000) return false;
+        }
         if (!this.originalBase || this.atOriginalDelay()) return true;
         // Ordinary, slow probing must still work on a 24/30 FPS desktop
         // or a mostly static scene. It never grants a fast tier increase.
@@ -324,7 +400,15 @@ export class AdaptiveWindow {
         return Math.max(0, this.next - t);
     }
 
-    sent(bytes, encoded = false) {
+    // Only a fresh, changed IDR with an empty flight may borrow some
+    // initial headroom. Both the one-picture target and its serialization
+    // interval use the same conservative rate. Keep the normal limits.
+    openingRate(estimate) {
+        if (this.flight.size) return this.bps;
+        return Math.max(this.bps, Math.min(Math.round(1.35 * this.bps), Math.floor(820 * estimate)));
+    }
+
+    sent(bytes, encoded = false, rate = this.bps) {
         if (this.flight.size >= 6) throw new Error('window');
         const t = this.now();
         const id = (BigInt(marker) << 32n) | BigInt(++this.seq >>> 0);
@@ -334,7 +418,7 @@ export class AdaptiveWindow {
         this.peakBytes = Math.max(this.peakBytes, this.bytes);
         this.inputDeadline = 0;
         this.lastSend = t;
-        this.next = t + Math.max(1000 / this.fps - 3, Math.min(160, bytes * 8000 / this.bps - 3));
+        this.next = t + Math.max(1000 / this.fps - 3, Math.min(160, bytes * 8000 / rate - 3));
         return id;
     }
 }
